@@ -1,9 +1,16 @@
 # Override to use different location for SPDK.
-if(DEFINED $ENV{SPDK_DIR})
+if(DEFINED SPDK_DIR AND NOT "${SPDK_DIR}" STREQUAL "")
+    set(SPDK_DIR "${SPDK_DIR}")
+elseif(DEFINED NOFDB_SPDK_ROOT AND NOT "${NOFDB_SPDK_ROOT}" STREQUAL "")
+    set(SPDK_DIR "${NOFDB_SPDK_ROOT}")
+elseif(DEFINED ENV{SPDK_DIR})
     set(SPDK_DIR "$ENV{SPDK_DIR}")
+elseif(DEFINED ENV{NOFDB_EVAL_SPDK_ROOT})
+    set(SPDK_DIR "$ENV{NOFDB_EVAL_SPDK_ROOT}")
+elseif(DEFINED ENV{NOFDB_EVAL_REMOTE_REPO})
+    set(SPDK_DIR "$ENV{NOFDB_EVAL_REMOTE_REPO}/deps/spdk-nofdb")
 else()
-    # 修改这里的 SPDK_DIR
-    set(SPDK_DIR "/users/CS0522/spdk-24.05.x")
+    message(FATAL_ERROR "Set SPDK_DIR, NOFDB_SPDK_ROOT, NOFDB_EVAL_SPDK_ROOT, or NOFDB_EVAL_REMOTE_REPO so SPDK resolves to deps/spdk-nofdb")
 endif()
 message("looking for SPDK in ${SPDK_DIR}")
 
@@ -13,47 +20,44 @@ if(NOT PKG_CONFIG_FOUND)
 endif()
 
 # Needed to ensure that PKG_CONFIG also looks at our SPDK installation.
-set(ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:${SPDK_DIR}/build/lib/pkgconfig/")
+set(SPDK_PKG_CONFIG_PATH "${SPDK_DIR}/build/lib/pkgconfig")
+if(NOT IS_DIRECTORY "${SPDK_PKG_CONFIG_PATH}")
+    message(FATAL_ERROR "SPDK pkg-config directory not found: ${SPDK_PKG_CONFIG_PATH}. Build SPDK before configuring NoFDB.")
+endif()
+set(ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:${SPDK_PKG_CONFIG_PATH}")
 message("Looking for SPDK packages...")
-pkg_search_module(SPDK REQUIRED IMPORTED_TARGET spdk_nvme)
-pkg_search_module(DPDK REQUIRED IMPORTED_TARGET spdk_env_dpdk)
-pkg_search_module(SYS REQUIRED IMPORTED_TARGET spdk_syslibs)
+pkg_check_modules(SPDK REQUIRED spdk_nvme spdk_env_dpdk)
+pkg_check_modules(SYS REQUIRED spdk_syslibs)
 
 set(SPDK_INCLUDE_DIRS "${SPDK_INCLUDE_DIRS}")
 
-# TODO: Solve this once there is one sane CMake for SPDK somewhere
-# The following is what is done in the wiki of SPDK, but does not work as of 2022-11-09.
-# It will use a shared lib, not what we want! It uses wrong files in both sections and wrong types (static vs linked).
-# set(SPDK_AND_DPDK_LIBRARIES "${SPDK_LINK_LIBRARIES}" "${DPDK_LINK_LIBRARIES}")
-# list(REMOVE_DUPLICATES SPDK_AND_DPDK_LIBRARIES)
-# set(SPDK_LIBRARY_DEPENDENCIES 
-#     -Wl,--whole-archive
-#     "${SPDK_AND_DPDK_LIBRARIES}"
-#     -Wl,--no-whole-archive
-#     "${SYS_STATIC_LIBRARIES}" 
-# )
+execute_process(
+    COMMAND "${PKG_CONFIG_EXECUTABLE}" --libs spdk_nvme spdk_env_dpdk
+    OUTPUT_VARIABLE SPDK_PKG_LIBS_RAW
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE SPDK_PKG_LIBS_RESULT
+)
+execute_process(
+    COMMAND "${PKG_CONFIG_EXECUTABLE}" --libs --static spdk_syslibs
+    OUTPUT_VARIABLE SPDK_PKG_SYS_LIBS_RAW
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE SPDK_PKG_SYS_LIBS_RESULT
+)
+if(NOT SPDK_PKG_LIBS_RESULT EQUAL 0)
+    message(FATAL_ERROR "pkg-config failed for spdk_nvme spdk_env_dpdk")
+endif()
+if(NOT SPDK_PKG_SYS_LIBS_RESULT EQUAL 0)
+    message(FATAL_ERROR "pkg-config failed for --static spdk_syslibs")
+endif()
 
-# Fix libs.
-#   issue 1: many libs erroneously point to .so, but must be .a
-#   issue 2: duplicates in DPDK and SPDK libs
-#   issue 3: spdk_env_dpdk needs to be whole-archive, unlike the other DPDK deps...
-#   issue 4: there is no SYS_STATIC_LINK_LIBRARIES, so we need a quick and dirty solution for now to get isa-l
-list(TRANSFORM SPDK_LINK_LIBRARIES REPLACE "[.]so$" ".a")
-list(TRANSFORM DPDK_LINK_LIBRARIES REPLACE "[.]so$" ".a")
-set(SPDK_ENV_DPDK_VAR "") 
-foreach(DPDK_LIB ${DPDK_LINK_LIBRARIES})
-    if(DPDK_LIB MATCHES ".*spdk_env_dpdk.*")
-        set(SPDK_ENV_DPDK_VAR "${DPDK_LIB}") 
-    endif()
-endforeach()
-list(APPEND SPDK_LINK_LIBRARIES "${SPDK_ENV_DPDK_VAR}")
-list(REMOVE_ITEM DPDK_LINK_LIBRARIES "${SPDK_ENV_DPDK_VAR}" ${SPDK_LINK_LIBRARIES})
-list(TRANSFORM SYS_STATIC_LIBRARIES REPLACE "isal" "${SYS_STATIC_LIBRARY_DIRS}/libisal.a")
+separate_arguments(SPDK_PKG_LIBS UNIX_COMMAND "${SPDK_PKG_LIBS_RAW}")
+separate_arguments(SPDK_PKG_SYS_LIBS UNIX_COMMAND "${SPDK_PKG_SYS_LIBS_RAW}")
 
 set(SPDK_LIBRARY_DEPENDENCIES 
     -Wl,--whole-archive
-    "${SPDK_LINK_LIBRARIES}"
+    -Wl,-Bstatic
+    ${SPDK_PKG_LIBS}
+    -Wl,-Bdynamic
     -Wl,--no-whole-archive
-    "${DPDK_LINK_LIBRARIES}" 
-    "${SYS_STATIC_LIBRARIES}" 
+    ${SPDK_PKG_SYS_LIBS}
 )

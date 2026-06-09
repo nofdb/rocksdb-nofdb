@@ -95,9 +95,15 @@ if (WITH_WINDOWS_UTF8_FILENAMES)
 endif()
 
 option(NOFDB_PLUGIN "allow the NOFDB plugin" ON)
+set(NOFDB_SPDK_ROOT "" CACHE PATH "SPDK source root for NoFDB plugin")
+if("${NOFDB_SPDK_ROOT}" STREQUAL "" AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../spdk-nofdb")
+  set(NOFDB_SPDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/../spdk-nofdb")
+endif()
 
 if(NOFDB_PLUGIN)
   add_definitions(-DNOFDB_PLUGIN_ENABLED)
+  include("${CMAKE_CURRENT_LIST_DIR}/db/nofdb/table/cmake/FindSPDK.cmake")
+  include_directories(${SPDK_INCLUDE_DIRS})
 endif()
 
 if ($ENV{CIRCLECI})
@@ -1106,25 +1112,6 @@ set(NOFDB_SOURCES
   db/nofdb/table/nofdb_flatmap_cache.cc
 )
 
-set(dpdk_dep
-  rte_eal rte_mempool rte_mempool_ring rte_ring rte_ethdev rte_pci
-  rte_kvargs rte_timer rte_log rte_bus_pci
-)
-
-set(spdk_dep
-  spdk_conf spdk_env_dpdk spdk_event_nvmf spdk_event_bdev spdk_event_accel
-  spdk_event_vmd spdk_event_iobuf spdk_event_scheduler spdk_event_sock spdk_event
-  spdk_init spdk_env_dpdk_rpc spdk_nvmf spdk_bdev spdk_notify
-  spdk_bdev_malloc spdk_bdev_null spdk_bdev_nvme spdk_bdev_passthru spdk_bdev_lvol
-  spdk_bdev_raid spdk_accel spdk_accel_ioat spdk_ioat spdk_bdev_error
-  spdk_bdev_gpt spdk_bdev_split spdk_bdev_delay spdk_bdev_zone_block spdk_blobfs_bdev
-  spdk_nvme spdk_sock spdk_sock_posix spdk_dma spdk_bdev_aio 
-  spdk_bdev_ftl spdk_ftl spdk_bdev_virtio spdk_virtio spdk_thread spdk_trace
-  spdk_vfio_user spdk_rdma spdk_rpc spdk_jsonrpc spdk_json
-  spdk_util spdk_log
-  spdk_event_nbd spdk_nbd spdk_scheduler_dpdk_governor spdk_scheduler_dynamic spdk_scheduler_gscheduler
-)
-
 ##### brpc ######
 include(FindProtobuf)
 find_library(GLOG_LIB NAMES glog REQUIRED)
@@ -1149,38 +1136,20 @@ set(BRPC_DYNAMIC_LIB
 add_library(${ROCKSDB_STATIC_LIB} STATIC ${SOURCES} ${NOFDB_SOURCES} ${BUILD_VERSION_CC})
 target_link_libraries(${ROCKSDB_STATIC_LIB} PRIVATE
   ${THIRDPARTY_LIBS} ${SYSTEM_LIBS}
-  ${spdk_dep}
-  ${dpdk_dep}
+  ${SPDK_LIBRARY_DEPENDENCIES}
   ${BRPC_LIB}
   ${BRPC_DYNAMIC_LIB}
   pthread dl
-  ibverbs
-  rdmacm
-  -Wl,--no-as-needed
-  -lisal
-  -lisal_crypto
-  -lssl
-  -lcrypto
-  -Wl,--as-needed
 )
 
 if(ROCKSDB_BUILD_SHARED)
   add_library(${ROCKSDB_SHARED_LIB} SHARED ${SOURCES} ${NOFDB_SOURCES} ${BUILD_VERSION_CC})
   target_link_libraries(${ROCKSDB_SHARED_LIB} PRIVATE
     ${THIRDPARTY_LIBS} ${SYSTEM_LIBS}
-    ${spdk_dep}
-    ${dpdk_dep}
+    ${SPDK_LIBRARY_DEPENDENCIES}
     ${BRPC_LIB}
     ${BRPC_DYNAMIC_LIB}
     pthread dl
-    ibverbs
-    rdmacm
-    -Wl,--no-as-needed
-    -lisal
-    -lisal_crypto
-    -lssl
-    -lcrypto
-    -Wl,--as-needed
 )
 
   if(WIN32)

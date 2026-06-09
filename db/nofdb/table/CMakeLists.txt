@@ -406,9 +406,6 @@ include_directories(${SPDK_INCLUDE_DIRS})
 GET_DIRECTORY_PROPERTY(DIR_INCLUDE_DIRS INCLUDE_DIRECTORIES)
 MESSAGE(STATUS "All include directories: ${DIR_INCLUDE_DIRS}")
 
-# 直接遍历加入 SPDK 所有静态库
-file(GLOB SPDK_STATIC_LIBS ${SPDK_DIR}/build/lib/*.a)
-
 # 遍历 table 及子目录下的所有源文件
 file(GLOB_RECURSE TABLE_SOURCES "${CMAKE_SOURCE_DIR}/*.cc")
 # 分成 manager_sources 和 iterator_sources
@@ -441,11 +438,6 @@ add_executable(sstable_manager_test
 target_link_libraries(sstable_manager_test PRIVATE 
                       ${SPDK_LIBRARY_DEPENDENCIES}
                       -pthread
-                      ${SPDK_STATIC_LIBS}
-                      -l:libisal_crypto.a
-                      -l:libisal.a
-                      -l:libssl.a
-                      -l:libcrypto.a
                       Boost::atomic
                       Boost::container
                       Boost::system
@@ -473,11 +465,6 @@ add_executable(sstable_iterator_test
 target_link_libraries(sstable_iterator_test PRIVATE 
                       ${SPDK_LIBRARY_DEPENDENCIES}
                       -pthread
-                      ${SPDK_STATIC_LIBS}
-                      -l:libisal_crypto.a
-                      -l:libisal.a
-                      -l:libssl.a
-                      -l:libcrypto.a
                       Boost::atomic
                       Boost::container
                       Boost::system
