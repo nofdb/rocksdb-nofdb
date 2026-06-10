@@ -51,12 +51,13 @@ constexpr static const int shm_id = 100; // 用于 spdk 多进程, 这里需要�
 
 /** brpc RDMA */
 constexpr static bool public_use_rdma = false;
-constexpr static bool cluster_use_rdma = true;
+constexpr static bool cluster_use_rdma = false;
 
 /** SPDK Configs */
 //constexpr static const char* server_addrs = "0,trtype:PCIe traddr:0000:c1:00.0|1,trtype:rdma adrfam:IPv4 traddr:10.10.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:10.10.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
 //constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:10.10.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:10.10.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:10.10.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
-constexpr static const char* rpc_server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:10.10.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:10.10.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:10.10.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
+constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:192.168.1.6 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:192.168.1.7 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:192.168.1.8 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
+constexpr static const char* rpc_server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:192.168.1.6 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:192.168.1.7 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:192.168.1.8 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
 /** For server rep */
 // constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:10.10.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0";
 // constexpr static const char* server_addrs = "1,trtype:rdma adrfam:IPv4 traddr:10.10.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1";
@@ -113,9 +114,9 @@ constexpr static uint64_t hotpoint_cache_l2_size = 100;
 /** SSTable Configs */
 // config with annotation 'modify' needs customization when doing experiments
 /** modify: LBA Space for SSTables */
-constexpr static uint64_t lba_space_end = 1824522240U;
+constexpr static uint64_t lba_space_end = 1470000000U;
 // constexpr static uint64_t lba_space_end = 2516582400U;
-constexpr static uint64_t lba_capacity = 608174080U;
+constexpr static uint64_t lba_capacity = 490000000U;
 // constexpr static uint64_t lba_capacity = 838860800U;
 constexpr static uint8_t lower_concurrency = 1;
 constexpr static uint64_t lba_space_start = manifest_blocks + (blocks_foreach_wal * wal_count) * lower_concurrency;
@@ -135,7 +136,7 @@ constexpr static uint64_t level_sstable_max_size_in_bytes[level_count]{
 /** Amount of SSTables in L0 before client puts will be stalled. 
     Can stabilise latency. Setting this too high can cause some clients to
     wait for minutes during heavy background I/O. */
-constexpr static int L0_slow_down = 1000; 
+constexpr static int L0_slow_down = 512; 
 /** Maximum number of concurrent reader threads reading from L0. */
 static constexpr uint8_t number_of_concurrent_L0_readers = 4;
 /** Maximum number of concurrent reader threads reading from LN. */
@@ -152,7 +153,7 @@ constexpr static double reserve_space_multiplier[level_count]{
     1,
     2.,
     2.,
-    0.4
+    0.35
 };
 
 /** modify: Amount of SSTables in each level */
