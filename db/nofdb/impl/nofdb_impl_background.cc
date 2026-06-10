@@ -198,7 +198,7 @@ void NoFDBImpl::BackgroundFlush(uint8_t parallel_number) {
 void NoFDBImpl::BackgroundFlushCall(uint8_t parallel_number) {
   NOFDB_LOG_INFO("BackgroundFlushCall start\n");
   MutexLock l(&mutex_);
-  assert(bg_flush_scheduled_);
+  assert(bg_flush_scheduled_[parallel_number]);
   // Hack to ensure that during a WAL test we do NOT test bg operations.
 #ifdef DISABLE_BACKGROUND_OPS
   wal_man_[parallel_number]->ResetOldWALs(&mutex_);
@@ -647,7 +647,7 @@ void NoFDBImpl::BackgroundCompaction(int number) {
 void NoFDBImpl::BackgroundCompactionCall(int number) {
   NOFDB_LOG_INFO("BackgroundCompactionCall wati for mutex_\n");
   MutexLock l(&mutex_);
-  assert(bg_compaction_scheduled_);
+  assert(bg_compaction_scheduled_[number]);
   // TODO: How to deal with background errors?
   if (!bg_error_.ok()) {
   } else {

@@ -23,7 +23,7 @@ NoFDBVersion::NoFDBVersion(NoFDBVersionSet* vset)
       debug_nr_(0) {}
 
 NoFDBVersion::~NoFDBVersion() {
-  assert(_refs == 0);
+  assert(Getref() == 0);
   // Remove from linked list
   prev_->next_ = next_;
   next_->prev_ = prev_;
