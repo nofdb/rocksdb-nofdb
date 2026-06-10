@@ -95,15 +95,33 @@ if (WITH_WINDOWS_UTF8_FILENAMES)
 endif()
 
 option(NOFDB_PLUGIN "allow the NOFDB plugin" ON)
+set(NOFDB_DEPS_PREFIX "" CACHE PATH "Optional install prefix for NoFDB dependencies")
 set(NOFDB_SPDK_ROOT "" CACHE PATH "SPDK source root for NoFDB plugin")
+set(NOFDB_BRPC_ROOT "" CACHE PATH "brpc-nofdb source root for NoFDB plugin")
 if("${NOFDB_SPDK_ROOT}" STREQUAL "" AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../spdk-nofdb")
   set(NOFDB_SPDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/../spdk-nofdb")
+endif()
+if("${NOFDB_BRPC_ROOT}" STREQUAL "" AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../brpc-nofdb")
+  set(NOFDB_BRPC_ROOT "${CMAKE_CURRENT_LIST_DIR}/../brpc-nofdb")
 endif()
 
 if(NOFDB_PLUGIN)
   add_definitions(-DNOFDB_PLUGIN_ENABLED)
   include("${CMAKE_CURRENT_LIST_DIR}/db/nofdb/table/cmake/FindSPDK.cmake")
   include_directories(${SPDK_INCLUDE_DIRS})
+  find_path(NOFDB_BRPC_INCLUDE_DIR
+    NAMES butil/containers/flat_map.h
+    HINTS
+      "${NOFDB_DEPS_PREFIX}/include"
+      "${NOFDB_BRPC_ROOT}/src"
+      "${NOFDB_BRPC_ROOT}/include"
+  )
+  if(NOT NOFDB_BRPC_INCLUDE_DIR)
+    message(FATAL_ERROR
+      "NoFDB plugin requires brpc/butil headers. Set NOFDB_DEPS_PREFIX or "
+      "NOFDB_BRPC_ROOT. NOFDB_BRPC_ROOT='${NOFDB_BRPC_ROOT}'")
+  endif()
+  include_directories("${NOFDB_BRPC_INCLUDE_DIR}")
 endif()
 
 if ($ENV{CIRCLECI})
@@ -1115,7 +1133,15 @@ set(NOFDB_SOURCES
 ##### brpc ######
 include(FindProtobuf)
 find_library(GLOG_LIB NAMES glog REQUIRED)
-find_library(BRPC_LIB NAMES brpc REQUIRED)
+find_library(BRPC_LIB
+  NAMES brpc libbrpc.a
+  HINTS
+    "${NOFDB_DEPS_PREFIX}/lib"
+    "${NOFDB_DEPS_PREFIX}/lib64"
+    "${NOFDB_BRPC_ROOT}/build/output/lib"
+    "${NOFDB_BRPC_ROOT}/output/lib"
+    "${NOFDB_BRPC_ROOT}/lib"
+  REQUIRED)
 find_library(GFLAGS_LIBRARY NAMES gflags REQUIRED)
 find_library(LEVELDB_LIB NAMES leveldb REQUIRED)
 find_library(EVENT_LIB NAMES event REQUIRED)
