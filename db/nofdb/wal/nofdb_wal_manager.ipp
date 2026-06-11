@@ -31,6 +31,7 @@ NoFDBWALManager<N>::NoFDBWALManager(const NOFLOG::DeviceInfo& info,
       current_wal_(nullptr),
       _buffers(nullptr),
       _whoami(whoami),
+      _rdma_block(nullptr),
       _is_degraded_service(is_degraded_service),
       _whoami_of_current_process(whoami_of_current_process),
       _client_write_bytes(0),
@@ -74,7 +75,9 @@ NoFDBWALManager<N>::~NoFDBWALManager() {
   //     (*i)->Unref();
   //   }
   // }
-  this->_rdma_block->CloseRdmaControlBlock();
+  if (this->_rdma_block != nullptr) {
+    this->_rdma_block->CloseRdmaControlBlock();
+  }
   delete lock;
   delete _buffers;
 }

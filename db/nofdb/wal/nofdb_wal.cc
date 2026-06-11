@@ -209,6 +209,9 @@ Status NoFDBWAL::DataSync(uint64_t thread_id)
 
 Status NoFDBWAL::Sync() {
   Status status = Status::OK();
+  if (!_buffered) {
+    return status;
+  }
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
 #endif

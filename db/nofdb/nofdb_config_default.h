@@ -79,10 +79,18 @@ constexpr static size_t wal_count = 3;
 constexpr static size_t  wal_manager_count = wal_count;
 /** If writes are allowed to be buffered when written to the WAL.
     Increases performance at the cost of persistence. */
+#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+constexpr static bool wal_allow_buffering = false;
+#else
 constexpr static bool wal_allow_buffering = true; 
+#endif
 /** Amount of pages that can be buffered. 
     Increasing this will make the system less reliable. */
+#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+constexpr static uint64_t wal_buffered_pages = 0;
+#else
 constexpr static uint64_t wal_buffered_pages = 4; //deprecated
+#endif
 constexpr static uint64_t wal_buffers_log_num = 100;
 /** Outstanding queue depth for each WAL. */
 constexpr static uint8_t wal_iodepth = 4;
