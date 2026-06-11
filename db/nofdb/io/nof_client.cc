@@ -2,6 +2,13 @@
 #include "nof_initiator.h"
 #include "nof_conn.h"
 
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+#include "db/nofdb/utils/nofdb_diagnostics.h"
+
+using ROCKSDB_NAMESPACE::NoFDBDiagnosticsRecordCounter;
+using ROCKSDB_NAMESPACE::NoFDBDiagnosticsRecordStageForRequest;
+#endif
+
 static void
 local_conn_disconnected_cb(struct spdk_nvme_qpair *qpair, void* arg);
 
@@ -209,6 +216,9 @@ int NoFClient::poll_batch_completion(){
 }
 
 void NoFClient::resubmit(NoFSubOp* subop, bool qp_failed){
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  NoFDBDiagnosticsRecordCounter("replica_resubmit_count");
+#endif
   if(subop->is_local) {
     LocalConnManager* local_conn_manager = get_local_conn_mananger(initiator_);
     local_conn_manager->resubmit(subop, qp_failed);
@@ -245,10 +255,23 @@ void NoFClient::nof_subop_cb(NoFSubOp* subop, NoFSubOpRetCode rc)
   // all finished
   unsigned finish_num = nof_op->get_finish_num();
   if (finish_num == nof_op->get_subop_num()) {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    auto wait_all = std::chrono::steady_clock::now() - nof_op->get_create_time();
+    NoFDBDiagnosticsRecordStageForRequest(
+        "nof_op_wait_all_us",
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(wait_all).count()),
+        nof_op->get_trace_context());
+#endif
     if (nof_op->is_canceled()) {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      NoFDBDiagnosticsRecordCounter("nof_op_error_count");
+#endif
       nof_op->finish(NoFOpAck::Canceled);
     } else {
       if (nof_op->is_failed()) {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+        NoFDBDiagnosticsRecordCounter("nof_op_error_count");
+#endif
         nof_op->finish(NoFOpAck::Failed);
       } else {
         nof_op->finish(NoFOpAck::Succeeded);

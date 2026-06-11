@@ -87,7 +87,9 @@ Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t para
   //mutex_.AssertHeld();
   Status status;
   bool allow_delay = false;
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before;
+#endif
   while (true) {
     if (!bg_error_.ok()) {
       NOFDB_LOG_INFO("MakeRoomForWrite: backgroud_error\n");
@@ -98,10 +100,16 @@ Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t para
     if (allow_delay && versions_->NumLevelZones(0) > NoFDBConfig::L0_slow_down) {
       mem_[parallel_number]->Unref();
       NOFDB_LOG_INFO("MakeRoomForWrite: wait l0 start\n");
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
       before = clock_->NowMicros();
+#endif
       env_->SleepForMicroseconds(1000);
       allow_delay = false;
-      put_slowdown_.AddTiming(clock_->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      uint64_t elapsed = clock_->NowMicros() - before;
+      put_slowdown_.AddTiming(elapsed);
+      NoFDBDiagnosticsRecordStage("nofdb_slowdown_us", elapsed);
+#endif
       NOFDB_LOG_INFO("MakeRoomForWrite: wait l0 end\n");
       _lock_imm_and_version_ref->lock();
       mem_[parallel_number]->Ref();
@@ -117,16 +125,28 @@ Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t para
       goto end;
     }else if (imm_[parallel_number] != nullptr) {
       NOFDB_LOG_INFO("MakeRoomForWrite: wait for imm flush begin\n");
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
       before = clock_->NowMicros();
+#endif
       bg_flush_work_finished_signal_.Wait();
-      put_wait_on_flush_.AddTiming(clock_->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      uint64_t elapsed = clock_->NowMicros() - before;
+      put_wait_on_flush_.AddTiming(elapsed);
+      NoFDBDiagnosticsRecordStage("nofdb_wait_flush_us", elapsed);
+#endif
       NOFDB_LOG_INFO("MakeRoomForWrite: wait for imm flush end\n");
     } else if (!wal_man_[parallel_number]->WALAvailable()) {
       NOFDB_LOG_INFO("MakeRoomForWrite: wal space is null begin\n");
       NOFDB_LOG_DEBUG("DEBUG: out of WALs\n");
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
       before = clock_->NowMicros();
+#endif
       bg_flush_work_finished_signal_.Wait();
-      put_wait_on_WAL_.AddTiming(clock_->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      uint64_t elapsed = clock_->NowMicros() - before;
+      put_wait_on_WAL_.AddTiming(elapsed);
+      NoFDBDiagnosticsRecordStage("nofdb_wait_wal_us", elapsed);
+#endif
       NOFDB_LOG_INFO("MakeRoomForWrite: wal space is null end\n");
     } else {
       _lock_imm_and_version_ref->lock();
@@ -138,7 +158,9 @@ Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t para
       NOFDB_LOG_INFO("MakeRoomForWrite: mem_[parallel_number]->ShouldScheduleFlush(): %u, wal_[parallel_number][thread_id]->SpaceLeft(size + _bytes_in_direct_submit, thread_id): %u\n",
                       mem_[parallel_number]->ShouldScheduleFlush(), wal_[parallel_number][thread_id]->SpaceLeft(size + _bytes_in_direct_submit, thread_id));
       for(uint64_t i = 0; i < _nofdb_thread_num; i++){
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
         before = clock_->NowMicros();
+#endif
         NoFDBWAL* wal_temp = wal_[parallel_number][i];
         status = wal_man_[parallel_number]->NewWAL(wal_temp, &wal_[parallel_number][i], i, versions_->LastSequence());
         NOFDB_LOG_INFO("MakeRoomForWrite: before wal_addr %p, after wal_addr %p\n", wal_temp, wal_man_[parallel_number]);
@@ -156,7 +178,11 @@ Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t para
       _lock_imm_and_version_ref->unlock();
       MaybeScheduleFlush(parallel_number);
       MaybeScheduleCompactionL0();
-      put_create_new_mem_.AddTiming(clock_->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      uint64_t elapsed = clock_->NowMicros() - before;
+      put_create_new_mem_.AddTiming(elapsed);
+      NoFDBDiagnosticsRecordStage("nofdb_create_new_mem_us", elapsed);
+#endif
       NOFDB_LOG_INFO("MakeRoomForWrite: change wal end\n");
     }
 end:
@@ -173,7 +199,9 @@ Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
 
 Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates,
                         uint64_t thread_id) {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = clock_->NowMicros();
+#endif
   Status status;
 
   Writer writer;
@@ -191,19 +219,33 @@ Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates,
   assert(mem_[striped_index] != nullptr);
   mem_[striped_index]->Ref();
   _lock_imm_and_version_ref->unlock();
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  uint64_t before_make_room = clock_->NowMicros();
+#endif
   status = MakeRoomForWrite(updates == nullptr ? 0 : WriteBatchInternal::Contents(updates).size(), thread_id, striped_index);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  NoFDBDiagnosticsRecordStage("nofdb_make_room_us", clock_->NowMicros() - before_make_room);
+#endif
   _lock->unlock();
   
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before_wal = clock_->NowMicros();
+#endif
   if (options.sync) {
     status = wal_[striped_index][thread_id]->Append(WriteBatchInternal::Contents(write_batch), thread_id, last_sequence + 1, true);
   } else {
     status = wal_[striped_index][thread_id]->Append(WriteBatchInternal::Contents(write_batch), thread_id, last_sequence + 1, false);
   }
   this->_bytes_in_direct_submit.fetch_sub(WriteBatchInternal::Contents(write_batch).size());
-  put_wal_.AddTiming(clock_->NowMicros() - before_wal);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  uint64_t wal_elapsed = clock_->NowMicros() - before_wal;
+  put_wal_.AddTiming(wal_elapsed);
+  NoFDBDiagnosticsRecordStage("nofdb_put_wal_us", wal_elapsed);
+#endif
 
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before_mem = clock_->NowMicros();
+#endif
   assert(mem_[striped_index] != nullptr);
   if (status.ok()) {
     status = mem_[striped_index]->Write(options, write_batch);
@@ -214,9 +256,15 @@ Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates,
     NOFDB_LOG_ERROR("ERROR: WAL append error\n");
   }
   mem_[striped_index]->Unref();
-  put_mem_.AddTiming(clock_->NowMicros() - before_mem);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  uint64_t mem_elapsed = clock_->NowMicros() - before_mem;
+  put_mem_.AddTiming(mem_elapsed);
+  NoFDBDiagnosticsRecordStage("nofdb_put_mem_us", mem_elapsed);
 
-  put_total_.AddTiming(clock_->NowMicros() - before);
+  uint64_t total_elapsed = clock_->NowMicros() - before;
+  put_total_.AddTiming(total_elapsed);
+  NoFDBDiagnosticsRecordStage("nofdb_put_total_us", total_elapsed);
+#endif
   return status;
 }
 

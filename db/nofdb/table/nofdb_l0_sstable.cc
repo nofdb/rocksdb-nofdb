@@ -264,7 +264,7 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem,
   new_metas.push_back(new SSMetaData);
   NoFDBSSTableBuilder* builder;
 
-  uint64_t before = clock_->NowMicros();
+  uint64_t before = NOFDB_DIAG_TIME_START(clock_);
   // Spawn worker threads if needed
   if (NoFDBConfig::flushes_allow_deferring_writes) 
   {
@@ -286,9 +286,9 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem,
     NOFDB_LOG_ERROR("ERROR: L0 SSTable: No valid iterator\n");
     return Status::Corruption("No valid iterator in the memtable");
   }
-  flush_prepare_perf_counter_.AddTiming(clock_->NowMicros() - before);
+  NOFDB_DIAG_ADD_TIMING_SINCE(flush_prepare_perf_counter_, clock_, before);
 
-  before = clock_->NowMicros();
+  before = NOFDB_DIAG_TIME_START(clock_);
   // Iterate over SSTable iterator, merge and write
   for (; iter->Valid(); iter->Next()) 
   {
@@ -302,19 +302,19 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem,
     {
       NOFDB_LOG_INFO("FlushMemTable: add new meta\n");
       builder->Finalise();
-      flush_merge_perf_counter_.AddTiming(clock_->NowMicros() - before);
-      before = clock_->NowMicros();
+      NOFDB_DIAG_ADD_TIMING_SINCE(flush_merge_perf_counter_, clock_, before);
+      before = NOFDB_DIAG_TIME_START(clock_);
       // TRACE: Flush L0
       status = FlushSSTable(&builder, new_metas, metas);
       // Create a new task to do in the main thread
       new_metas.push_back(new SSMetaData);
       builder = NewBuilder(new_metas[new_metas.size() - 1]);
-      flush_write_perf_counter_.AddTiming(clock_->NowMicros() - before);
+      NOFDB_DIAG_ADD_TIMING_SINCE(flush_write_perf_counter_, clock_, before);
       if (!status.ok()) {
         NOFDB_LOG_ERROR("ERROR: L0 SSTable: Error flushing table\n");
         break;
       }
-      before = clock_->NowMicros();
+      before = NOFDB_DIAG_TIME_START(clock_);
     }
     status = builder->Apply(key, value);
   }
@@ -323,8 +323,8 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem,
   if (status.ok() && builder->GetSize() > 0) 
   {
     status = builder->Finalise();
-    flush_merge_perf_counter_.AddTiming(clock_->NowMicros() - before);
-    before = clock_->NowMicros();
+    NOFDB_DIAG_ADD_TIMING_SINCE(flush_merge_perf_counter_, clock_, before);
+    before = NOFDB_DIAG_TIME_START(clock_);
     // TRACE: Flush
     status = FlushSSTable(&builder, new_metas, metas);
     // Create a new task to do in the main thread
@@ -333,10 +333,10 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem,
     if (!status.ok()) {
       NOFDB_LOG_ERROR("ERROR: L0 SSTable: Error flushing table\n");
     }
-    flush_write_perf_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(flush_write_perf_counter_, clock_, before);
   }
 
-  before = clock_->NowMicros();
+  before = NOFDB_DIAG_TIME_START(clock_);
   // Teardown
   if (NoFDBConfig::flushes_allow_deferring_writes) 
   {
@@ -357,7 +357,7 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem,
   for (auto nmeta : new_metas) {
     delete nmeta;
   }
-  flush_finish_perf_counter_.AddTiming(clock_->NowMicros() - before);
+  NOFDB_DIAG_ADD_TIMING_SINCE(flush_finish_perf_counter_, clock_, before);
   NOFDB_LOG_INFO("FlushMemTable end: meta.size %lu\n", metas.size());
 
   return status;
@@ -371,7 +371,7 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem, std::vector<SSMetaData>
   new_metas.push_back(new SSMetaData);
   NoFDBSSTableBuilder* builder;
 
-  uint64_t before = clock_->NowMicros();
+  uint64_t before = NOFDB_DIAG_TIME_START(clock_);
 
   builder = NewBuilder(new_metas[new_metas.size() - 1]);
 
@@ -381,9 +381,9 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem, std::vector<SSMetaData>
     NOFDB_LOG_ERROR("ERROR: L0 SSTable: No valid iterator\n");
     return Status::Corruption("No valid iterator in the memtable");
   }
-  flush_prepare_perf_counter_.AddTiming(clock_->NowMicros() - before);
+  NOFDB_DIAG_ADD_TIMING_SINCE(flush_prepare_perf_counter_, clock_, before);
 
-  before = clock_->NowMicros();
+  before = NOFDB_DIAG_TIME_START(clock_);
   for (; iter->Valid(); iter->Next()){
     const Slice& key = iter->key();
     const Slice& value = iter->value();
@@ -391,34 +391,34 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem, std::vector<SSMetaData>
         (NoFDBConfig::level_sstable_max_size_in_bytes[0] + this->lba_size_ - 1) / this->lba_size_){
       NOFDB_LOG_INFO("FlushMemTable: add new meta\n");
       builder->Finalise();
-      flush_merge_perf_counter_.AddTiming(clock_->NowMicros() - before);
-      before = clock_->NowMicros();
+      NOFDB_DIAG_ADD_TIMING_SINCE(flush_merge_perf_counter_, clock_, before);
+      before = NOFDB_DIAG_TIME_START(clock_);
       status = FlushSSTable(&builder, new_metas, metas, icmp, &iterators);
       new_metas.push_back(new SSMetaData);
       builder = NewBuilder(new_metas[new_metas.size() - 1]);
-      flush_write_perf_counter_.AddTiming(clock_->NowMicros() - before);
+      NOFDB_DIAG_ADD_TIMING_SINCE(flush_write_perf_counter_, clock_, before);
       if (!status.ok()) {
         NOFDB_LOG_ERROR("ERROR: L0 SSTable: Error flushing table\n");
         break;
       }
-      before = clock_->NowMicros();
+      before = NOFDB_DIAG_TIME_START(clock_);
     }
     status = builder->Apply(key, value);
   }
   if (status.ok() && builder->GetSize() > 0){
     status = builder->Finalise();
-    flush_merge_perf_counter_.AddTiming(clock_->NowMicros() - before);
-    before = clock_->NowMicros();
+    NOFDB_DIAG_ADD_TIMING_SINCE(flush_merge_perf_counter_, clock_, before);
+    before = NOFDB_DIAG_TIME_START(clock_);
     status = FlushSSTable(&builder, new_metas, metas, icmp, &iterators);
     new_metas.push_back(new SSMetaData);
     builder = NewBuilder(new_metas[new_metas.size() - 1]);
     if (!status.ok()){
       NOFDB_LOG_ERROR("ERROR: L0 SSTable: Error flushing table\n");
     }
-    flush_write_perf_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(flush_write_perf_counter_, clock_, before);
   }
 
-  before = clock_->NowMicros();
+  before = NOFDB_DIAG_TIME_START(clock_);
 
   for (auto nmeta : metas){
     nmeta.L0.parallel_no = parallel_number;
@@ -427,7 +427,7 @@ Status NoFDBL0SSTable::FlushMemTable(NoFDBMemtable* mem, std::vector<SSMetaData>
   for (auto nmeta : new_metas){
     delete nmeta;
   }
-  flush_finish_perf_counter_.AddTiming(clock_->NowMicros() - before);
+  NOFDB_DIAG_ADD_TIMING_SINCE(flush_finish_perf_counter_, clock_, before);
   NOFDB_LOG_INFO("FlushMemTable end: meta.size %lu\n", metas.size());
 
   return status;

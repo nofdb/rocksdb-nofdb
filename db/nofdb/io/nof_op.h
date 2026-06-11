@@ -2,6 +2,7 @@
 #define NOF_OP_H
 
 #include "nof_common.h"
+#include "db/nofdb/utils/nofdb_diagnostics.h"
 
 class NoFClient;
 class NoFInitiator;
@@ -13,6 +14,10 @@ public:
   node_id_t node_id_;
   NoFOpBase* nof_op_;
   bool is_local = false;
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  std::chrono::steady_clock::time_point submit_time_;
+  uint64_t submit_count_ = 0;
+#endif
 
   NoFSubOpRetCode ret_code_;
   NoFSubOp(NoFClient* nofcli, node_id_t node_id, NoFOpBase* nof_op, bool is_local=false)
@@ -39,6 +44,9 @@ public:
   virtual unsigned get_finish_num() = 0;
   virtual unsigned get_subop_num() = 0;
   virtual NoFSubOp* get_subop(unsigned i) = 0;
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  virtual ROCKSDB_NAMESPACE::NoFDBRequestTraceContext get_trace_context() = 0;
+#endif
   virtual bool is_failed() = 0;
   virtual void add_succeeded_nodes() = 0;
   virtual void add_failed_nodes() = 0;
@@ -55,6 +63,9 @@ public:
   ctx_t cb_ctx_;
 
   std::chrono::steady_clock::time_point create_time_; // used for calculate timeout
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  ROCKSDB_NAMESPACE::NoFDBRequestTraceContext trace_context_;
+#endif
   
   nof_subop_vec subops_;
   unsigned subop_num_; // equal to replicaton
@@ -68,7 +79,11 @@ public:
   explicit NoFOp(NoFOpCode op_code, uint64_t offset, uint32_t len, void* buffer, u_callback_t&& cb_fn, u_ctx_t&& cb_ctx) 
     : op_code_(op_code), offset_(offset), len_(len), buffer_(buffer),
       cb_fn_(std::forward<u_callback_t>(cb_fn)), cb_ctx_(std::forward<u_ctx_t>(cb_ctx)),
-      create_time_(std::chrono::steady_clock::now()) {}
+      create_time_(std::chrono::steady_clock::now())
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      , trace_context_(ROCKSDB_NAMESPACE::NoFDBDiagnosticsCurrentRequestContext())
+#endif
+      {}
 
   void finish(NoFOpAck r) { 
     cb_fn_(cb_ctx_, r); 
@@ -85,6 +100,9 @@ public:
   unsigned get_finish_num() { return succeeded_nodes_ + failed_nodes_; }
   unsigned get_subop_num() { return subop_num_; }
   virtual NoFSubOp* get_subop(unsigned i) { return &subops_[i]; };
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  ROCKSDB_NAMESPACE::NoFDBRequestTraceContext get_trace_context() { return trace_context_; }
+#endif
   bool is_failed() { return failed_nodes_ > 0; }
   void add_succeeded_nodes() { succeeded_nodes_++; }
   void add_failed_nodes()    { failed_nodes_++; }

@@ -413,7 +413,7 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
   SSMetaData meta;
   NoFDBSSTableBuilder* builder;
 
-  uint64_t before = clock_->NowMicros();
+  uint64_t before = NOFDB_DIAG_TIME_START(clock_);
   // Spawn deferred thread (if we have enabled it)
   if (NoFDBConfig::compaction_allow_deferring_writes) {
     deferred_.edit_ = edit;
@@ -445,7 +445,7 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
       return Status::Corruption("No valid merging iterator");
     }
   }
-  compaction_setup_perf_counter_.AddTiming(clock_->NowMicros() - before);
+  NOFDB_DIAG_ADD_TIMING_SINCE(compaction_setup_perf_counter_, clock_, before);
   NOFDB_LOG_INFO("DoCompaction setup sstable iterator end\n");
 
   // Iterate over SSTable iterator, merge and write
@@ -459,7 +459,7 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
   uint64_t sstable_num = 0;
   {
     // K-way Merge-sort old SSTables and write new SSTables
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     NOFDB_LOG_INFO("DoCompaction merge start\n");
     for (; merger->Valid(); merger->Next()) {
       const Slice& key = merger->key();
@@ -502,9 +502,8 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
                 vset_->lba_size_ >=
             max_size) {
           sstable_num++;
-          compaction_k_merge_perf_counter_.AddTiming(clock_->NowMicros() -
-                                                     before);
-          before = clock_->NowMicros();
+          NOFDB_DIAG_ADD_TIMING_SINCE(compaction_k_merge_perf_counter_, clock_, before);
+          before = NOFDB_DIAG_TIME_START(clock_);
           if (NoFDBConfig::compaction_allow_deferring_writes) {
             if(sstable_num % NoFDBConfig::batch_processing_multiplier == 0){
               s = FlushSSTable(&builder, edit, metas_[metas_.size() - 1], &batch_ios, true);
@@ -538,9 +537,8 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
             NOFDB_LOG_ERROR("ERROR: Compaction: Could not flush\n");
             break;
           }
-          compaction_flush_perf_counter_.AddTiming(clock_->NowMicros() -
-                                                   before);
-          before = clock_->NowMicros();
+          NOFDB_DIAG_ADD_TIMING_SINCE(compaction_flush_perf_counter_, clock_, before);
+          before = NOFDB_DIAG_TIME_START(clock_);
         }
         // Only now add key to SSTable
         s = builder->Apply(key, value);
@@ -551,8 +549,8 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
     NOFDB_LOG_INFO("DoCompaction flush start\n");
     // Now write the last remaining SSTable to storage
     if (s.ok() && builder->GetSize() > 0) {
-      compaction_k_merge_perf_counter_.AddTiming(clock_->NowMicros() - before);
-      before = clock_->NowMicros();
+      NOFDB_DIAG_ADD_TIMING_SINCE(compaction_k_merge_perf_counter_, clock_, before);
+      before = NOFDB_DIAG_TIME_START(clock_);
       if (NoFDBConfig::compaction_allow_deferring_writes) {
         // TRACE: Compaction Write SSTable
         s = FlushSSTable(&builder, edit, metas_[metas_.size() - 1], &batch_ios, true);
@@ -578,7 +576,7 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
       if (!s.ok()) {
         NOFDB_LOG_ERROR("ERROR: Compaction: Could not flush last SSTable\n");
       }
-      compaction_flush_perf_counter_.AddTiming(clock_->NowMicros() - before);
+      NOFDB_DIAG_ADD_TIMING_SINCE(compaction_flush_perf_counter_, clock_, before);
     }
     NOFDB_LOG_INFO("DoCompaction flush end\n");
   }
@@ -589,7 +587,7 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
   // }
 
   // Shutdown deffered thread
-  before = clock_->NowMicros();
+  before = NOFDB_DIAG_TIME_START(clock_);
   {
     if (NoFDBConfig::compaction_allow_deferring_writes) {
       deferred_.mutex_.Lock();
@@ -611,7 +609,7 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
 
   // Cleanup
   delete merger;
-  compaction_breakdown_perf_counter_.AddTiming(clock_->NowMicros() - before);
+  NOFDB_DIAG_ADD_TIMING_SINCE(compaction_breakdown_perf_counter_, clock_, before);
   return s;
 }
 

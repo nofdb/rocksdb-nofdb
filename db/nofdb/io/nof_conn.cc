@@ -1,6 +1,16 @@
 #include "nof_conn.h"
 #include "nof_initiator.h"
 
+#include <chrono>
+#include <string>
+
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+#include "db/nofdb/utils/nofdb_diagnostics.h"
+
+using ROCKSDB_NAMESPACE::NoFDBDiagnosticsRecordCounter;
+using ROCKSDB_NAMESPACE::NoFDBDiagnosticsRecordStageForRequest;
+#endif
+
 static bool nvme_probe_cb(void* arg, spdk_nvme_transport_id const* trid, 
                           spdk_nvme_ctrlr_opts* opts);
 static void nvme_attach_cb(void* arg, spdk_nvme_transport_id const* trid,
@@ -19,6 +29,9 @@ static void send_failed(NoFSubOp* subop, bool resubmit, bool eio=false)
   if (eio) {
     status = NoFSubOpRetCode::IOError;
   }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  NoFDBDiagnosticsRecordCounter("replica_error_count");
+#endif
   std::cerr << "send to node " << static_cast<unsigned int>(subop->node_id_) << " failed with status: " << to_string(status) << std::endl;
   subop->cb(status); // finish (failed)
   return ;
@@ -384,6 +397,10 @@ int NoFConnManager::submit_io(NoFSubOp* subop, NoFConn* conn, spdk_nvme_qpair* l
     }
     uint32_t start_lba = nof_op->get_offset() / conn->ns_block_size_;
     uint32_t lba_count = nof_op->get_len() / conn->ns_block_size_;
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    subop->submit_time_ = std::chrono::steady_clock::now();
+    subop->submit_count_++;
+#endif
     if (NoFOpCode::Read == nof_op->get_op_code()) {
       rc = spdk_nvme_ns_cmd_read(conn->ns_, qpair, nof_op->get_buffer(),
                                  start_lba, lba_count, nvme_io_complete, subop, 0);
@@ -406,6 +423,9 @@ int NoFConnManager::submit_io(NoFSubOp* subop, NoFConn* conn, spdk_nvme_qpair* l
   if (rc) {
     
   }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  NoFDBDiagnosticsRecordCounter("replica_submit_error_count");
+#endif
   send_failed(subop, true); // resubmit
   return 0;
 }
@@ -440,6 +460,24 @@ void nvme_io_complete(void* arg, spdk_nvme_cpl const* cpl)
       send_failed(subop, false);
     }
   } else {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    if (subop->submit_count_ > 0) {
+      auto elapsed = std::chrono::steady_clock::now() - subop->submit_time_;
+      uint64_t elapsed_us = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+      auto trace_context = subop->nof_op_->get_trace_context();
+      NoFDBDiagnosticsRecordStageForRequest(
+          "nof_subop_us", elapsed_us, trace_context,
+          "nofdb", static_cast<int64_t>(subop->node_id_));
+      if (ROCKSDB_NAMESPACE::NoFDBDiagnosticsStageHistogramEnabled() ||
+          trace_context.sampled) {
+        NoFDBDiagnosticsRecordStageForRequest(
+            "replica_" + std::to_string(static_cast<unsigned int>(subop->node_id_)) + "_subop_us",
+            elapsed_us, trace_context, "nofdb",
+            static_cast<int64_t>(subop->node_id_));
+      }
+    }
+#endif
     subop->cb(NoFSubOpRetCode::Succeeded); // finish (succeed)
   }
   return ;
@@ -453,4 +491,3 @@ void nvme_polling_qpair_disconnected_cb(spdk_nvme_qpair* qpair, void* arg)
   manager->mark_qpair_failed(qpair);
   return ;
 }
-

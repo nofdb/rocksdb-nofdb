@@ -95,6 +95,8 @@ if (WITH_WINDOWS_UTF8_FILENAMES)
 endif()
 
 option(NOFDB_PLUGIN "allow the NOFDB plugin" ON)
+option(NOFDB_ENABLE_DIAGNOSTICS
+  "Enable NoFDB internal diagnostics and request tracing instrumentation" OFF)
 set(NOFDB_DEPS_PREFIX "" CACHE PATH "Optional install prefix for NoFDB dependencies")
 set(NOFDB_SPDK_ROOT "" CACHE PATH "SPDK source root for NoFDB plugin")
 set(NOFDB_BRPC_ROOT "" CACHE PATH "brpc-nofdb source root for NoFDB plugin")
@@ -107,6 +109,9 @@ endif()
 
 if(NOFDB_PLUGIN)
   add_definitions(-DNOFDB_PLUGIN_ENABLED)
+  if(NOFDB_ENABLE_DIAGNOSTICS)
+    add_definitions(-DNOFDB_ENABLE_DIAGNOSTICS)
+  endif()
   include("${CMAKE_CURRENT_LIST_DIR}/db/nofdb/table/cmake/FindSPDK.cmake")
   include_directories(${SPDK_INCLUDE_DIRS})
   find_path(NOFDB_BRPC_INCLUDE_DIR

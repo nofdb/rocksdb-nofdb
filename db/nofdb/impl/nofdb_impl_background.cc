@@ -68,7 +68,7 @@ Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
   assert(imm_[parallel_number] != nullptr);
   assert(bg_flush_scheduled_[parallel_number]);
 
-  uint64_t before;
+  uint64_t before = 0;
   Status status = Status::OK();
 
   NOFDB_LOG_INFO("CompactMemtable flush and set new version start\n");
@@ -76,7 +76,7 @@ Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
   {
     // Unlike LN/L0 compactions we need no refs to current index (we simply do
     // not care)
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     mutex_.Unlock();
     // Flush memtable and generate "N" new SSTables (metadata still needs to be
     // transformed)
@@ -90,7 +90,7 @@ Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
     }
     NOFDB_LOG_INFO("CompactMemtable wati for mutex_\n");
     mutex_.Lock();
-    flush_flush_memtable_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(flush_flush_memtable_counter_, clock_, before);
     if (!status.ok()) {
       bg_error_ = status;
       NOFDB_LOG_ERROR("ERROR: Flush: Can not flush memtable to storage\n");
@@ -98,7 +98,7 @@ Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
 
     if (status.ok() && metas.size() > 0) {
       NOFDB_LOG_INFO("CompactMemtable meta_size: %lu\n", metas.size());
-      before = clock_->NowMicros();
+      before = NOFDB_DIAG_TIME_START(clock_);
       NoFDBVersionEdit edit;
       uint64_t l0_number = versions_->NewSSNumberL0();
       // Auto-correct all SSTables to get unique monotic numbers
@@ -138,7 +138,7 @@ Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
       }
 
       status = versions_->LogAndApply(&edit, _lock_imm_and_version_ref);
-      flush_update_version_counter_.AddTiming(clock_->NowMicros() - before);
+      NOFDB_DIAG_ADD_TIMING_SINCE(flush_update_version_counter_, clock_, before);
       if (!status.ok()) {
         bg_error_ = status;
         NOFDB_LOG_ERROR("ERROR: Flush: Can not alter version structure\n");
@@ -155,9 +155,9 @@ Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
   NOFDB_LOG_INFO("CompactMemtable reset wals start\n");
   // Reset WALs
   {
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     status = wal_man_[parallel_number]->ResetOldWALs();
-    flush_reset_wal_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(flush_reset_wal_counter_, clock_, before);
     if (!status.ok()) {
       bg_error_ = status;
       NOFDB_LOG_ERROR("ERROR: Flush: WALs could not be reset\n");
@@ -185,9 +185,9 @@ void NoFDBImpl::BackgroundFlush(uint8_t parallel_number) {
     }
   } else if (!wal_man_[parallel_number]->WALAvailable()) {
     NOFDB_LOG_INFO("BG operation: Resetting WALs to make space\n");
-    uint64_t before = clock_->NowMicros();
+    uint64_t before = NOFDB_DIAG_TIME_START(clock_);
     s = wal_man_[parallel_number]->ResetOldWALs();
-    flush_reset_wal_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(flush_reset_wal_counter_, clock_, before);
     NOFDB_LOG_INFO("BG operation: Reset WALs to make space\n");
   } else {
     NOFDB_LOG_ERROR(
@@ -211,9 +211,9 @@ void NoFDBImpl::BackgroundFlushCall(uint8_t parallel_number) {
   if (!bg_error_.ok()) {
   } else {
     NOFDB_LOG_INFO("BG operation: Flush started\n");
-    uint64_t before = clock_->NowMicros();
+    uint64_t before = NOFDB_DIAG_TIME_START(clock_);
     BackgroundFlush(parallel_number);
-    flush_total_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(flush_total_counter_, clock_, before);
     NOFDB_LOG_INFO("BG operation: Flush completed\n");
   }
   bg_flush_scheduled_[parallel_number] = false;
@@ -276,9 +276,9 @@ void NoFDBImpl::BackgroundCompactionL0Call() {
   if (!bg_error_.ok()) {
   } else {
     NOFDB_LOG_INFO("BG operation: L0 compaction started\n");
-    uint64_t before = clock_->NowMicros();
+    uint64_t before = NOFDB_DIAG_TIME_START(clock_);
     BackgroundCompactionL0();
-    compaction_compaction_L0_total_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_compaction_L0_total_, clock_, before);
     NOFDB_LOG_INFO("BG operation: L0 compaction finished\n");
   }
   bg_compaction_l0_scheduled_ = false;
@@ -306,17 +306,17 @@ void NoFDBImpl::BackgroundCompactionL0() {
   }
 
   Status s;
-  uint64_t before;
+  uint64_t before = 0;
 
   // It is possible that we only need deletes (and not compaction)
   // This happens when a lot of readers or threads kept references to the MVCC (hence we could not delete)
   if (versions_->OnlyNeedDeletes(0 /*level*/)) {
     // TODO: we should probably wait a while instead of spamming reset requests.
     // Then probably all clients are done with their reads on old versions.
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     // TRACE: Compaction Delete L0
     s = RemoveObsoleteZonesL0();
-    compaction_reset_L0_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_reset_L0_counter_, clock_, before);
     if (!s.ok()) {
       bg_error_ = s;
       NOFDB_LOG_ERROR("ERROR: L0 compaction: Can not reclaim L0 zones\n");
@@ -331,7 +331,7 @@ void NoFDBImpl::BackgroundCompactionL0() {
   bool trivial = false;
   {
     // Pick compaction
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     NoFDBCompaction* c = versions_->PickCompaction(0, reserved_comp_, 0);
     // Can not do this compaction while the other BG uses the same tables
     while(/*(reserve_claimed_ != 0 && reserve_claimed_ != -1) || */c->HasOverlapWithOtherCompaction(reserved_comp_, 0)) {
@@ -341,19 +341,19 @@ void NoFDBImpl::BackgroundCompactionL0() {
           c->HasOverlapWithOtherCompaction(reserved_comp_, 0));
       delete c;
       reserve_claimed_ = reserve_claimed_ == -1 ? 0 : reserve_claimed_;
-      uint64_t before_wait = clock_->NowMicros();
+      uint64_t before_wait = NOFDB_DIAG_TIME_START(clock_);
       bg_compaction_signal_.Wait();
-      compaction_wait_compaction_.AddTiming(clock_->NowMicros() - before_wait);
+      NOFDB_DIAG_ADD_TIMING_SINCE(compaction_wait_compaction_, clock_, before_wait);
       current = versions_->current();
       c = versions_->PickCompaction(0, reserved_comp_, 0);
     }
     reserve_claimed_ = reserve_claimed_ == 0 ? -1 : reserve_claimed_;
     // TRACE: Compaction L0 get metadata
     c->GetCompactionTargets(&reserved_comp_[0]);
-    compaction_pick_compaction_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_pick_compaction_, clock_, before);
 
     // Do compaction
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     //_lock_imm_and_version_ref->lock();
     current->Ref();
     //_lock_imm_and_version_ref->unlock();
@@ -372,13 +372,13 @@ void NoFDBImpl::BackgroundCompactionL0() {
       s = c->DoCompaction(&edit);
       NOFDB_LOG_INFO("BackgroundCompactionL0 DoCompaction end\n");
       // Compaction perf counters
-      {
+      NOFDB_DIAG_ONLY({
         compaction_setup_perf_counter_ += c->GetCompactionSetupPerfCounter();
         compaction_k_merge_perf_counter_ += c->GetCompactionKMergePerfCounter();
         compaction_flush_perf_counter_ += c->GetCompactionFlushPerfCounter();
         compaction_breakdown_perf_counter_ +=
             c->GetCompactionBreakdownPerfCounter();
-      }
+      });
       NOFDB_LOG_INFO("BG Operation: Finished L0 Non-trivial compaction\n");
     }
     // Note if this delete is somehow not reached, a stale version will remain
@@ -387,9 +387,9 @@ void NoFDBImpl::BackgroundCompactionL0() {
     NOFDB_LOG_INFO("BackgroundCompactionL0 wati for mutex_\n");
     mutex_.Lock();
     if (trivial) {
-      compaction_compaction_trivial_.AddTiming(clock_->NowMicros() - before);
+      NOFDB_DIAG_ADD_TIMING_SINCE(compaction_compaction_trivial_, clock_, before);
     } else {
-      compaction_compaction_.AddTiming(clock_->NowMicros() - before);
+      NOFDB_DIAG_ADD_TIMING_SINCE(compaction_compaction_, clock_, before);
     }
     //_lock_imm_and_version_ref->lock();
     current->Unref();
@@ -406,12 +406,12 @@ void NoFDBImpl::BackgroundCompactionL0() {
   NOFDB_LOG_INFO("BackgroundCompactionL0 LogAndApply start\n");
   // Apply version
   {
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     NOFDB_LOG_INFO("BackgroundCompactionL0 LogAndApply start\n");
     s = versions_->LogAndApply(&edit, _lock_imm_and_version_ref);
     NOFDB_LOG_INFO("BackgroundCompactionL0 LogAndApply end\n");
     reserved_comp_[0].clear();
-    compaction_version_edit_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_version_edit_, clock_, before);
     if (!s.ok()) {
       NOFDB_LOG_ERROR("ERROR: Compaction L0: Could not apply to version\n");
       bg_error_ = s;
@@ -425,10 +425,10 @@ void NoFDBImpl::BackgroundCompactionL0() {
   NOFDB_LOG_INFO("BackgroundCompactionL0 RemoveObsoleteZonesL0 start\n");
   // Reset L0 zones
   {
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     s = RemoveObsoleteZonesL0();
     s = RemoveObsoleteZonesLN();
-    compaction_reset_L0_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_reset_L0_counter_, clock_, before);
     if(trivial){
       NOFDB_LOG_INFO("Simple move block from %lu to %lu\n", 0, 1);
       this->ss_manager_->GetSSTableAllocator()->MoveBlankBlock(0, 1);
@@ -500,7 +500,7 @@ void NoFDBImpl::BackgroundCompaction(int number) {
 
   Status s;
   NoFDBVersion* current = versions_->current();
-  uint64_t before;
+  uint64_t before = 0;
 
   // Not a valid compaction
   if (current->CompactionLevel() >= NoFDBConfig::level_count) {
@@ -513,9 +513,9 @@ void NoFDBImpl::BackgroundCompaction(int number) {
   if (versions_->OnlyNeedDeletes(current->CompactionLevel())) {
     // TODO: we should probably wait a while instead of spamming reset requests.
     // Then probably all clients are done with their reads on old versions.
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     s = RemoveObsoleteZonesLN();
-    compaction_reset_LN_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_reset_LN_counter_, clock_, before);
     versions_->RecalculateScore();
     if (!s.ok()) {
       bg_error_ = s;
@@ -532,7 +532,7 @@ void NoFDBImpl::BackgroundCompaction(int number) {
   NoFDBVersionEdit edit;
   {
     // Pick compaction
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     level_out = current->CompactionLevel();
     NoFDBCompaction* c = versions_->PickCompaction(level_out, reserved_comp_, number + 1);
     while(/*(reserve_claimed_ != number + 1 && reserve_claimed_ != -1) || */c->HasOverlapWithOtherCompaction(reserved_comp_, number + 1) || c->IsBusy()) {
@@ -542,20 +542,20 @@ void NoFDBImpl::BackgroundCompaction(int number) {
           c->HasOverlapWithOtherCompaction(reserved_comp_, number + 1), c->IsBusy());
       delete c;
       reserve_claimed_ = reserve_claimed_ == -1 ? number + 1 : reserve_claimed_;
-      uint64_t before_wait = clock_->NowMicros();
+      uint64_t before_wait = NOFDB_DIAG_TIME_START(clock_);
       bg_compaction_signal_.Wait();
-      compaction_wait_compaction_LN_.AddTiming(clock_->NowMicros() - before_wait);
+      NOFDB_DIAG_ADD_TIMING_SINCE(compaction_wait_compaction_LN_, clock_, before_wait);
       current = versions_->current();
       level_out = current->CompactionLevel();
       c = versions_->PickCompaction(level_out, reserved_comp_, number + 1);
     }
     reserve_claimed_ = reserve_claimed_ == number + 1 ? -1 : reserve_claimed_;
     c->GetCompactionTargets(&reserved_comp_[number + 1]);
-    compaction_pick_compaction_LN_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_pick_compaction_LN_, clock_, before);
 
     NOFDB_LOG_INFO("BackgroundCompaction compaction start\n");
     // Do compaction
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     //_lock_imm_and_version_ref->lock();
     current->Ref();
     //_lock_imm_and_version_ref->unlock();
@@ -571,13 +571,13 @@ void NoFDBImpl::BackgroundCompaction(int number) {
       // TRACE: Compaction LN
       s = c->DoCompaction(&edit);
       // Compaction perf counters
-      {
+      NOFDB_DIAG_ONLY({
         compaction_setup_perf_counter_ += c->GetCompactionSetupPerfCounter();
         compaction_k_merge_perf_counter_ += c->GetCompactionKMergePerfCounter();
         compaction_flush_perf_counter_ += c->GetCompactionFlushPerfCounter();
         compaction_breakdown_perf_counter_ +=
             c->GetCompactionBreakdownPerfCounter();
-      }
+      });
       NOFDB_LOG_INFO("BG Operation: Finished LN Non-trivial compaction\n");
     }
     NOFDB_LOG_INFO("BackgroundCompaction compaction end\n");
@@ -587,9 +587,9 @@ void NoFDBImpl::BackgroundCompaction(int number) {
     NOFDB_LOG_INFO("BackgroundCompaction wati for mutex_\n");
     mutex_.Lock();
     if (istrivial) {
-      compaction_compaction_trivial_LN_.AddTiming(clock_->NowMicros() - before);
+      NOFDB_DIAG_ADD_TIMING_SINCE(compaction_compaction_trivial_LN_, clock_, before);
     } else {
-      compaction_compaction_LN_.AddTiming(clock_->NowMicros() - before);
+      NOFDB_DIAG_ADD_TIMING_SINCE(compaction_compaction_LN_, clock_, before);
     }
     //_lock_imm_and_version_ref->lock();
     current->Unref();
@@ -604,10 +604,10 @@ void NoFDBImpl::BackgroundCompaction(int number) {
 
   // Apply version
   {
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     s = versions_->LogAndApply(&edit, _lock_imm_and_version_ref);
     reserved_comp_[number + 1].clear();
-    compaction_version_edit_LN_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_version_edit_LN_, clock_, before);
     if (!s.ok()) {
       NOFDB_LOG_ERROR("ERROR: Compaction LN: Could not apply to version\n");
       bg_error_ = s;
@@ -620,13 +620,13 @@ void NoFDBImpl::BackgroundCompaction(int number) {
   NOFDB_LOG_INFO("RemoveObsoleteZonesLN begin\n");
   // Reset LN zones
   {
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     s = s.ok() ? RemoveObsoleteZonesLN() : s;
     if(istrivial){
       NOFDB_LOG_INFO("Simple move block from %lu to %lu\n", level_out, level_out + 1);
       this->ss_manager_->GetSSTableAllocator()->MoveBlankBlock(level_out, level_out + 1);
     }
-    compaction_reset_LN_counter_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_reset_LN_counter_, clock_, before);
     if (!s.ok()) {
       NOFDB_LOG_ERROR("ERROR: Compaction LN: Resetting LN zones\n");
       bg_error_ = s;
@@ -652,9 +652,9 @@ void NoFDBImpl::BackgroundCompactionCall(int number) {
   if (!bg_error_.ok()) {
   } else {
     NOFDB_LOG_INFO("BG operation: LN compaction started\n");
-    uint64_t before = clock_->NowMicros();
+    uint64_t before = NOFDB_DIAG_TIME_START(clock_);
     BackgroundCompaction(number);
-    compaction_compaction_LN_total_.AddTiming(clock_->NowMicros() - before);
+    NOFDB_DIAG_ADD_TIMING_SINCE(compaction_compaction_LN_total_, clock_, before);
     NOFDB_LOG_INFO("BG operation: LN compaction finished\n");
   }
   this->SetLNCompactionNumberFalse(number);

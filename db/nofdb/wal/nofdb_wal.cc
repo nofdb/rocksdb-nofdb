@@ -143,7 +143,9 @@ Status NoFDBWAL::EncodeAppend(uint64_t thread_id)
 
 Status NoFDBWAL::DirectAppend(const Slice& data, bool alligned) 
 {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
+#endif
 #ifdef SYNC_OPTIMISATION
   _lock->lock();
   NOFLOG::LogOperationCompletion* completion = new NOFLOG::LogOperationCompletion;
@@ -160,13 +162,19 @@ Status NoFDBWAL::DirectAppend(const Slice& data, bool alligned)
   Status status = FromStatus(_log.Append(data.data(), data.size(), nullptr, alligned));
   _lock->unlock();
 #endif
-  submit_sync_append_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  uint64_t elapsed = _clock->NowMicros() - before;
+  submit_sync_append_perf_counter_.AddTiming(elapsed);
+  NoFDBDiagnosticsRecordStage("wal_submit_sync_us", elapsed);
+#endif
   return status;
 }
 
 Status NoFDBWAL::SubmitAppend(const Slice& data, bool alligned, WalOperationCompletion* ctx) 
 {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
+#endif
   _lock->lock();
   Status status = FromStatus(_log.WALAsyncAppend(data.data(), data.size(), nullptr, alligned, WalCompletionFunction, (void*)ctx));
   _lock->unlock();
@@ -175,7 +183,11 @@ Status NoFDBWAL::SubmitAppend(const Slice& data, bool alligned, WalOperationComp
     continue;
   }
 #endif
-  submit_async_append_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  uint64_t elapsed = _clock->NowMicros() - before;
+  submit_async_append_perf_counter_.AddTiming(elapsed);
+  NoFDBDiagnosticsRecordStage("wal_submit_async_us", elapsed);
+#endif
   return status;
 }
 
@@ -197,7 +209,9 @@ Status NoFDBWAL::DataSync(uint64_t thread_id)
 
 Status NoFDBWAL::Sync() {
   Status status = Status::OK();
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
+#endif
   for(uint64_t i = 0; i < _thread_num; i++){
     if(!_is_inactive){
       status = DataSync(i);
@@ -212,13 +226,17 @@ Status NoFDBWAL::Sync() {
       }
     }
   }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   sync_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#endif
   return status;
 }
 
 Status NoFDBWAL::BufferedAppend(const Slice& data, uint64_t thread_id, uint64_t sequence_nr) 
 {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
+#endif
   Status status = Status::OK();
   size_t sizeleft = _buffsize - _buff_pos[thread_id];
   void* buffer_addr;
@@ -276,7 +294,11 @@ Status NoFDBWAL::BufferedAppend(const Slice& data, uint64_t thread_id, uint64_t 
       spdk_dma_free(commit_to_char_array_buffer);
     }
   }
-  submit_buffered_append_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  uint64_t elapsed = _clock->NowMicros() - before;
+  submit_buffered_append_perf_counter_.AddTiming(elapsed);
+  NoFDBDiagnosticsRecordStage("wal_submit_buffered_us", elapsed);
+#endif
   return status;
 }
 
@@ -284,7 +306,9 @@ Status NoFDBWAL::Append(const Slice& data, uint64_t thread_id, uint64_t sequence
 {
   assert(thread_id < _thread_num);
   Status status = Status::OK();
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
+#endif
   size_t space_needed;
   char* commit_to_char_array_buffer;
   if(NoFDBConfig::calculate_write_amplification){
@@ -303,7 +327,11 @@ Status NoFDBWAL::Append(const Slice& data, uint64_t thread_id, uint64_t sequence
     uint32_t crc = crc32c::Value(commit_to_char_array_buffer + KHeaderWAL, data.size() + KHeaderEntry);
     crc = crc32c::Mask(crc);
     EncodeFixed32(commit_to_char_array_buffer + 2 + 4, crc);
-    prepare_append_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    uint64_t prepare_elapsed = _clock->NowMicros() - before;
+    prepare_append_perf_counter_.AddTiming(prepare_elapsed);
+    NoFDBDiagnosticsRecordStage("wal_prepare_append_us", prepare_elapsed);
+#endif
     space_needed = ((space_needed / this->_buffsize) * this->_buffsize + !!(space_needed % this->_buffsize) * this->_buffsize);
     if(NoFDBConfig::calculate_write_amplification){
       this->_wal_write_bytes[thread_id] = this->_wal_write_bytes[thread_id] + space_needed;
@@ -311,10 +339,18 @@ Status NoFDBWAL::Append(const Slice& data, uint64_t thread_id, uint64_t sequence
     status = DirectAppend(Slice(commit_to_char_array_buffer, space_needed), true);
     spdk_dma_free(commit_to_char_array_buffer);
   } else if (_buffered) {
-    prepare_append_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    uint64_t prepare_elapsed = _clock->NowMicros() - before;
+    prepare_append_perf_counter_.AddTiming(prepare_elapsed);
+    NoFDBDiagnosticsRecordStage("wal_prepare_append_us", prepare_elapsed);
+#endif
     status = BufferedAppend(data, thread_id, sequence_nr);
   }
-  total_append_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  uint64_t total_elapsed = _clock->NowMicros() - before;
+  total_append_perf_counter_.AddTiming(total_elapsed);
+  NoFDBDiagnosticsRecordStage("wal_append_total_us", total_elapsed);
+#endif
   return status;
 }
 
@@ -447,7 +483,9 @@ bool NoFDBWAL::FindeBuffer(uint64_t thread_id) {
 
 Status NoFDBWAL::Reset() {
   NOFDB_LOG_DEBUG("DEBUG: WAL: Resetting WAL\n");
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
+#endif
   this->MarkInactive();
   Status status = FromStatus(_log.ResetAll());
   memset(this->_end_flag, 0, this->_buffsize);
@@ -459,7 +497,9 @@ Status NoFDBWAL::Reset() {
   while(!completion.finished){
     usleep(100);
   }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   reset_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#endif
   return status;
 }
 
@@ -467,7 +507,9 @@ Status NoFDBWAL::Recover(bool is_degraded_service)
 {
   Status status = Status::OK();
   NOFDB_LOG_DEBUG("DEBUG: WAL: Recovering WAL log pointers\n");
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
+#endif
   Slice record;
   NofCommitReaderString reader;
   
@@ -484,7 +526,9 @@ Status NoFDBWAL::Recover(bool is_degraded_service)
   status = FromStatus(_log.RecoverPointers(reader.commit_ptr / _lba_size  + _log.GetLbaMin()));
   printf("recover: after_head %lu\n", _log.GetWriteHead());
   _committer.CloseCommitString(reader);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   recovery_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#endif
   delete is_recovery;
   if(is_degraded_service){
     for(uint64_t i = 0; i < this->_thread_num; i++){
@@ -510,9 +554,13 @@ Status NoFDBWAL::Replay(NoFDBMemtable* mem, SequenceNumber* seq)
   if (_log.Empty()) {
     return status;
   }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
+#endif
   status = ReplayUnordered(mem, seq);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   replay_perf_counter_.AddTiming(_clock->NowMicros() - before);
+#endif
   return status;
 }
 

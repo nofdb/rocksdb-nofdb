@@ -256,11 +256,13 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
     uint64_t blocks_step = NoFDBConfig::wal_count * NoFDBConfig::blocks_foreach_wal;
     for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
       NoFClient *nof_client = new NoFClient(whoami_);
-      uint64_t before = clock_->NowMicros();
+      uint64_t before = NOFDB_DIAG_TIME_START(clock_);
       wal_man_[i] = new NoFDBWALManager<NoFDBConfig::wal_count>(device_info, block_start, block_start + blocks_step, nof_client, this->_nofdb_thread_num, whoami_, 0, options.wal_buffer_size, options.is_degraded_service, options.whoami_of_current_process);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
       if(NoFDBConfig::print_breakdown_recover_time){
         std::cerr << "wal_buffer recover_time(us): " << clock_->NowMicros() - before << std::endl;
       }
+#endif
       wal_man_[i]->Ref();
       NOFDB_LOG_INFO("INFO: WAL manager %lu initialised, block_start: %lu, block_end: %lu\n", i, block_start, block_start + blocks_step);
       block_start += blocks_step;
@@ -375,7 +377,7 @@ Status NoFDBImpl::Recover()
   NOFDB_LOG_INFO("INFO: recovering NoFDB\n");
   Status status;
 
-  uint64_t before = clock_->NowMicros();
+  uint64_t before = NOFDB_DIAG_TIME_START(clock_);
   NOFDB_LOG_INFO("INFO: recover version begin\n");
   // Recover index structure
   status = versions_->Recover();
@@ -388,9 +390,11 @@ Status NoFDBImpl::Recover()
     // then device WILL be reset, but metadata still points to corrupt.
   }
   NOFDB_LOG_INFO("INFO: recover version end\n");
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
   if(NoFDBConfig::print_breakdown_recover_time){
     std::cerr << "version and manifest recover_time(us): " << clock_->NowMicros() - before << std::endl;
   }
+#endif
 
   // TODO: currently this still writes a new version... 
   // if not an identical one.
@@ -400,7 +404,7 @@ Status NoFDBImpl::Recover()
 
   // Recover WAL and MVCC
   {
-    before = clock_->NowMicros();
+    before = NOFDB_DIAG_TIME_START(clock_);
     NOFDB_LOG_INFO("INFO: recover wal begin\n");
     SequenceNumber old_seq;
     for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
@@ -412,9 +416,11 @@ Status NoFDBImpl::Recover()
     }
     versions_->SetLastSequence(old_seq);
     NOFDB_LOG_INFO("INFO: recover wal end\n");
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
     if(NoFDBConfig::print_breakdown_recover_time){
       std::cerr << "wal recover_time(us): " << clock_->NowMicros() - before << std::endl;
     }
+#endif
   }
 
   // Recover flow
