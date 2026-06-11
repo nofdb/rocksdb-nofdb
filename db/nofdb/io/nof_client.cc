@@ -1,6 +1,7 @@
 #include "nof_client.h"
 #include "nof_initiator.h"
 #include "nof_conn.h"
+#include "db/nofdb/nofdb_config_default.h"
 
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
 #include "db/nofdb/utils/nofdb_diagnostics.h"
@@ -54,8 +55,8 @@ public:
       spdk_nvme_ctrlr_get_default_io_qpair_opts(conn->ctrlr_, &qpair_opts, sizeof(qpair_opts));
       qpair_opts.create_only = true;
       qpair_opts.async_mode = true;
-      qpair_opts.io_queue_size = qpair_opts.io_queue_size;
-      qpair_opts.io_queue_requests = 8192;
+      qpair_opts.io_queue_size = ROCKSDB_NAMESPACE::NoFDBConfig::nof_nvme_io_queue_size;
+      qpair_opts.io_queue_requests = ROCKSDB_NAMESPACE::NoFDBConfig::nof_nvme_io_queue_requests;
       // create qp
       spdk_nvme_qpair* qpair = spdk_nvme_ctrlr_alloc_io_qpair(conn->ctrlr_, &qpair_opts, sizeof(qpair_opts));
       assert(qpair != NULL);

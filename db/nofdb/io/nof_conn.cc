@@ -1,5 +1,6 @@
 #include "nof_conn.h"
 #include "nof_initiator.h"
+#include "db/nofdb/nofdb_config_default.h"
 
 #include <chrono>
 #include <string>
@@ -195,8 +196,8 @@ void NoFConnManager::attach_controller(NoFConn* conn)
   spdk_nvme_ctrlr_get_default_io_qpair_opts(conn->ctrlr_, &qpair_opts, sizeof(qpair_opts));
   qpair_opts.create_only = true;
   qpair_opts.async_mode = true;
-  qpair_opts.io_queue_size = qpair_opts.io_queue_size;
-  qpair_opts.io_queue_requests = 32768;
+  qpair_opts.io_queue_size = ROCKSDB_NAMESPACE::NoFDBConfig::nof_nvme_io_queue_size;
+  qpair_opts.io_queue_requests = ROCKSDB_NAMESPACE::NoFDBConfig::nof_nvme_io_queue_requests;
 
   int alloc_qpair_num = 1;
   for (int i = 0; i < alloc_qpair_num; ++i) {

@@ -48,6 +48,8 @@ constexpr static uint8_t aux_initiator_core_ids[aux_initiator_num]{};
 constexpr static bool initiator_polling_sleep = true;
 
 constexpr static const int shm_id = 100; // 用于 spdk 多进程, 这里需要和本地 nvmf_tgt 配置同一个 id
+constexpr static uint32_t nof_nvme_io_queue_size = 1024;
+constexpr static uint32_t nof_nvme_io_queue_requests = 1024;
 
 /** brpc RDMA */
 constexpr static bool public_use_rdma = false;
