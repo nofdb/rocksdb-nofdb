@@ -39,7 +39,7 @@ Status NoFDBSSTable::DeleteSSTable(const uint8_t &level, const SSMetaData &meta)
 }
 
 Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range, uint64_t &lba_offset, 
-                            const char* data, const size_t data_size, bool is_async, bool is_batch_flush, std::vector<NoFClientIO*>* batch_ios, bool is_submit){
+                            const char* data, const size_t data_size, bool is_async, bool is_batch_flush, std::vector<NoFIORequest*>* batch_ios, bool is_submit){
     Status s = Status::OK();
     if(is_batch_flush){
         if(batch_ios == nullptr){
@@ -54,40 +54,40 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
             return Status::Corruption();
         }
         if (data_size_alligned <= this->max_xfer_size_){
-            NoFClientIO* batch_io = new NoFClientIO;
+            NoFIORequest* batch_io = new NoFIORequest;
             batch_io->buffer = spdk_dma_zmalloc(data_size_alligned, this->lba_size_, NULL);
             memcpy(batch_io->buffer, data, data_size);
             batch_io->offset = lba_max_range.first * this->lba_size_;
             batch_io->len = data_size_alligned;
-            std::vector<NoFClientIO> batch_submit;
+            std::vector<NoFIORequest> batch_submit;
             batch_submit.push_back(*batch_io);
             batch_ios->push_back(batch_io);
-            this->nof_client_->batch_write(batch_submit);
+            this->nof_client_->submit_local_replicated_write_batch(batch_submit);
         }else{
             size_t dma_buffer_size = this->max_xfer_size_;
             
             size_t has_written_size = 0;
             while (has_written_size < data_size){
-                NoFClientIO* batch_io = new NoFClientIO;
+                NoFIORequest* batch_io = new NoFIORequest;
                 batch_io->buffer = spdk_dma_zmalloc(dma_buffer_size, this->lba_size_, NULL);
                 if (has_written_size + dma_buffer_size < data_size_alligned){
                     memcpy(batch_io->buffer, data + has_written_size, dma_buffer_size);
                     batch_io->offset = lba_max_range.first * this->lba_size_ + has_written_size;
                     batch_io->len = dma_buffer_size;
-                    std::vector<NoFClientIO> batch_submit;
+                    std::vector<NoFIORequest> batch_submit;
                     batch_submit.push_back(*batch_io);
                     batch_ios->push_back(batch_io);
-                    this->nof_client_->batch_write(batch_submit);
+                    this->nof_client_->submit_local_replicated_write_batch(batch_submit);
                     has_written_size += dma_buffer_size;
                 }else{
                     size_t last_write_size = data_size_alligned - has_written_size;
                     memcpy(batch_io->buffer, data + has_written_size, data_size - has_written_size);
                     batch_io->offset = lba_max_range.first * this->lba_size_ + has_written_size;
                     batch_io->len = last_write_size;
-                    std::vector<NoFClientIO> batch_submit;
+                    std::vector<NoFIORequest> batch_submit;
                     batch_submit.push_back(*batch_io);
                     batch_ios->push_back(batch_io);
-                    this->nof_client_->batch_write(batch_submit);
+                    this->nof_client_->submit_local_replicated_write_batch(batch_submit);
                     has_written_size += last_write_size;
                 }
             }
@@ -99,7 +99,7 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
             for(uint64_t i = 0; i < batch_ios_size; i++){
                 NOFDB_LOG_INFO("INFO: batch_io %lu, buffer_addr %p, offset %lu, length %lu\n", i, (*batch_ios)[i]->buffer, (*batch_ios)[i]->offset, (*batch_ios)[i]->len);
             }
-            this->nof_client_->poll_batch_completion();
+            this->nof_client_->wait_local_batch();
             NOFDB_LOG_INFO("Submit batch_ios end\n");
         }
     }else{

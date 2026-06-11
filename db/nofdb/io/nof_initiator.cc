@@ -9,17 +9,24 @@ NoFInitiator* NoFInitiator::get_instance()
   return &initiator;
 }
 
-void NoFInitiator::nof_submit(NoFSubOp* subop, spdk_nvme_qpair* local_qpair) {
-  if (local_qpair != nullptr) { // bypass queue [WARN] submission & completion should be one thread
-    auto conn = get_conn(subop->node_id_);
-    manager_.submit_io(subop, conn, local_qpair);
-  } else {
-    bool res = io_ring_queue_.push(subop);
-    if (!res) {
-      std::cerr << "node id" << static_cast<unsigned int>(subop->node_id_) << " push queue failed " << std::endl;
-      assert("push io ring queue failed" == 0);
-    }
+void NoFInitiator::enqueue_subop_to_background(NoFSubOp* subop) {
+  bool res = io_ring_queue_.push(subop);
+  if (!res) {
+    std::cerr << "node id" << static_cast<unsigned int>(subop->node_id_)
+              << " push queue failed " << std::endl;
+    assert("push io ring queue failed" == 0);
   }
+}
+
+int NoFInitiator::submit_subop_on_qpair(NoFSubOp* subop,
+                                        spdk_nvme_qpair* local_qpair) {
+  if (local_qpair == nullptr) {
+    std::cerr << "local submit requires a local qpair" << std::endl;
+    subop->cb(NoFSubOpRetCode::InternalError);
+    return -1;
+  }
+  auto conn = get_conn(subop->node_id_);
+  return manager_.submit_io(subop, conn, local_qpair);
 }
 
 void NoFInitiator::connect(node_id_t node_id, bool qp_failed) {
@@ -76,10 +83,6 @@ void NoFInitiator::initiator_thread_process(int core_id)
 
     inflight += submit_num;
     inflight -= finish_num;
-    if(ROCKSDB_NAMESPACE::NoFDBConfig::initiator_polling_sleep && submit_num == 0 && inflight == 0) { 
-      // 如果没有被提交的请求, 且没有正在处理的请求, 则休眠 100us
-      std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }    
   }
   return ;
 }

@@ -45,7 +45,8 @@ constexpr static int initiator_core_id = 1;
 constexpr static uint8_t aux_initiator_num = 0;
 constexpr static uint8_t aux_initiator_core_ids[aux_initiator_num]{};
 
-constexpr static bool initiator_polling_sleep = true;
+// Kept for compatibility; the initiator foreground path currently busy-polls.
+constexpr static bool initiator_polling_sleep = false;
 
 constexpr static const int shm_id = 100; // 用于 spdk 多进程, 这里需要和本地 nvmf_tgt 配置同一个 id
 constexpr static uint32_t nof_nvme_io_queue_size = 1024;

@@ -15,7 +15,7 @@ set(CMAKE_LIBRARY_PATH "/usr/lib64")
 include(FindThreads)
 
 set(BOOST_ROOT "/usr/lib64")
-find_package(Boost REQUIRED COMPONENTS atomic container system)
+find_package(Boost REQUIRED)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../table/cmake/FindSPDK.cmake")
 
 set(NOF_SOURCES 
@@ -26,8 +26,10 @@ set(NOF_SOURCES
 
 include_directories(
   ${CMAKE_CURRENT_BINARY_DIR}
+  ${Boost_INCLUDE_DIRS}
   ${SPDK_INCLUDE_DIRS}
-  ${CMAKE_SOURCE_DIR}/../../..) # tests/nofdb/db/rocksdb
+  ${CMAKE_SOURCE_DIR}/../../.. # deps/rocksdb-nofdb
+  ${CMAKE_SOURCE_DIR}/../../../include)
 
 add_executable(nof_client_test
   nof_client_test.cc
@@ -36,18 +38,30 @@ add_executable(nof_client_test
 
 target_link_libraries(nof_client_test PRIVATE
   ${SPDK_LIBRARY_DEPENDENCIES}
-  Boost::atomic Boost::container Boost::system
   pthread dl crypto
 )
 
-add_executable(nof_sync_client_test
-nof_sync_client_test.cc
+add_executable(nof_blocking_client_test
+  nof_local_io_client_test.cc
   ${NOF_SOURCES}
 )
 
-target_link_libraries(nof_sync_client_test PRIVATE
+target_link_libraries(nof_blocking_client_test PRIVATE
   ${SPDK_LIBRARY_DEPENDENCIES}
-  Boost::atomic Boost::container Boost::system
+  pthread dl crypto
+)
+
+add_executable(nof_submit_check_client_test
+  nof_local_io_client_test.cc
+  ${NOF_SOURCES}
+)
+
+target_compile_definitions(nof_submit_check_client_test PRIVATE
+  NOF_SUBMIT_CHECK_CLIENT_TEST
+)
+
+target_link_libraries(nof_submit_check_client_test PRIVATE
+  ${SPDK_LIBRARY_DEPENDENCIES}
   pthread dl crypto
 )
 
@@ -58,6 +72,5 @@ add_executable(nof_function
 
 target_link_libraries(nof_function PRIVATE
   ${SPDK_LIBRARY_DEPENDENCIES}
-  Boost::atomic Boost::container Boost::system
   pthread dl
 )

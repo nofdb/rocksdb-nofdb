@@ -100,7 +100,7 @@ Status NoFDBL0SSTable::WriteSSTable(const Slice& content, SSMetaData* meta, cons
   return status;
 }
 
-Status NoFDBL0SSTable::WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFClientIO*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp,  SSTableIndexCompressed** iterator){
+Status NoFDBL0SSTable::WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFIORequest*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp,  SSTableIndexCompressed** iterator){
   NOFDB_LOG_INFO("L0 WriteSSTable start: level %lu file %lu\n", meta->level, this->sstable_allocator_->SpaceAvailable(meta->level));
   // The callee has to check beforehand if there is enough space.
   if (!this->sstable_allocator_->SpaceAvailable(0))
@@ -545,15 +545,15 @@ Status NoFDBL0SSTable::ReadSSTable(Slice* sstable, const SSMetaData& meta)
 
 Status NoFDBL0SSTable::BatchRead(const std::pair<uint64_t, uint64_t> &lba_max_range, const uint64_t &lba_offset, char* data, bool is_complete){
     Status status = Status::OK();
-    NoFClientIO batch_io;
+    NoFIORequest batch_io;
     batch_io.buffer = data;
     batch_io.offset = lba_max_range.first * this->lba_size_;
     batch_io.len = lba_offset * this->lba_size_;
-    std::vector<NoFClientIO> batch_submit;
+    std::vector<NoFIORequest> batch_submit;
     batch_submit.push_back(batch_io);
-    this->nof_client_->batch_read(batch_submit);
+    this->nof_client_->submit_local_read_batch(batch_submit);
     if(is_complete){
-      this->nof_client_->poll_batch_completion();
+      this->nof_client_->wait_local_batch();
     }
     return status;
 }

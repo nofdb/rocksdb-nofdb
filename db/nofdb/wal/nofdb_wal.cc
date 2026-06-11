@@ -157,8 +157,7 @@ Status NoFDBWAL::DirectAppend(const Slice& data, bool alligned)
     delete completion;
     return status;
   }
-  while(!completion->finished){
-    usleep(10);
+  while(!completion->finished.load(std::memory_order_acquire)){
   }
   delete completion;
 #else

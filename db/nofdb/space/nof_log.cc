@@ -61,8 +61,7 @@ namespace NOF_LOG_NAMESPACE{
     //sleep(3);//暂时以这种形式避免nof队列溢出
     _nof_client->write<complete_function, LogOperationCompletion*>(offset, size, buffer, LogCompleteFunction, completion);
     if(is_sync){
-      while(!completion->finished){  //SPDK需要一个后台线程不断轮询完成队列，否则会造成死锁&&似乎会与rocksdb自带的线程管理逻辑冲突
-        usleep(100);
+      while(!completion->finished.load(std::memory_order_acquire)){  //SPDK需要一个后台线程不断轮询完成队列，否则会造成死锁&&似乎会与rocksdb自带的线程管理逻辑冲突
       }
       delete completion;
     }

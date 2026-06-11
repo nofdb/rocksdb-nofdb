@@ -111,7 +111,7 @@ Status NoFDBSSTableBuilder::Finalise()
 }
 
 // TRACE: Flush L0, LN
-Status NoFDBSSTableBuilder::Flush(bool is_batch_flush, std::vector<NoFClientIO*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp, SSTableIndexCompressed** iterator){
+Status NoFDBSSTableBuilder::Flush(bool is_batch_flush, std::vector<NoFIORequest*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp, SSTableIndexCompressed** iterator){
   if (writer_ != -1) {
     if(is_batch_flush){
       if(NoFDBConfig::insert_cache_while_create_new_sstable){

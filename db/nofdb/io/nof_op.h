@@ -14,17 +14,26 @@ public:
   node_id_t node_id_;
   NoFOpBase* nof_op_;
   bool is_local = false;
+  NoFSubOpRetryPolicy retry_policy_ = NoFSubOpRetryPolicy::AsyncRetry;
+  bool finished_ = false;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   std::chrono::steady_clock::time_point submit_time_;
   uint64_t submit_count_ = 0;
 #endif
 
   NoFSubOpRetCode ret_code_;
-  NoFSubOp(NoFClient* nofcli, node_id_t node_id, NoFOpBase* nof_op, bool is_local=false)
-    : nofcli_(nofcli), node_id_(node_id), nof_op_(nof_op), is_local(is_local) {}
+  NoFSubOp(NoFClient* nofcli, node_id_t node_id, NoFOpBase* nof_op,
+           bool is_local=false,
+           NoFSubOpRetryPolicy retry_policy=NoFSubOpRetryPolicy::AsyncRetry)
+    : nofcli_(nofcli),
+      node_id_(node_id),
+      nof_op_(nof_op),
+      is_local(is_local),
+      retry_policy_(retry_policy) {}
 
   void cb(NoFSubOpRetCode r);
   void finish(NoFSubOpRetCode r);
+  bool is_finished() const { return finished_; }
 };
 
 typedef boost::container::small_vector<NoFSubOp, NOF_SUB_NUM> nof_subop_vec;

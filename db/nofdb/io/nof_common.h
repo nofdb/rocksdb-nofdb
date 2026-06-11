@@ -52,6 +52,11 @@ enum class NoFSubOpRetCode {
   IOError,
 };
 
+enum class NoFSubOpRetryPolicy {
+  AsyncRetry = 0,
+  NoRetry,
+};
+
 inline std::string to_string(NoFSubOpRetCode code) {
   switch (code) {
     case NoFSubOpRetCode::Succeeded:          return "nof op succeeded";

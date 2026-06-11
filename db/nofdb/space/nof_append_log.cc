@@ -126,9 +126,6 @@ NOFLOGStatus NOFAppendLog::Sync() {
     if(_async_completions[i] == nullptr){
       continue;
     }
-    while(!_async_completions[i]){
-      usleep(100);
-    }
     if(!_keep_async_buffer){
       free(_async_buffer[i]);
       _async_buffer[i] = nullptr;

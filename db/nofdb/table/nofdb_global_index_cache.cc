@@ -61,14 +61,14 @@ int NoFDBGlobalIndexCache::FindValue(const Slice& key, std::string* value){
         return GLOBAL_NOT_FOUND;
       }
       uint64_t offset = lba_start * this->_lba_size;
-      NoFClientIO batch_io;
+      NoFIORequest batch_io;
       batch_io.buffer = dma_buffer;
       batch_io.offset = offset;
       batch_io.len = size;
-      std::vector<NoFClientIO> batch_submit;
+      std::vector<NoFIORequest> batch_submit;
       batch_submit.push_back(batch_io);
-      this->_nof_client->batch_read(batch_submit);
-      this->_nof_client->poll_batch_completion();
+      this->_nof_client->submit_local_read_batch(batch_submit);
+      this->_nof_client->wait_local_batch();
       value->assign((char*)dma_buffer + (it->offset_value % this->_lba_size),
                     it->value_length);
       spdk_dma_free(dma_buffer);

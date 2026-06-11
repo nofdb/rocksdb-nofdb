@@ -210,14 +210,14 @@ int SSTableIndexCompressed::FindValue(const Slice& key, std::string* value, NoFC
             }
             uint64_t offset = lba_start * this->_lba_size;
 #ifdef BATCH_SUBMIT
-            NoFClientIO batch_io;
+            NoFIORequest batch_io;
             batch_io.buffer = dma_buffer;
             batch_io.offset = offset;
             batch_io.len = size;
-            std::vector<NoFClientIO> batch_submit;
+            std::vector<NoFIORequest> batch_submit;
             batch_submit.push_back(batch_io);
-            nof_client->batch_read(batch_submit);
-            nof_client->poll_batch_completion();
+            nof_client->submit_local_read_batch(batch_submit);
+            nof_client->wait_local_batch();
 #else
             NOFLOG::LogOperationCompletion completion;
             completion.finished = false;

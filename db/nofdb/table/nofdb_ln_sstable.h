@@ -33,8 +33,8 @@ class NoFDBLNSSTable : public NoFDBSSTable
   Status GetReadSSTables(Slice* sstable, const std::vector<SSMetaData*>& sstable_metas);
   Status WriteSSTable(const Slice& content, SSMetaData* meta, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr) override;
   Status WriteSSTable(const Slice& content, SSMetaData* meta ,uint8_t writer, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr);
-  Status WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFClientIO*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr) override;
-  Status WriteSSTable(const Slice& content, SSMetaData* meta, uint8_t writer, std::vector<NoFClientIO*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr);
+  Status WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFIORequest*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr) override;
+  Status WriteSSTable(const Slice& content, SSMetaData* meta, uint8_t writer, std::vector<NoFIORequest*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr);
   // Status Recover() override;
   // Status Recover(const std::string& from);
   // std::string Encode();

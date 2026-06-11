@@ -396,8 +396,19 @@ int NoFConnManager::submit_io(NoFSubOp* subop, NoFConn* conn, spdk_nvme_qpair* l
       qpair = conn->qpairs_[conn->qpair_cur_];
       conn->qpair_cur_ = (conn->qpair_cur_ + 1) % conn->num_qpair_;
     }
-    uint32_t start_lba = nof_op->get_offset() / conn->ns_block_size_;
-    uint32_t lba_count = nof_op->get_len() / conn->ns_block_size_;
+    uint64_t offset = nof_op->get_offset();
+    uint32_t len = nof_op->get_len();
+    uint32_t block_size = conn->ns_block_size_;
+    if (block_size == 0 || offset % block_size != 0 || len % block_size != 0) {
+      std::cerr << "node " << static_cast<unsigned int>(conn->node_id_)
+                << " io submit alignment failed, offset " << offset
+                << ", len " << len
+                << ", block_size " << block_size << std::endl;
+      send_failed(subop, false);
+      return 0;
+    }
+    uint64_t start_lba = offset / block_size;
+    uint32_t lba_count = len / block_size;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
     subop->submit_time_ = std::chrono::steady_clock::now();
     subop->submit_count_++;

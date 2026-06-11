@@ -97,7 +97,7 @@ Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, uint
 }
 
 
-Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, uint8_t writer, std::vector<NoFClientIO*>* batch_ios, bool is_submit,
+Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, uint8_t writer, std::vector<NoFIORequest*>* batch_ios, bool is_submit,
                                     const InternalKeyComparator* icmp, SSTableIndexCompressed** iterator){
   NOFDB_LOG_INFO("LN WriteSSTable start: level %lu file %lu\n", meta->level, this->sstable_allocator_->SpaceAvailable(meta->level));
   if(NoFDBConfig::calculate_write_amplification){
@@ -167,7 +167,7 @@ Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, cons
   return WriteSSTable(content, meta, 0, icmp, iterator);
 }
 
-Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFClientIO*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp, SSTableIndexCompressed** iterator){
+Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFIORequest*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp, SSTableIndexCompressed** iterator){
   return WriteSSTable(content, meta, 0, batch_ios ,is_submit, icmp, iterator);
 }
 
@@ -409,15 +409,15 @@ Status NoFDBLNSSTable::Get(const InternalKeyComparator& icmp,
 
 Status NoFDBLNSSTable::BatchRead(const std::pair<uint64_t, uint64_t>& lba_max_range, const uint64_t& lba_offset, char* data, bool is_complete){
   Status status = Status::OK();
-  NoFClientIO batch_io;
+  NoFIORequest batch_io;
   batch_io.buffer = data;
   batch_io.offset = lba_max_range.first * this->lba_size_;
   batch_io.len = lba_offset * this->lba_size_;
-  std::vector<NoFClientIO> batch_submit;
+  std::vector<NoFIORequest> batch_submit;
   batch_submit.push_back(batch_io);
-  this->nof_client_->batch_read(batch_submit);
+  this->nof_client_->submit_local_read_batch(batch_submit);
   if(is_complete){
-    this->nof_client_->poll_batch_completion();
+    this->nof_client_->wait_local_batch();
   }
   return status;
 }

@@ -61,7 +61,7 @@ private:
   static Iterator* GetLNIterator(void* arg, const Slice& file_value,
                                  const Comparator* cmp);
   Iterator* MakeCompactionIterator();
-  Status FlushSSTable(NoFDBSSTableBuilder** builder, NoFDBVersionEdit* edit_, SSMetaData* meta, std::vector<NoFClientIO*>* batch_ios, bool is_submit);
+  Status FlushSSTable(NoFDBSSTableBuilder** builder, NoFDBVersionEdit* edit_, SSMetaData* meta, std::vector<NoFIORequest*>* batch_ios, bool is_submit);
   static void DeferCompactionWrite(void* deferred_compaction);
 
   // helpers

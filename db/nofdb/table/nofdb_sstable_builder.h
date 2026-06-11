@@ -21,7 +21,7 @@ class NoFDBSSTableBuilder {
   uint64_t EstimateSizeImpact(const Slice& key, const Slice& value) const;
   Status Apply(const Slice& key, const Slice& value);
   Status Finalise();
-  Status Flush(bool is_batch_flush = false, std::vector<NoFClientIO*>* batch_ios = nullptr, bool is_submit = false, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr);
+  Status Flush(bool is_batch_flush = false, std::vector<NoFIORequest*>* batch_ios = nullptr, bool is_submit = false, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr);
   uint64_t GetSize() const { return (uint64_t)buffer_.size(); }
   SSMetaData* GetMeta() { return meta_; }
   uint64_t GetBufferSize(){

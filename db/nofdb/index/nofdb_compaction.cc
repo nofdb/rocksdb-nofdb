@@ -320,7 +320,7 @@ void NoFDBCompaction::DeferCompactionWrite(void* deferred_compaction)
 // TRACE: Compaction Write SSTable
 Status NoFDBCompaction::FlushSSTable(NoFDBSSTableBuilder** builder,
                                      NoFDBVersionEdit* edit,
-                                     SSMetaData* meta, std::vector<NoFClientIO*>* batch_ios, bool is_submit) 
+                                     SSMetaData* meta, std::vector<NoFIORequest*>* batch_ios, bool is_submit)
 {
   Status status = Status::OK();
   // Setup flush task
@@ -461,7 +461,7 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
   SequenceNumber min_seq = vset_->LastSequence();
   const Comparator* ucmp = vset_->icmp_.user_comparator();
-  std::vector<NoFClientIO*> batch_ios;
+  std::vector<NoFIORequest*> batch_ios;
   uint64_t sstable_num = 0;
   {
     // K-way Merge-sort old SSTables and write new SSTables

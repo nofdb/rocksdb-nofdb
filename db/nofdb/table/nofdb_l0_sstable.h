@@ -50,7 +50,7 @@ public:
   Status ReadSSTable(Slice* sstable, const SSMetaData& meta) override;
   Status GetReadSSTables(Slice* sstable, const std::vector<SSMetaData*>& sstable_metas);
   Status WriteSSTable(const Slice& content, SSMetaData* meta, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr) override;
-  Status WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFClientIO*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr) override;
+  Status WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFIORequest*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr) override;
   // Status Recover() override;
 
   inline NoFDBDiagnostics GetDiagnostics() const override 

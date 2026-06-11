@@ -85,7 +85,7 @@ public:
                      EntryStatus* entry) = 0;
   virtual NoFDBSSTableBuilder* NewBuilder(SSMetaData* meta) = 0;
   virtual Status WriteSSTable(const Slice& content, SSMetaData* meta, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr) = 0;
-  virtual Status WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFClientIO*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr) = 0;
+  virtual Status WriteSSTable(const Slice& content, SSMetaData* meta, std::vector<NoFIORequest*>* batch_ios, bool is_submit, const InternalKeyComparator* icmp = nullptr, SSTableIndexCompressed** iterator = nullptr) = 0;
   virtual Iterator* NewIterator(const SSMetaData& meta, const Comparator* cmp) = 0;
   virtual Iterator* NewIteratorForIndexCache(const SSMetaData& meta, const Comparator* cmp) = 0;
   virtual Status GetNewIterators(const Comparator* cmp, const std::vector<SSMetaData*>& sstable_metas, std::vector<Iterator*>& get_iterators) = 0;
@@ -104,7 +104,7 @@ public:
    * @param is_async is async or not. default: true. !!!currently no use!!!
    */
   Status DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range, uint64_t &lba_offset, 
-                 const char* data, const size_t data_size, bool is_async = true, bool is_batch_flush = false, std::vector<NoFClientIO*>* batch_ios = nullptr, bool is_submit = false);
+                 const char* data, const size_t data_size, bool is_async = true, bool is_batch_flush = false, std::vector<NoFIORequest*>* batch_ios = nullptr, bool is_submit = false);
   
   /** 
    * @brief sub-function of sending write op to SPDK, invoke nof client's interface

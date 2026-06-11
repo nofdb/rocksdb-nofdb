@@ -61,7 +61,7 @@ struct nof_client_worker_stats {
 };
 
 struct nof_client_worker_ctx {
-	nof_client_entry	*entry;
+	nof_client_entry	*entry = nullptr;
 	struct nof_client_worker_stats	stats = {};
 	uint64_t		current_queue_depth = 0;
 	uint64_t		offset_in_ios = 0;
@@ -73,8 +73,8 @@ struct nof_client_worker_ctx {
 
 	TAILQ_HEAD(, perf_task)		completion_tasks;
 
-	struct spdk_histogram_data	*histogram;
-	int				status;
+	struct spdk_histogram_data	*histogram = nullptr;
+	int				status = 0;
 };
 
 struct perf_task {

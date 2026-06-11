@@ -17,7 +17,8 @@ public:
   int init(int whoami, bool dpdk_init=true);
   void shutdown();
   static NoFInitiator* get_instance(); // one instance
-  void nof_submit(NoFSubOp* subop, spdk_nvme_qpair* local_qpair=nullptr);
+  void enqueue_subop_to_background(NoFSubOp* subop);
+  int submit_subop_on_qpair(NoFSubOp* subop, spdk_nvme_qpair* local_qpair);
   void connect(node_id_t node_id, bool qp_failed=false);
   void disconnect(node_id_t node_id);
   const nof_id_vec& get_node_ids() { return node_ids_; }
