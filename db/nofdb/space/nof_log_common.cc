@@ -8,7 +8,7 @@ void LogCompleteFunction(void* ctx, NoFOpAck ack) {
   if(completion->buffer != nullptr){
     spdk_dma_free(completion->buffer);
   }
-  completion->finished = true;
+  completion->finished.store(true, std::memory_order_release);
 }
 } //namespace NOF_LOG_NAMESPACE
 

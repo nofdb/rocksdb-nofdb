@@ -1,6 +1,7 @@
 #ifndef NOF_LOG_COMMON_H
 #define NOF_LOG_COMMON_H
 
+#include <atomic>
 #include <cstdint>
 #include "db/nofdb/space/nof_log_status.h"
 #include "db/nofdb/io/nof_common.h"
@@ -24,7 +25,7 @@ namespace NOF_LOG_NAMESPACE{
 typedef void (*complete_function)(void* ctx, NoFOpAck ack);
 
 typedef struct{
-   bool finished;
+   std::atomic<bool> finished;
    uint64_t error_code;
    void* buffer = nullptr;
 } LogOperationCompletion;

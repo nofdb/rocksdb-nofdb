@@ -153,6 +153,10 @@ Status NoFDBWAL::DirectAppend(const Slice& data, bool alligned)
   completion->error_code = 0;
   Status status = FromStatus(_log.WALAsyncAppend(data.data(), data.size(), nullptr, alligned, NOFLOG::LogCompleteFunction, (void*)completion));
   _lock->unlock();
+  if (!status.ok()) {
+    delete completion;
+    return status;
+  }
   while(!completion->finished){
     usleep(10);
   }
@@ -178,6 +182,10 @@ Status NoFDBWAL::SubmitAppend(const Slice& data, bool alligned, WalOperationComp
   _lock->lock();
   Status status = FromStatus(_log.WALAsyncAppend(data.data(), data.size(), nullptr, alligned, WalCompletionFunction, (void*)ctx));
   _lock->unlock();
+  if (!status.ok()) {
+    ctx->status = 2;
+    return status;
+  }
 #ifdef WITHOUT_DERFER
   while(ctx->status != 2){
     continue;
