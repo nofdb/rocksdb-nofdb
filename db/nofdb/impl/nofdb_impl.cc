@@ -108,21 +108,23 @@ NoFDBImpl::~NoFDBImpl()
   NOFDB_LOG_INFO("INFO: Shutting down NoFDB\n");
   {
     mutex_.Lock();
-    while(true){
-      std::pair<std::string, std::string> item = this->_hotpoint_cache->GetNextHotspotItem();
-      if(item.first == ""){
-        break;
+    if (NoFDBConfig::use_hotpoint_cache && this->_hotpoint_cache != nullptr) {
+      while(true){
+        std::pair<std::string, std::string> item = this->_hotpoint_cache->GetNextHotspotItem();
+        if(item.first == ""){
+          break;
+        }
+        std::string key = item.first;
+        std::string value = item.second;
+        WriteBatch batch;
+        if(value == ""){
+          batch.Delete(key);
+        }else{
+          batch.Put(key, value);
+        }
+        WriteOptions options = rocksdb::WriteOptions();
+        Write(options, &batch);
       }
-      std::string key = item.first;
-      std::string value = item.second;
-      WriteBatch batch;
-      if(value == ""){
-        batch.Delete(key);
-      }else{
-        batch.Put(key, value);
-      }
-      WriteOptions options = rocksdb::WriteOptions();
-      Write(options, &batch);
     }
 
     while (bg_compaction_l0_scheduled_ || AnyLNCompactionScheduled() ||
