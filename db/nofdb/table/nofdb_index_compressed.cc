@@ -1,8 +1,35 @@
 #include "db/nofdb/table/nofdb_index_compressed.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "rocksdb/slice.h"
+#include <cstdint>
 
 namespace ROCKSDB_NAMESPACE{
+
+namespace {
+
+bool IsValidInternalKeyForUserExtraction(const Slice& key) {
+  return key.size() >= kNumInternalBytes;
+}
+
+bool NextEntryOffsetIsValid(const char* data, uint64_t data_size,
+                            const Slice& value, uint64_t* offset) {
+  if (data == nullptr || value.data() == nullptr) {
+    return false;
+  }
+  const uintptr_t base = reinterpret_cast<uintptr_t>(data);
+  const uintptr_t limit = base + data_size;
+  const uintptr_t value_begin = reinterpret_cast<uintptr_t>(value.data());
+  const uintptr_t value_size = static_cast<uintptr_t>(value.size());
+  if (limit < base || value_begin < base || value_begin > limit ||
+      value_size > data_size || value_begin + value_size < value_begin ||
+      value_begin + value_size > limit) {
+    return false;
+  }
+  *offset = static_cast<uint64_t>(value_begin + value_size - base);
+  return true;
+}
+
+}
 
 SSTableIndexCompressed::SSTableIndexCompressed(
         const Comparator* comparator, char* data, uint64_t data_size,
@@ -16,13 +43,17 @@ SSTableIndexCompressed::SSTableIndexCompressed(
         _addr_start(addr_start),
         _lba_size(lba_size){
     this->_index.reserve(100000);
-    this->SeekToFirst();
-    while(this->Valid()){
+    if (_num_restarts == 0 || _kv_pairs_offset > _data_size) {
+      CorruptionError();
+    } else {
+      this->SeekToFirst();
+      while(this->Valid()){
         this->Next();
+      }
     }
     if(delete_data){
-        delete[] this->_data;
-        this->_data = nullptr;
+      delete[] this->_data;
+      this->_data = nullptr;
     }
 }
 
@@ -70,6 +101,10 @@ void SSTableIndexCompressed::Prev(){
 }
 
 void SSTableIndexCompressed::Seek(const Slice& target){
+    if (!IsValidInternalKeyForUserExtraction(target)) {
+        CorruptionError();
+        return;
+    }
     Slice target_ptr_stripped = ExtractUserKey(target);
     uint64_t left = 0;
     uint64_t right = _num_restarts - 1;
@@ -77,6 +112,10 @@ void SSTableIndexCompressed::Seek(const Slice& target){
     int current_key_compare = 0;
 
     if (Valid()) {
+        if (!IsValidInternalKeyForUserExtraction(_key)) {
+            CorruptionError();
+            return;
+        }
         current_key_compare = Compare(ExtractUserKey(_key), target_ptr_stripped);
         if (current_key_compare < 0) {
             left = _restart_index;
@@ -99,6 +138,10 @@ void SSTableIndexCompressed::Seek(const Slice& target){
             return;
         }
         Slice mid_key(key_ptr, non_shared);
+        if (!IsValidInternalKeyForUserExtraction(mid_key)) {
+            CorruptionError();
+            return;
+        }
         if (Compare(ExtractUserKey(mid_key), target_ptr_stripped) < 0) {
             left = mid;
         } else {
@@ -115,6 +158,10 @@ void SSTableIndexCompressed::Seek(const Slice& target){
         if (!ParseNextKey()) {
             return;
         }
+        if (!IsValidInternalKeyForUserExtraction(_key)) {
+            CorruptionError();
+            return;
+        }
         if (Compare(ExtractUserKey(_key), target_ptr_stripped) >= 0) {
             if (Compare(ExtractUserKey(_key), target_ptr_stripped) != 0) {
                 _current = _data_size;
@@ -128,6 +175,9 @@ void SSTableIndexCompressed::Seek(const Slice& target){
 }
 
 int SSTableIndexCompressed::FindValue(const Slice& key, std::string* value, NoFClient* nof_client) const{
+    if (!IsValidInternalKeyForUserExtraction(key)) {
+        return NOT_FOUND;
+    }
     Status status = Status::OK();
     Slice target_ptr_stripped = ExtractUserKey(key);
     auto it = _index.seek(target_ptr_stripped.ToString());
@@ -196,6 +246,10 @@ void SSTableIndexCompressed::SeekToRestartPoint(uint64_t index){
     _key.clear();
     _restart_index = index;
     uint64_t offset = GetRestartPoint(index);
+    if (offset >= _data_size) {
+        CorruptionError();
+        return;
+    }
     _value = Slice(_data + offset, 0);
 }
 
@@ -212,7 +266,13 @@ void SSTableIndexCompressed::CorruptionError(){
 }
 
 bool SSTableIndexCompressed::ParseNextKey() {
-  _current = NextEntryOffset();
+  if (!_status.ok()) {
+    return false;
+  }
+  if (!NextEntryOffsetIsValid(_data, _data_size, _value, &_current)) {
+    CorruptionError();
+    return false;
+  }
   const char* p = _data + _current;
   const char* limit = _data + _data_size;
   if (p >= limit) {
@@ -230,6 +290,10 @@ bool SSTableIndexCompressed::ParseNextKey() {
   } else {
     _key.resize(shared);
     _key.append(p, non_shared);
+    if (!IsValidInternalKeyForUserExtraction(_key)) {
+      CorruptionError();
+      return false;
+    }
     IndexValueMap value;
     value.str_key = _key;
     const uint64_t value_offset = static_cast<uint64_t>(p + non_shared - _data) + this->_addr_start;

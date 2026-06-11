@@ -115,10 +115,11 @@ class SSTableIndexCompressed : public Iterator {
   int FindValue(const Slice& key, std::string* value, NoFClient* nof_client) const;
 
   bool Valid() const override {
-    return _current < _data_size && _current >= _kv_pairs_offset &&
+    return _status.ok() && _current < _data_size && _current >= _kv_pairs_offset &&
           _restart_index <= _num_restarts;
   }
   Status status() const override { return _status; }
+  bool ok() const { return _status.ok(); }
   Slice key() const override {
     assert(Valid());
     return _key;

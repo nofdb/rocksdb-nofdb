@@ -70,14 +70,22 @@ Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, uint
     }
     char* data = (char*)content.data();
     if (NoFDBConfig::use_sstable_encoding){
+      if (content.size() < 2 * sizeof(uint64_t)) {
+        NOFDB_LOG_ERROR("ERROR: LN SSTable: Corrupt table header size %lu\n", content.size());
+        return Status::Corruption("bad encoded SSTable header");
+      }
       uint64_t size = DecodeFixed64(data);
       uint64_t count = DecodeFixed64(data + sizeof(uint64_t));
-      if (size == 0) {
+      if (size == 0 || size > content.size() || count == 0) {
         NOFDB_LOG_ERROR("ERROR: LN SSTable: Corrupt table SIZE %lu COUNT %lu \n", size, count);
-        return status;
+        return Status::Corruption("bad encoded SSTable index");
       }
       NOFDB_LOG_INFO("NewIteratorForIndexCache end\n");
       *iterator = new SSTableIndexCompressed(icmp->user_comparator(), data, size, count, meta->LBAInfo.lba_start_ * this->lba_size_, this->lba_size_, false);
+      if (!(*iterator)->ok()) {
+        NOFDB_LOG_ERROR("ERROR: LN SSTable: Corrupt index while creating cache iterator\n");
+        return (*iterator)->status();
+      }
     }else{
       NOFDB_LOG_ERROR("WriteSSTable: index_cache only support encoding\n");
       return status;
@@ -129,14 +137,22 @@ Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, uint
     }
     char* data = (char*)content.data();
     if (NoFDBConfig::use_sstable_encoding){
+      if (content.size() < 2 * sizeof(uint64_t)) {
+        NOFDB_LOG_ERROR("ERROR: LN SSTable: Corrupt table header size %lu\n", content.size());
+        return Status::Corruption("bad encoded SSTable header");
+      }
       uint64_t size = DecodeFixed64(data);
       uint64_t count = DecodeFixed64(data + sizeof(uint64_t));
-      if (size == 0) {
+      if (size == 0 || size > content.size() || count == 0) {
         NOFDB_LOG_ERROR("ERROR: LN SSTable: Corrupt table SIZE %lu COUNT %lu \n", size, count);
-        return status;
+        return Status::Corruption("bad encoded SSTable index");
       }
       NOFDB_LOG_INFO("NewIteratorForIndexCache end\n");
       *iterator = new SSTableIndexCompressed(icmp->user_comparator(), data, size, count, meta->LBAInfo.lba_start_ * this->lba_size_, this->lba_size_, false);
+      if (!(*iterator)->ok()) {
+        NOFDB_LOG_ERROR("ERROR: LN SSTable: Corrupt index while creating cache iterator\n");
+        return (*iterator)->status();
+      }
     }else{
       NOFDB_LOG_ERROR("WriteSSTable: index_cache only support encoding\n");
       return status;

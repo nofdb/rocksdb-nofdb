@@ -28,7 +28,7 @@ class SSTableIteratorCompressed : public Iterator {
     // std::cout << "    constraints: current_ < data_size_ and current_ >= kv_pairs_offset_ and restart_index_ <= num_restarts_" << std::endl;
     // #endif
 
-    return current_ < data_size_ && current_ >= kv_pairs_offset_ &&
+    return status_.ok() && current_ < data_size_ && current_ >= kv_pairs_offset_ &&
           restart_index_ <= num_restarts_;
   }
   Status status() const override { return status_; }

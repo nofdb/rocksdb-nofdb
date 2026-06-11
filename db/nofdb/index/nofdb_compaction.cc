@@ -357,13 +357,19 @@ Status NoFDBCompaction::FlushSSTable(NoFDBSSTableBuilder** builder,
     // TRACE: Flush Compaction
     if(NoFDBConfig::insert_cache_while_create_new_sstable){
       SSTableIndexCompressed** iterator = new SSTableIndexCompressed*[1];
+      *iterator = nullptr;
       status = current_builder->Flush(true, batch_ios, is_submit, &(this->vset_->icmp_), iterator);
-      if(NoFDBConfig::use_index_cache){
+      if (!status.ok() || *iterator == nullptr || !(*iterator)->ok()) {
+        NOFDB_LOG_ERROR("ERROR: Compaction: invalid SSTable cache iterator\n");
+        if (status.ok()) {
+          status = Status::Corruption("invalid SSTable cache iterator");
+        }
+      } else if(NoFDBConfig::use_index_cache){
         this->vset_->_index_cache->InsertCache(*meta, *iterator);
       }
-      if(NoFDBConfig::use_global_index_cache){
+      if(status.ok() && NoFDBConfig::use_global_index_cache){
         this->vset_->_global_index_cache->InsertCache(*iterator);
-      }else if(NoFDBConfig::use_flatmap_cache){
+      }else if(status.ok() && NoFDBConfig::use_flatmap_cache){
         this->vset_->_flatmap_cache->InsertCache(*iterator);
       }
     }else{
@@ -473,6 +479,8 @@ Status NoFDBCompaction::DoCompaction(NoFDBVersionEdit* edit)
         has_current_user_key = false;
         last_sequence_for_key = kMaxSequenceNumber;
         NOFDB_LOG_ERROR("ERROR: Compaction: Invalid key found\n");
+        s = Status::Corruption("invalid internal key during NoFDB compaction");
+        break;
       } else {
         if (!has_current_user_key ||
             ucmp->Compare(ikey.user_key, Slice(current_user_key)) != 0) {

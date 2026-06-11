@@ -3,8 +3,35 @@
 #include "db/nofdb/table/nofdb_sstable_reader.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "rocksdb/slice.h"
+#include <cstdint>
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+bool IsValidInternalKeyForUserExtraction(const Slice& key) {
+  return key.size() >= kNumInternalBytes;
+}
+
+bool NextEntryOffsetIsValid(const char* data, uint64_t data_size,
+                            const Slice& value, uint64_t* offset) {
+  if (data == nullptr || value.data() == nullptr) {
+    return false;
+  }
+  const uintptr_t base = reinterpret_cast<uintptr_t>(data);
+  const uintptr_t limit = base + data_size;
+  const uintptr_t value_begin = reinterpret_cast<uintptr_t>(value.data());
+  const uintptr_t value_size = static_cast<uintptr_t>(value.size());
+  if (limit < base || value_begin < base || value_begin > limit ||
+      value_size > data_size || value_begin + value_size < value_begin ||
+      value_begin + value_size > limit) {
+    return false;
+  }
+  *offset = static_cast<uint64_t>(value_begin + value_size - base);
+  return true;
+}
+
+}
 
 SSTableIteratorCompressed::SSTableIteratorCompressed(
     const Comparator* comparator, char* data, uint64_t data_size,
@@ -17,7 +44,9 @@ SSTableIteratorCompressed::SSTableIteratorCompressed(
       restart_index_(0),
       data_size_(data_size),
       is_spdk_zmalloc_(is_spdk_zmalloc){
-  assert(num_restarts_ > 0);
+  if (num_restarts_ == 0 || kv_pairs_offset_ > data_size_) {
+    CorruptionError();
+  }
 }
 
 SSTableIteratorCompressed::~SSTableIteratorCompressed(){
@@ -41,6 +70,10 @@ void SSTableIteratorCompressed::SeekToRestartPoint(uint64_t index) {
 
   // ParseNextKey() starts at the end of value_, so set value_ accordingly
   uint64_t offset = GetRestartPoint(index);
+  if (offset >= data_size_) {
+    CorruptionError();
+    return;
+  }
   value_ = Slice(data_ + offset, 0);
 }
 
@@ -92,6 +125,10 @@ void SSTableIteratorCompressed::SeekForPrev(const Slice& target) {
 }
 
 void SSTableIteratorCompressed::Seek(const Slice& target) {
+  if (!IsValidInternalKeyForUserExtraction(target)) {
+    CorruptionError();
+    return;
+  }
   Slice target_ptr_stripped = ExtractUserKey(target);
   // Binary search in restart array to find the last restart point
   // with a key < target
@@ -101,6 +138,10 @@ void SSTableIteratorCompressed::Seek(const Slice& target) {
   int current_key_compare = 0;
 
   if (Valid()) {
+    if (!IsValidInternalKeyForUserExtraction(key_)) {
+      CorruptionError();
+      return;
+    }
     // If we're already scanning, use the current position as a starting
     // point. This is beneficial if the key we're seeking to is ahead of the
     // current position.
@@ -128,6 +169,10 @@ void SSTableIteratorCompressed::Seek(const Slice& target) {
       return;
     }
     Slice mid_key(key_ptr, non_shared);
+    if (!IsValidInternalKeyForUserExtraction(mid_key)) {
+      CorruptionError();
+      return;
+    }
     if (Compare(ExtractUserKey(mid_key), target_ptr_stripped) < 0) {
       // Key at "mid" is smaller than "target".  Therefore all
       // blocks before "mid" are uninteresting.
@@ -152,6 +197,10 @@ void SSTableIteratorCompressed::Seek(const Slice& target) {
   // Linear search (within restart block) for first key >= target
   while (true) {
     if (!ParseNextKey()) {
+      return;
+    }
+    if (!IsValidInternalKeyForUserExtraction(key_)) {
+      CorruptionError();
       return;
     }
     if (Compare(ExtractUserKey(key_), target_ptr_stripped) >= 0) {
@@ -181,7 +230,13 @@ void SSTableIteratorCompressed::CorruptionError() {
 }
 
 bool SSTableIteratorCompressed::ParseNextKey() {
-  current_ = NextEntryOffset();
+  if (!status_.ok()) {
+    return false;
+  }
+  if (!NextEntryOffsetIsValid(data_, data_size_, value_, &current_)) {
+    CorruptionError();
+    return false;
+  }
   const char* p = data_ + current_;
   const char* limit = data_ + data_size_;
   if (p >= limit) {
@@ -201,6 +256,10 @@ bool SSTableIteratorCompressed::ParseNextKey() {
   } else {
     key_.resize(shared);
     key_.append(p, non_shared);
+    if (!IsValidInternalKeyForUserExtraction(key_)) {
+      CorruptionError();
+      return false;
+    }
     value_ = Slice(p + non_shared, value_length);
     while (restart_index_ + 1 < num_restarts_ &&
            GetRestartPoint(restart_index_ + 1) < current_) {
