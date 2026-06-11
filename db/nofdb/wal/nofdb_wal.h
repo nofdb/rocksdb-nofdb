@@ -61,6 +61,10 @@ public:
     _lock->unlock();
     return space_left;}
   inline size_t SpaceNeeded(const size_t size, const uint64_t thread_id) {
+    if (!_buffered) {
+      const size_t direct_size = KHeaderWAL + KHeaderEntry + size;
+      return ((direct_size + _buffsize - 1) / _buffsize) * _buffsize;
+    }
     return _buff_pos[thread_id] + size + _thread_num * _buffsize;
   }
   inline bool SpaceLeft(const size_t size, uint64_t thread_id) {
