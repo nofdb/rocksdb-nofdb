@@ -62,8 +62,10 @@ bool NoFDBMemtable::Get(const ReadOptions& options, const LookupKey& lkey,
 }
 
 bool NoFDBMemtable::ShouldScheduleFlush() {
-  // (* 1.2 leaves buffer space for serialisation)
-  size_t current_size = _mem->GetMemTable()->ApproximateMemoryUsage() * 1.2;
+  // Use logical payload bytes for the foreground flush threshold. RocksDB's
+  // ApproximateMemoryUsage() includes arena/rep allocation and can be larger
+  // than an empty NoFDB memtable's write budget.
+  size_t current_size = _mem->GetMemTable()->get_data_size() * 1.2;
   size_t allowed_size = _write_buffer_size;
   return current_size > allowed_size;
 }
