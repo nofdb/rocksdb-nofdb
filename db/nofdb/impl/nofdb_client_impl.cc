@@ -83,7 +83,9 @@ Status NoFDBImpl::Delete(const WriteOptions& options, const Slice& key){
   return Delete(options, key, 0);
 }
 
-Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t parallel_number) {
+Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id,
+                                   uint8_t parallel_number,
+                                   bool non_blocking_on_pending_refs) {
   //mutex_.AssertHeld();
   Status status;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
@@ -99,6 +101,10 @@ Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t para
     if (!mem_[parallel_number]->ShouldScheduleFlush() && wal_[parallel_number][thread_id]->SpaceLeft(size + _bytes_in_direct_submit, thread_id)) {
       _bytes_in_direct_submit += size;
       return Status::OK();
+    }
+    if (non_blocking_on_pending_refs && mem_[parallel_number]->Getref() > 2) {
+      return Status::Busy(
+          "NoFDB async write must reap pending memtable refs before making room");
     }
     mem_[parallel_number]->Unref();
     _lock->unlock();
@@ -307,7 +313,8 @@ Status NoFDBImpl::SubmitAsyncWrite(const WriteOptions& options,
   _lock_imm_and_version_ref->unlock();
 
   Slice write_contents = WriteBatchInternal::Contents(updates);
-  status = MakeRoomForWrite(write_contents.size(), thread_id, striped_index);
+  status = MakeRoomForWrite(write_contents.size(), thread_id, striped_index,
+                            true);
   NoFDBMemtable* memtable = mem_[striped_index];
   NoFDBWAL* wal = wal_[striped_index][thread_id];
   _lock->unlock();

@@ -235,7 +235,9 @@ public:
       std::vector<std::string>* const output_file_names = nullptr,
       CompactionJobInfo* compaction_job_info = nullptr) override;
 
-  Status MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t parallel_number);
+  Status MakeRoomForWrite(size_t size, uint64_t thread_id,
+                          uint8_t parallel_number,
+                          bool non_blocking_on_pending_refs = false);
   void MaybeScheduleFlush(uint8_t parallel_number);
   bool AnyFlushScheduled();
   bool AnyLNCompactionScheduled();
