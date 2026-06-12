@@ -22,6 +22,9 @@ static void nvme_polling_qpair_disconnected_cb(spdk_nvme_qpair* qpair, void* arg
 static void send_failed(NoFSubOp* subop, bool resubmit, bool eio=false)
 {
   NoFSubOpRetCode status;
+  if (subop->retry_policy_ == NoFSubOpRetryPolicy::NoRetry) {
+    resubmit = false;
+  }
   if (!resubmit) {
     status = NoFSubOpRetCode::InternalError;
   } else {

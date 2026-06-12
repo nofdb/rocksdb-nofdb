@@ -570,7 +570,8 @@ int NoFClient::submit_local_replicated_write_batch(
     // construct replication
     nof_subop_vec nof_subops;
     for (node_id_t node_id: node_ids_) {
-      nof_subops.emplace_back(this, node_id, nof_op, true); 
+      nof_subops.emplace_back(this, node_id, nof_op, true,
+                              NoFSubOpRetryPolicy::NoRetry);
     }
     local_conn_manager->GetCtx()->num_running++;
     nof_op->set_subops(std::move(nof_subops));
@@ -596,7 +597,8 @@ int NoFClient::submit_local_read_batch(
                                                                          local_cb_fn, local_conn_manager->GetCtx());
     // construct replication
     nof_subop_vec nof_subops;
-    nof_subops.emplace_back(this, whoami_, nof_op, true); // TODO: Load Balance
+    nof_subops.emplace_back(this, whoami_, nof_op, true,
+                            NoFSubOpRetryPolicy::NoRetry); // TODO: Load Balance
     nof_op->set_subops(std::move(nof_subops));
     // add to submit_subops
     submit_subops.emplace_back(nof_op->get_subop(0));
