@@ -1,4 +1,5 @@
 #include "nof_initiator.h"
+#include <cstdio>
 #include <sys/prctl.h>
 # include <sched.h>
 #include "db/nofdb/nofdb_config_default.h"
@@ -164,6 +165,13 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
       spdk_env_opts env_opt;
       spdk_env_opts_init(&env_opt);
       env_opt.shm_id = ROCKSDB_NAMESPACE::NoFDBConfig::shm_id;
+      const int core_id =
+          ROCKSDB_NAMESPACE::NoFDBConfig::initiator_core_id + whoami_;
+      char core_mask[32];
+      std::snprintf(core_mask, sizeof(core_mask), "0x%llx",
+                    1ULL << static_cast<unsigned int>(core_id));
+      env_opt.core_mask = core_mask;
+      env_opt.mem_size = ROCKSDB_NAMESPACE::NoFDBConfig::spdk_env_mem_size_mb;
       int rc = spdk_env_init(&env_opt);
       if (rc < 0) {
         std::cerr << "failed to init env, please use root and alloc hugepages, rc " << rc << std::endl;
