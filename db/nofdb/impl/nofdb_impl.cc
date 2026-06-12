@@ -15,6 +15,7 @@
 #include "db/memtable.h"
 #include "db/nofdb/index/nofdb_compaction.h"
 #include "db/nofdb/index/nofdb_version.h"
+#include "db/nofdb/index/nofdb_version_edit.h"
 #include "db/nofdb/index/nofdb_version_set.h"
 
 #include "db/nofdb/meta/nofdb_manifest.h"
@@ -393,6 +394,33 @@ Status NoFDBImpl::Recover()
 {
   NOFDB_LOG_INFO("INFO: recovering NoFDB\n");
   Status status;
+
+  if (options_.nofdb_force_fresh) {
+    NOFDB_LOG_INFO("INFO: force fresh NoFDB raw-device metadata\n");
+    status = manifest_->Reset();
+    if (!status.ok()) {
+      NOFDB_LOG_ERROR("manifest fresh reset fail\n");
+      return status;
+    }
+
+    for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
+      status = wal_man_[i]->ResetAllForFreshOpen();
+      if (!status.ok()) {
+        NOFDB_LOG_ERROR("wal fresh reset fail\n");
+        return status;
+      }
+    }
+
+    NoFDBVersionEdit edit;
+    status = versions_->LogAndApply(&edit, nullptr);
+    if (!status.ok()) {
+      NOFDB_LOG_ERROR("fresh version init fail\n");
+      return status;
+    }
+    versions_->SetLastSequence(0);
+    RecoverBackgroundFlow();
+    return Status::OK();
+  }
 
   uint64_t before = NOFDB_DIAG_TIME_START(clock_);
   NOFDB_LOG_INFO("INFO: recover version begin\n");

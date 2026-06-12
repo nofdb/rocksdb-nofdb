@@ -194,6 +194,28 @@ Status NoFDBWALManager<N>::ResetOldWALs() {
 }
 
 template <std::size_t N>
+Status NoFDBWALManager<N>::ResetAllForFreshOpen() {
+  NOFDB_LOG_INFO("ResetAllForFreshOpen start\n");
+  lock->lock();
+  Status status;
+  for (size_t i = 0; i < N; ++i) {
+    status = wals_[i]->Reset();
+    if (!status.ok()) {
+      lock->unlock();
+      return status;
+    }
+  }
+  wal_head_ = 0;
+  wal_tail_ = N - 1;
+  current_wal_ = nullptr;
+  _client_write_bytes = 0;
+  _wal_write_bytes = 0;
+  lock->unlock();
+  NOFDB_LOG_INFO("ResetAllForFreshOpen end\n");
+  return Status::OK();
+}
+
+template <std::size_t N>
 Status NoFDBWALManager<N>::Recover(NoFDBMemtable* mem, SequenceNumber* seq) {
   Status s = Status::OK();
   // Recover WAL pointers

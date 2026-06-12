@@ -35,6 +35,7 @@ class NoFDBWALManager : public RefCounter {
   NoFDBWAL* GetCurrentWAL(uint64_t version);
   Status NewWAL(NoFDBWAL* before_wal, NoFDBWAL** wal, uint64_t thread_id, uint64_t version);
   Status ResetOldWALs();
+  Status ResetAllForFreshOpen();
   Status Recover(NoFDBMemtable* mem, SequenceNumber* seq);
 
   std::vector<std::pair<std::string, const TimingCounter>> GetAdditionalWALStatistics();

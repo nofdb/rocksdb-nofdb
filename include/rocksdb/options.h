@@ -463,6 +463,9 @@ struct DBOptions {
   uint8_t whoami;
   uint64_t is_degraded_service = false;
   uint64_t whoami_of_current_process;
+  // Start from a fresh NoFDB raw-device metadata state. This is intended for
+  // controlled experiments that reuse the same device without full prewrite.
+  bool nofdb_force_fresh = false;
 #endif
 
   // If true, the database will be created if it is missing.
