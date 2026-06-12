@@ -105,6 +105,7 @@ void NoFDBAsyncReadTicket::ResetForSubmit() {
   value_ = nullptr;
   mem_.fill(nullptr);
   imm_.fill(nullptr);
+  sealed_imm_.clear();
   version_ = nullptr;
   refs_held_ = false;
   plan_.Clear();
@@ -130,6 +131,7 @@ void NoFDBAsyncReadTicket::ResetAfterReap() {
   value_ = nullptr;
   mem_.fill(nullptr);
   imm_.fill(nullptr);
+  sealed_imm_.clear();
   version_ = nullptr;
   refs_held_ = false;
   plan_.Clear();
@@ -206,6 +208,12 @@ void NoFDBImpl::ReleaseAsyncReadRefs(NoFDBAsyncReadTicket* ticket) {
       ticket->imm_[i] = nullptr;
     }
   }
+  for (NoFDBMemtable* memtable : ticket->sealed_imm_) {
+    if (memtable != nullptr) {
+      memtable->Unref();
+    }
+  }
+  ticket->sealed_imm_.clear();
   if (ticket->version_ != nullptr) {
     _lock_imm_and_version_ref->lock();
     ticket->version_->Unref();
@@ -515,6 +523,12 @@ Status NoFDBImpl::SubmitAsyncGet(const ReadOptions& options, const Slice& key,
     if (ticket->imm_[i] != nullptr) {
       ticket->imm_[i]->Ref();
     }
+    for (const auto& epoch : sealed_mem_epochs_[i]) {
+      if (epoch.memtable != nullptr && epoch.memtable != ticket->imm_[i]) {
+        epoch.memtable->Ref();
+        ticket->sealed_imm_.push_back(epoch.memtable);
+      }
+    }
   }
   ticket->version_ = versions_->current();
   ticket->version_->Ref();
@@ -541,6 +555,18 @@ Status NoFDBImpl::SubmitAsyncGet(const ReadOptions& options, const Slice& key,
     } else if (ticket->imm_[i] != nullptr &&
                ticket->imm_[i]->Get(options, *ticket->lookup_key(), &tmp,
                                     &candidate_status, &seq_pot)) {
+      if (!found || seq_pot > seq) {
+        found = true;
+        seq = seq_pot;
+        found_status = candidate_status;
+        *ticket->value_ = tmp;
+      }
+    }
+  }
+  for (NoFDBMemtable* memtable : ticket->sealed_imm_) {
+    Status candidate_status;
+    if (memtable->Get(options, *ticket->lookup_key(), &tmp,
+                      &candidate_status, &seq_pot)) {
       if (!found || seq_pot > seq) {
         found = true;
         seq = seq_pot;

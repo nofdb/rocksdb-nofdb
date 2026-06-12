@@ -5,6 +5,7 @@
 #define ROCKSDB_PLATFORM_POSIX
 #endif
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -238,6 +239,9 @@ public:
   Status MakeRoomForWrite(size_t size, uint64_t thread_id,
                           uint8_t parallel_number,
                           bool non_blocking_on_pending_refs = false);
+  Status MakeRoomForDirectWrite(size_t aligned_wal_size, uint64_t thread_id,
+                                uint8_t parallel_number,
+                                bool non_blocking_on_pending_refs = false);
   void MaybeScheduleFlush(uint8_t parallel_number);
   bool AnyFlushScheduled();
   bool AnyLNCompactionScheduled();
@@ -251,8 +255,14 @@ public:
   static void BGCompactionL0Work(void* db);
   void BackgroundFlushCall(uint8_t parallel_number);
   void BackgroundFlush(uint8_t parallel_number);
-  Status FlushL0SSTables(std::vector<SSMetaData>& metas, uint8_t parallel_number);
-  Status FlushL0SSTables(std::vector<SSMetaData>& metas, uint8_t parallel_number, const InternalKeyComparator* icmp, std::vector<SSTableIndexCompressed*>& iterators);
+  Status FlushL0SSTables(std::vector<SSMetaData>& metas,
+                          uint8_t parallel_number,
+                          NoFDBMemtable* memtable);
+  Status FlushL0SSTables(std::vector<SSMetaData>& metas,
+                          uint8_t parallel_number,
+                          NoFDBMemtable* memtable,
+                          const InternalKeyComparator* icmp,
+                          std::vector<SSTableIndexCompressed*>& iterators);
   Status CompactMemtable(uint8_t parallel_number);
   void BackgroundCompactionCall(int number);
   void BackgroundCompaction(int number);
@@ -371,6 +381,8 @@ public:
     std::thread::id owner_thread;
     std::deque<NoFDBAsyncWriteTicket*> frontier;
     Status frontier_status;
+    uint64_t next_sequence = 0;
+    uint64_t sequence_limit = 0;
   };
 
   struct AsyncReadThreadState {
@@ -385,11 +397,18 @@ public:
   };
 
   struct Writer;
+  struct SealedMemtableEpoch {
+    NoFDBMemtable* memtable = nullptr;
+    std::vector<NoFDBWAL*> protected_wals;
+    uint64_t mem_epoch_id = 0;
+  };
+
   Status Recover();
   Status RemoveObsoleteZonesL0();
   Status RemoveObsoleteZonesLN();
   AsyncWriteThreadState* GetAsyncWriteThreadState(uint64_t thread_id);
   Status ValidateAsyncWriteThread(AsyncWriteThreadState* state);
+  uint64_t AllocateAsyncWriteSequence(AsyncWriteThreadState* state);
   void AdvanceAsyncWriteFrontier(AsyncWriteThreadState* state);
   Status AsyncWriteResult(const NoFDBAsyncWriteTicket& ticket) const;
   AsyncReadThreadState* GetAsyncReadThreadState(uint64_t thread_id);
@@ -404,6 +423,13 @@ public:
   Status DecodeAsyncReadCandidate(NoFDBAsyncReadTicket* ticket);
   void CompleteAsyncReadTicket(NoFDBAsyncReadTicket* ticket, Status status,
                                NoFDBAsyncReadSource source);
+  bool HasSealedMemtableEpochs(uint8_t parallel_number) const;
+  void RefreshImmutableAlias(uint8_t parallel_number);
+  void CaptureActiveWALRefsForMemEpoch(uint8_t parallel_number);
+  void ReleaseWALRefs(std::vector<NoFDBWAL*>* wal_refs);
+  Status RotateDirectWALs(uint8_t parallel_number, uint64_t thread_id);
+  Status SealActiveMemtableForDirectWrite(uint8_t parallel_number,
+                                          uint64_t thread_id);
 
   void PrintCompactionStats();
   void PrintSSTableStats();
@@ -442,6 +468,12 @@ public:
   std::array<std::array<NoFDBWAL*, NoFDBConfig::nofdb_thread_num>, NoFDBConfig::lower_concurrency> wal_;
   std::array<NoFDBMemtable*, NoFDBConfig::lower_concurrency> mem_;
   std::array<NoFDBMemtable*, NoFDBConfig::lower_concurrency> imm_;
+  std::array<std::deque<SealedMemtableEpoch>, NoFDBConfig::lower_concurrency> sealed_mem_epochs_;
+  std::array<std::vector<NoFDBWAL*>, NoFDBConfig::lower_concurrency> active_mem_wal_refs_;
+  std::array<uint64_t, NoFDBConfig::lower_concurrency> active_mem_epoch_id_;
+  std::array<uint64_t, NoFDBConfig::lower_concurrency> next_mem_epoch_id_;
+  std::array<uint64_t, NoFDBConfig::lower_concurrency> active_mem_wal_epoch_count_;
+  std::array<uint64_t, NoFDBConfig::lower_concurrency> next_wal_epoch_id_;
   uint8_t writer_striper_{0};
 
   // Threading variables

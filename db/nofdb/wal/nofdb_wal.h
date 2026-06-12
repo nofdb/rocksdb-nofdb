@@ -8,6 +8,7 @@
 #include "db/nofdb/utils/nofdb_diagnostics.h"
 #include "db/nofdb/memtable/nofdb_memtable.h"
 #include "db/nofdb/wal/nofdb_committer.h"
+#include "db/nofdb/wal/nofdb_wal_record.h"
 #include "db/nofdb/wal/nofdb_wal_spinlock.h"
 #include "db/nofdb/space/nof_append_log.h"
 #include "db/nofdb/space/nof_log_common.h"
@@ -57,6 +58,9 @@ public:
   Status SubmitDirectForegroundAppend(const Slice& data, uint64_t thread_id,
                                       uint64_t sequence_nr,
                                       NoFDBWALAppendTicket* ticket);
+  Status SubmitDirectForegroundPut(const Slice& key, const Slice& value,
+                                   uint64_t thread_id, uint64_t sequence_nr,
+                                   NoFDBWALAppendTicket* ticket);
   Status CheckDirectForegroundAppend(NoFDBWALAppendTicket* ticket,
                                      bool* durable);
   Status WaitDirectForegroundAppend(NoFDBWALAppendTicket* ticket);
@@ -90,6 +94,26 @@ public:
       return ((direct_size + _buffsize - 1) / _buffsize) * _buffsize;
     }
     return _buff_pos[thread_id] + size + _thread_num * _buffsize;
+  }
+  inline Status CompactPutSpaceNeeded(const Slice& key, const Slice& value,
+                                      uint64_t* aligned_len) {
+    uint64_t logical_len = 0;
+    return nofdb_wal_record::CompactPutWALSize(key, value, _buffsize,
+                                               &logical_len, aligned_len);
+  }
+  inline bool SpaceLeftDirectAligned(const size_t aligned_len) {
+    _lock->lock();
+    bool have_space = _log.SpaceLeft(aligned_len, true);
+    _lock->unlock();
+    return have_space;
+  }
+  inline bool SpaceLeftCompactPut(const Slice& key, const Slice& value) {
+    uint64_t aligned_len = 0;
+    Status status = CompactPutSpaceNeeded(key, value, &aligned_len);
+    if (!status.ok()) {
+      return false;
+    }
+    return SpaceLeftDirectAligned(aligned_len);
   }
   inline bool SpaceLeft(const size_t size, uint64_t thread_id) {
     _lock->lock();

@@ -38,6 +38,18 @@ Status NoFDBMemtable::Write(const WriteOptions& options, WriteBatch* updates)
   return WriteBatchInternal::InsertInto(updates, this->_mem, nullptr, nullptr, false, 0, nullptr, true);
 }
 
+Status NoFDBMemtable::Put(const WriteOptions& options, const Slice& key,
+                          const Slice& value, SequenceNumber sequence) {
+  (void)options;
+  MemTablePostProcessInfo post_process_info;
+  Status status = _mem->GetMemTable()->Add(
+      sequence, kTypeValue, key, value, nullptr, true, &post_process_info);
+  if (status.ok()) {
+    _mem->GetMemTable()->BatchPostProcess(post_process_info);
+  }
+  return status;
+}
+
 bool NoFDBMemtable::Get(const ReadOptions& options, const LookupKey& lkey,
                         std::string* value, Status* s, SequenceNumber* seq) 
 {

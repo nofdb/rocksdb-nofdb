@@ -7,6 +7,7 @@
 
 #include "db/nofdb/wal/nofdb_committer.h"
 #include "db/nofdb/wal/nofdb_wal.h"
+#include "db/nofdb/wal/nofdb_wal_record.h"
 #include "util/coding.h"
 #include "util/crc32c.h"
 
@@ -44,6 +45,22 @@ Status NoFDBWALPipelineState::Submit(
     NoFDBWAL* wal, const Slice& data, uint64_t thread_id,
     uint64_t sequence_nr, uint32_t wal_version,
     NoFDBWALAppendTicket* public_ticket) {
+  return SubmitRecord(wal, &data, nullptr, nullptr, thread_id, sequence_nr,
+                      wal_version, public_ticket);
+}
+
+Status NoFDBWALPipelineState::SubmitPut(
+    NoFDBWAL* wal, const Slice& key, const Slice& value, uint64_t thread_id,
+    uint64_t sequence_nr, uint32_t wal_version,
+    NoFDBWALAppendTicket* public_ticket) {
+  return SubmitRecord(wal, nullptr, &key, &value, thread_id, sequence_nr,
+                      wal_version, public_ticket);
+}
+
+Status NoFDBWALPipelineState::SubmitRecord(
+    NoFDBWAL* wal, const Slice* data, const Slice* key, const Slice* value,
+    uint64_t thread_id, uint64_t sequence_nr, uint32_t wal_version,
+    NoFDBWALAppendTicket* public_ticket) {
   if (wal == nullptr || public_ticket == nullptr || public_ticket->impl_ != nullptr) {
     return Status::InvalidArgument("invalid WAL append ticket");
   }
@@ -80,7 +97,13 @@ Status NoFDBWALPipelineState::Submit(
   ticket->slot = slot;
   ticket->status = Status::OK();
 
-  status = EncodeRecord(slot, data, sequence_nr, wal_version);
+  if (data != nullptr) {
+    status = EncodeRecord(slot, *data, sequence_nr, wal_version);
+  } else if (key != nullptr && value != nullptr) {
+    status = EncodePutRecord(slot, *key, *value, sequence_nr, wal_version);
+  } else {
+    status = Status::InvalidArgument("invalid WAL direct record input");
+  }
   if (!status.ok()) {
     ReleaseTicket(ticket);
     return status;
@@ -326,6 +349,20 @@ Status NoFDBWALPipelineState::EncodeRecord(Slot* slot, const Slice& data,
   return Status::OK();
 }
 
+Status NoFDBWALPipelineState::EncodePutRecord(Slot* slot, const Slice& key,
+                                              const Slice& value,
+                                              uint64_t sequence_nr,
+                                              uint32_t wal_version) {
+  if (slot == nullptr || slot->buffer == nullptr) {
+    return Status::InvalidArgument("invalid WAL direct slot");
+  }
+  char* out = reinterpret_cast<char*>(slot->buffer);
+  Status status = nofdb_wal_record::EncodeCompactPutWALRecord(
+      out, slot->capacity, wal_block_size_, wal_version, sequence_nr, key,
+      value, &slot->logical_len, &slot->aligned_len);
+  return status;
+}
+
 uint64_t NoFDBWALPipelineState::Align(uint64_t size) const {
   return ((size + wal_block_size_ - 1) / wal_block_size_) * wal_block_size_;
 }
@@ -446,6 +483,22 @@ Status NoFDBWAL::SubmitDirectForegroundAppend(
   }
   return _direct_pipeline->Submit(this, data, thread_id, sequence_nr, _version,
                                   ticket);
+}
+
+Status NoFDBWAL::SubmitDirectForegroundPut(
+    const Slice& key, const Slice& value, uint64_t thread_id,
+    uint64_t sequence_nr, NoFDBWALAppendTicket* ticket) {
+  if (_direct_pipeline == nullptr) {
+    std::lock_guard<std::mutex> guard(_direct_pipeline_mu);
+    if (_direct_pipeline == nullptr) {
+      _direct_pipeline.reset(new NoFDBWALPipelineState(
+          _thread_num, _buffsize, NoFDBConfig::wal_direct_pipeline_slot_size,
+          NoFDBConfig::wal_direct_pipeline_slot_count,
+          NoFDBConfig::wal_direct_pipeline_poll_budget, _nof_client));
+    }
+  }
+  return _direct_pipeline->SubmitPut(this, key, value, thread_id, sequence_nr,
+                                     _version, ticket);
 }
 
 Status NoFDBWAL::WaitDirectForegroundAppend(NoFDBWALAppendTicket* ticket) {

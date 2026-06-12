@@ -2,6 +2,9 @@
 #include "db/nofdb/table/iterators/scan_iterator.h"
 #include "db/nofdb/table/iterators/memtable_user_key_iterator.h"
 
+#include <algorithm>
+#include <utility>
+
 namespace ROCKSDB_NAMESPACE {
 
 struct NoFDBImpl::Writer {
@@ -10,6 +13,121 @@ struct NoFDBImpl::Writer {
   WriteBatch* batch;
   bool done;
 };
+
+uint64_t NoFDBImpl::AllocateAsyncWriteSequence(
+    AsyncWriteThreadState* state) {
+  assert(state != nullptr);
+  if (state->next_sequence == 0 ||
+      state->next_sequence > state->sequence_limit) {
+    const uint64_t block_size = NoFDBConfig::foreground_sequence_block_size;
+    const uint64_t first = versions_->AllocateSequenceBlock(block_size);
+    state->next_sequence = first;
+    state->sequence_limit = first + block_size - 1;
+  }
+  return state->next_sequence++;
+}
+
+bool NoFDBImpl::HasSealedMemtableEpochs(uint8_t parallel_number) const {
+  return !sealed_mem_epochs_[parallel_number].empty();
+}
+
+void NoFDBImpl::RefreshImmutableAlias(uint8_t parallel_number) {
+  imm_[parallel_number] =
+      sealed_mem_epochs_[parallel_number].empty()
+          ? nullptr
+          : sealed_mem_epochs_[parallel_number].front().memtable;
+}
+
+void NoFDBImpl::CaptureActiveWALRefsForMemEpoch(uint8_t parallel_number) {
+  std::vector<NoFDBWAL*>& refs = active_mem_wal_refs_[parallel_number];
+  for (uint64_t i = 0; i < _nofdb_thread_num; ++i) {
+    NoFDBWAL* wal = wal_[parallel_number][i];
+    if (wal == nullptr) {
+      continue;
+    }
+    if (std::find(refs.begin(), refs.end(), wal) != refs.end()) {
+      continue;
+    }
+    wal->Ref();
+    refs.push_back(wal);
+  }
+}
+
+void NoFDBImpl::ReleaseWALRefs(std::vector<NoFDBWAL*>* wal_refs) {
+  if (wal_refs == nullptr) {
+    return;
+  }
+  for (NoFDBWAL* wal : *wal_refs) {
+    if (wal != nullptr) {
+      wal->Unref();
+    }
+  }
+  wal_refs->clear();
+}
+
+Status NoFDBImpl::RotateDirectWALs(uint8_t parallel_number,
+                                   uint64_t thread_id) {
+  if (!wal_man_[parallel_number]->WALAvailable()) {
+    return Status::Busy("NoFDB direct WAL epoch is unavailable");
+  }
+  CaptureActiveWALRefsForMemEpoch(parallel_number);
+  Status status;
+  const uint64_t version = versions_->LastSequence();
+  for (uint64_t i = 0; i < _nofdb_thread_num; ++i) {
+    NoFDBWAL* before_wal = wal_[parallel_number][i];
+    status = wal_man_[parallel_number]->NewWAL(
+        before_wal, &wal_[parallel_number][i], i, version);
+    if (!status.ok()) {
+      NOFDB_LOG_ERROR("ERROR: direct WAL epoch rotation failed\n");
+      return status;
+    }
+  }
+  active_mem_wal_epoch_count_[parallel_number]++;
+  next_wal_epoch_id_[parallel_number]++;
+  (void)thread_id;
+  return Status::OK();
+}
+
+Status NoFDBImpl::SealActiveMemtableForDirectWrite(uint8_t parallel_number,
+                                                   uint64_t thread_id) {
+  if (sealed_mem_epochs_[parallel_number].size() >=
+      NoFDBConfig::foreground_max_immutable_memtable_epochs) {
+    return Status::Busy("NoFDB immutable Memtable epoch queue is full");
+  }
+  if (!wal_man_[parallel_number]->WALAvailable()) {
+    return Status::Busy("NoFDB direct WAL epoch is unavailable for seal");
+  }
+
+  CaptureActiveWALRefsForMemEpoch(parallel_number);
+  Status status;
+  const uint64_t version = versions_->LastSequence();
+  for (uint64_t i = 0; i < _nofdb_thread_num; ++i) {
+    NoFDBWAL* before_wal = wal_[parallel_number][i];
+    status = wal_man_[parallel_number]->NewWAL(
+        before_wal, &wal_[parallel_number][i], i, version);
+    if (!status.ok()) {
+      NOFDB_LOG_ERROR("ERROR: WAL rotation during Memtable seal failed\n");
+      return status;
+    }
+  }
+
+  SealedMemtableEpoch sealed;
+  sealed.memtable = mem_[parallel_number];
+  sealed.mem_epoch_id = active_mem_epoch_id_[parallel_number];
+  sealed.protected_wals.swap(active_mem_wal_refs_[parallel_number]);
+  sealed_mem_epochs_[parallel_number].push_back(std::move(sealed));
+  RefreshImmutableAlias(parallel_number);
+
+  mem_[parallel_number] =
+      new NoFDBMemtable(options_, internal_comparator_, max_write_buffer_size_);
+  mem_[parallel_number]->Ref();
+  active_mem_epoch_id_[parallel_number] =
+      next_mem_epoch_id_[parallel_number]++;
+  active_mem_wal_epoch_count_[parallel_number] = 1;
+  next_wal_epoch_id_[parallel_number]++;
+  (void)thread_id;
+  return Status::OK();
+}
 
 Status NoFDBImpl::Put(const WriteOptions& options, const Slice& key,
                       const Slice& value, uint64_t thread_id) {
@@ -181,6 +299,120 @@ end:
   return Status::OK();
 }
 
+Status NoFDBImpl::MakeRoomForDirectWrite(size_t aligned_wal_size,
+                                         uint64_t thread_id,
+                                         uint8_t parallel_number,
+                                         bool non_blocking_on_pending_refs) {
+  Status status;
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  uint64_t before;
+#endif
+  while (true) {
+    if (!bg_error_.ok()) {
+      NOFDB_LOG_INFO("MakeRoomForDirectWrite: backgroud_error\n");
+      return bg_error_;
+    }
+    const bool mem_has_room = !mem_[parallel_number]->ShouldScheduleFlush();
+    const bool wal_has_room =
+        wal_[parallel_number][thread_id]->SpaceLeftDirectAligned(
+            aligned_wal_size);
+    if (mem_has_room && wal_has_room) {
+      return Status::OK();
+    }
+    if (non_blocking_on_pending_refs && mem_[parallel_number]->Getref() > 2) {
+      return Status::Busy(
+          "NoFDB async write must reap pending memtable refs before making room");
+    }
+
+    mem_[parallel_number]->Unref();
+    _lock->unlock();
+    mutex_.Lock();
+    const auto restore_fast_path_ref_and_return = [&](const Status& s) {
+      mem_[parallel_number]->Ref();
+      _lock->lock();
+      mutex_.Unlock();
+      return s;
+    };
+
+    const bool locked_mem_has_room =
+        !mem_[parallel_number]->ShouldScheduleFlush();
+    const bool locked_wal_has_room =
+        wal_[parallel_number][thread_id]->SpaceLeftDirectAligned(
+            aligned_wal_size);
+    if (locked_mem_has_room && locked_wal_has_room) {
+      goto end;
+    }
+
+    if (!locked_mem_has_room ||
+        (!locked_wal_has_room &&
+         active_mem_wal_epoch_count_[parallel_number] >=
+             NoFDBConfig::foreground_max_wal_epochs_per_memtable)) {
+      if (non_blocking_on_pending_refs && mem_[parallel_number]->Getref() > 1) {
+        return restore_fast_path_ref_and_return(Status::Busy(
+            "NoFDB async write must reap pending memtable refs before seal"));
+      }
+      _lock_imm_and_version_ref->lock();
+      while (mem_[parallel_number]->Getref() > 1) {
+        port::AsmVolatilePause();
+      }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      before = clock_->NowMicros();
+#endif
+      status = SealActiveMemtableForDirectWrite(parallel_number, thread_id);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      if (status.ok()) {
+        uint64_t elapsed = clock_->NowMicros() - before;
+        put_create_new_mem_.AddTiming(elapsed);
+        NoFDBDiagnosticsRecordStage("nofdb_create_new_mem_us", elapsed);
+      }
+#endif
+      _lock_imm_and_version_ref->unlock();
+      if (!status.ok()) {
+        if (non_blocking_on_pending_refs) {
+          return restore_fast_path_ref_and_return(status);
+        }
+        NOFDB_LOG_INFO("MakeRoomForDirectWrite: wait for seal resources begin\n");
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+        before = clock_->NowMicros();
+#endif
+        bg_flush_work_finished_signal_.Wait();
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+        uint64_t elapsed = clock_->NowMicros() - before;
+        put_wait_on_flush_.AddTiming(elapsed);
+        NoFDBDiagnosticsRecordStage("nofdb_wait_flush_us", elapsed);
+#endif
+        NOFDB_LOG_INFO("MakeRoomForDirectWrite: wait for seal resources end\n");
+      } else {
+        MaybeScheduleFlush(parallel_number);
+        MaybeScheduleCompactionL0();
+      }
+    } else if (!locked_wal_has_room) {
+      status = RotateDirectWALs(parallel_number, thread_id);
+      if (!status.ok()) {
+        if (non_blocking_on_pending_refs) {
+          return restore_fast_path_ref_and_return(status);
+        }
+        NOFDB_LOG_INFO("MakeRoomForDirectWrite: wal space is null begin\n");
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+        before = clock_->NowMicros();
+#endif
+        bg_flush_work_finished_signal_.Wait();
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+        uint64_t elapsed = clock_->NowMicros() - before;
+        put_wait_on_WAL_.AddTiming(elapsed);
+        NoFDBDiagnosticsRecordStage("nofdb_wait_wal_us", elapsed);
+#endif
+        NOFDB_LOG_INFO("MakeRoomForDirectWrite: wal space is null end\n");
+      }
+    }
+end:
+    mem_[parallel_number]->Ref();
+    _lock->lock();
+    mutex_.Unlock();
+  }
+  return Status::OK();
+}
+
 Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   return Write(options, updates, 0);
 }
@@ -264,9 +496,101 @@ void NoFDBImpl::AdvanceAsyncWriteFrontier(AsyncWriteThreadState* state) {
 Status NoFDBImpl::SubmitAsyncPut(const WriteOptions& options, const Slice& key,
                                  const Slice& value, uint64_t thread_id,
                                  NoFDBAsyncWriteTicket* ticket) {
-  WriteBatch batch;
-  batch.Put(key, value);
-  return SubmitAsyncWrite(options, &batch, thread_id, ticket);
+  if (ticket == nullptr || ticket->active_) {
+    return Status::InvalidArgument("invalid NoFDB async write ticket");
+  }
+  if (!NoFDBConfig::wal_direct_foreground_batch || options.sync) {
+    return Status::NotSupported(
+        "NoFDB async put requires direct no-buffer foreground WAL");
+  }
+  if (thread_id >= _nofdb_thread_num) {
+    return Status::InvalidArgument("invalid NoFDB async write thread id");
+  }
+
+  Status status;
+  AsyncWriteThreadState* async_state = GetAsyncWriteThreadState(thread_id);
+  status = ValidateAsyncWriteThread(async_state);
+  if (!status.ok()) {
+    return status;
+  }
+  if (async_state->frontier_poisoned) {
+    return async_state->frontier_status.ok()
+               ? Status::IOError("NoFDB async write frontier is poisoned")
+               : async_state->frontier_status;
+  }
+
+  *ticket = NoFDBAsyncWriteTicket();
+  const uint8_t striped_index =
+      NoFDBConfig::lower_concurrency == 1
+          ? 0
+          : static_cast<uint8_t>(thread_id % NoFDBConfig::lower_concurrency);
+
+  uint64_t aligned_wal_size = 0;
+  NoFDBMemtable* memtable = nullptr;
+  NoFDBWAL* wal = nullptr;
+  _lock->lock();
+  _lock_imm_and_version_ref->lock();
+  assert(mem_[striped_index] != nullptr);
+  mem_[striped_index]->Ref();
+  _lock_imm_and_version_ref->unlock();
+  wal = wal_[striped_index][thread_id];
+  if (wal == nullptr) {
+    status = Status::InvalidArgument("invalid NoFDB async put WAL target");
+  } else {
+    status = wal->CompactPutSpaceNeeded(key, value, &aligned_wal_size);
+  }
+  if (status.ok()) {
+    status = MakeRoomForDirectWrite(aligned_wal_size, thread_id, striped_index,
+                                    true);
+  }
+  memtable = mem_[striped_index];
+  wal = wal_[striped_index][thread_id];
+  _lock->unlock();
+
+  if (!status.ok()) {
+    if (memtable != nullptr) {
+      memtable->Unref();
+    }
+    return status;
+  }
+  if (wal == nullptr || memtable == nullptr) {
+    if (memtable != nullptr) {
+      memtable->Unref();
+    }
+    return Status::InvalidArgument("invalid NoFDB async put target");
+  }
+
+  const uint64_t sequence = AllocateAsyncWriteSequence(async_state);
+
+  ticket->wal_ = wal;
+  ticket->memtable_ = memtable;
+  ticket->thread_id_ = thread_id;
+  ticket->stripe_ = striped_index;
+  ticket->pending_bytes_ = 0;
+  ticket->mem_ref_held_ = true;
+  ticket->mem_status_ = Status::OK();
+  ticket->wal_status_ = Status::OK();
+
+  status = wal->SubmitDirectForegroundPut(key, value, thread_id, sequence,
+                                          &ticket->wal_ticket_);
+  if (!status.ok()) {
+    if (ticket->mem_ref_held_ && ticket->memtable_ != nullptr) {
+      ticket->memtable_->Unref();
+    }
+    *ticket = NoFDBAsyncWriteTicket();
+    return status;
+  }
+
+  ticket->active_ = true;
+  ticket->mem_status_ = memtable->Put(options, key, value, sequence);
+  if (!ticket->mem_status_.ok()) {
+    NOFDB_LOG_ERROR("ERROR: memtable async put error: %s\n",
+                    ticket->mem_status_.getState());
+  }
+  ticket->in_async_frontier_ = true;
+  async_state->frontier.push_back(ticket);
+  AdvanceAsyncWriteFrontier(async_state);
+  return Status::OK();
 }
 
 Status NoFDBImpl::SubmitAsyncWrite(const WriteOptions& options,
@@ -569,16 +893,17 @@ Status NoFDBImpl::Get(const ReadOptions& options, const Slice& key, std::string*
 
   Status status;
   value->clear();
-  std::vector<NoFDBMemtable*> mem;
-  std::vector<NoFDBMemtable*> imm;
+  std::vector<NoFDBMemtable*> memtables;
   //_get_and_put_ref->lock();
   _lock_imm_and_version_ref->lock();
   for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-    mem.push_back(mem_[i]);
-    imm.push_back(imm_[i]);
-    mem[i]->Ref();
-    if (imm[i] != nullptr){
-      imm[i]->Ref();
+    memtables.push_back(mem_[i]);
+    mem_[i]->Ref();
+    for (const auto& epoch : sealed_mem_epochs_[i]) {
+      if (epoch.memtable != nullptr) {
+        memtables.push_back(epoch.memtable);
+        epoch.memtable->Ref();
+      }
     }
   }
   NoFDBVersion* current = versions_->current();
@@ -592,18 +917,8 @@ Status NoFDBImpl::Get(const ReadOptions& options, const Slice& key, std::string*
     SequenceNumber seq_pot;
     bool found = false;
     std::string tmp;
-    for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-      if (mem[i]->Get(options, lkey, &tmp, &status, &seq_pot)) {
-        if (!found) {
-          found = true;
-          seq = seq_pot;
-          *value = tmp;
-        } else if (seq_pot > seq) {
-          seq = seq_pot;
-          *value = tmp;
-        }
-      } else if (imm[i] != nullptr &&
-                 imm[i]->Get(options, lkey, &tmp, &status, &seq_pot)) {
+    for (NoFDBMemtable* memtable : memtables) {
+      if (memtable->Get(options, lkey, &tmp, &status, &seq_pot)) {
         if (!found) {
           found = true;
           seq = seq_pot;
@@ -619,11 +934,8 @@ Status NoFDBImpl::Get(const ReadOptions& options, const Slice& key, std::string*
     }
   }
 
-  for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-    mem[i]->Unref();
-    if (imm[i] != nullptr){
-      imm[i]->Unref();
-    }
+  for (NoFDBMemtable* memtable : memtables) {
+    memtable->Unref();
   }
   _lock_imm_and_version_ref->lock();
   current->Unref();
@@ -639,9 +951,11 @@ Iterator* NoFDBImpl::NewIterator(const ReadOptions& options, const Slice& target
     mem_[i]->Ref();
   }
   for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-    if (imm_[i] != nullptr){
-      memtables.push_back(imm_[i]);
-      imm_[i]->Ref();
+    for (const auto& epoch : sealed_mem_epochs_[i]) {
+      if (epoch.memtable != nullptr) {
+        memtables.push_back(epoch.memtable);
+        epoch.memtable->Ref();
+      }
     }
   }
   NoFDBVersion* current = versions_->current();

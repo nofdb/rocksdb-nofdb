@@ -21,6 +21,8 @@ class NoFDBMemtable : public RefCounter {
                 const size_t buffer_size);
   ~NoFDBMemtable();
   Status Write(const WriteOptions& options, WriteBatch* updates);
+  Status Put(const WriteOptions& options, const Slice& key,
+             const Slice& value, SequenceNumber sequence);
   bool Get(const ReadOptions& options, const LookupKey& key, std::string* value,
            Status* s, SequenceNumber* seq = nullptr);
   bool ShouldScheduleFlush();

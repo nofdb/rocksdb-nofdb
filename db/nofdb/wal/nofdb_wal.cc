@@ -1,11 +1,14 @@
 #include "db/nofdb/wal/nofdb_wal.h"
 
+#include <algorithm>
+#include <utility>
 #include <vector>
 #include <iostream>
 
 #include "db/nofdb/memtable/nofdb_memtable.h"
 #include "db/nofdb/wal/nofdb_committer.h"
 #include "db/nofdb/wal/nofdb_wal_pipeline.h"
+#include "db/nofdb/wal/nofdb_wal_record.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "db/write_batch_internal.h"
@@ -377,7 +380,14 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
   Slice record;
 
   NofCommitReaderString reader;
-  std::vector<std::pair<uint64_t, std::string*> > entries;
+  struct ReplayEntry {
+    uint64_t sequence = 0;
+    bool compact_put = false;
+    std::string key;
+    std::string value;
+    std::string batch;
+  };
+  std::vector<ReplayEntry> entries;
 
   std::string commit_string;
   status = FromStatus(_log.ReadAll(commit_string));
@@ -388,32 +398,73 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
   _committer.GetCommitReaderString(&commit_string, &reader);
   uint64_t entries_found = 0;
   while (_committer.WALSeekCommitReaderString(reader, &record, this->_version, this->_buffsize)) {
+    if (nofdb_wal_record::LooksLikeCompactPut(record)) {
+      nofdb_wal_record::CompactPutView view;
+      status = nofdb_wal_record::DecodeCompactPut(record, &view);
+      if (!status.ok()) {
+        break;
+      }
+      ReplayEntry entry;
+      entry.sequence = view.sequence;
+      entry.compact_put = true;
+      entry.key.assign(view.key.data(), view.key.size());
+      entry.value.assign(view.value.data(), view.value.size());
+      entries.push_back(std::move(entry));
+      entries_found++;
+      continue;
+    }
+
     size_t data_point = 0;
-    while(data_point < record.size()){
+    while (data_point < record.size()) {
+      if (record.size() - data_point < 2 * sizeof(uint64_t)) {
+        status = Status::Corruption();
+        break;
+      }
       uint64_t data_size = DecodeFixed64(record.data() + data_point);
-      uint64_t seq_nr = DecodeFixed64(record.data() + data_point + sizeof(uint64_t));
+      uint64_t seq_nr =
+          DecodeFixed64(record.data() + data_point + sizeof(uint64_t));
       if (data_size > record.size() - 2 * sizeof(uint64_t) - data_point) {
         status = Status::Corruption();
         break;
       }
-      std::string* data = new std::string;
-      data->assign(record.data() + data_point + 2 * sizeof(uint64_t), data_size);
-      entries.push_back(std::make_pair(seq_nr, data));
-      //std::cout << seq_nr << " " << data->data() << std::endl;
+      ReplayEntry entry;
+      entry.sequence = seq_nr;
+      entry.batch.assign(record.data() + data_point + 2 * sizeof(uint64_t),
+                         data_size);
+      entries.push_back(std::move(entry));
       entries_found++;
       data_point += data_size + 2 * sizeof(uint64_t);
     }
+    if (!status.ok()) {
+      break;
+    }
   }
   _committer.CloseCommitString(reader);
+  if (!status.ok()) {
+    return status;
+  }
 
   std::sort(entries.begin(), entries.end(),
-      [](std::pair<uint64_t, std::string*> a,
-         std::pair<uint64_t, std::string*> b) { return a.first < b.first; });
+      [](const ReplayEntry& a, const ReplayEntry& b) {
+        return a.sequence < b.sequence;
+      });
 
-  for (auto entry : entries) {
-    std::string* data = entry.second;
+  for (const auto& entry : entries) {
+    if (entry.compact_put) {
+      status = mem->Put(wo, Slice(entry.key.data(), entry.key.size()),
+                        Slice(entry.value.data(), entry.value.size()),
+                        entry.sequence);
+      if (!status.ok()) {
+        break;
+      }
+      if (entry.sequence > *seq) {
+        *seq = entry.sequence;
+      }
+      continue;
+    }
     WriteBatch batch;
-    status = WriteBatchInternal::SetContents(&batch, Slice(*data));
+    status = WriteBatchInternal::SetContents(
+        &batch, Slice(entry.batch.data(), entry.batch.size()));
     if (!status.ok()) {
       break;
     }

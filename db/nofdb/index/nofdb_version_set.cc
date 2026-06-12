@@ -24,6 +24,7 @@ NoFDBVersionSet::NoFDBVersionSet(const InternalKeyComparator& icmp,
       sstable_manager_(sst_mgr),
       manifest_(manifest),
       lba_size_(lba_size),
+      last_sequence_(0),
       ss_number_(0),
       logged_(false),
       table_cache_(table_cache),
@@ -222,7 +223,7 @@ Status NoFDBVersionSet::WriteSnapshot(std::string* snapshot_dst,
   NOFDB_LOG_INFO("WriteSnapshot fragmented_data: %s\n", sdata.ToString().data());
   edit.AddFragmentedData(sdata);
 
-  edit.SetLastSequence(last_sequence_);
+  edit.SetLastSequence(LastSequence());
   edit.EncodeTo(snapshot_dst);
   return Status::OK();
 }
@@ -231,7 +232,7 @@ Status NoFDBVersionSet::LogAndApply(NoFDBVersionEdit* edit, SpinLock* lock_imm_a
   NOFDB_LOG_INFO("LogAndApply start\n");
   Status s = Status::OK();
   // TODO: sanity checking...
-  edit->SetLastSequence(last_sequence_);
+  edit->SetLastSequence(LastSequence());
 
   // TODO: improve... this is horrendous
   NoFDBVersion* v = new NoFDBVersion(this);
@@ -743,7 +744,7 @@ Status NoFDBVersionSet::Recover() {
   }
 
   if (edit.has_last_sequence_) {
-    last_sequence_ = edit.last_sequence_;
+    SetLastSequence(edit.last_sequence_);
   }
   if (edit.has_next_ss_number) {
     ss_number_ = edit.ss_number;

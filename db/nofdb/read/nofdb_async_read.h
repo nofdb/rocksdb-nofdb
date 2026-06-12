@@ -91,6 +91,7 @@ class NoFDBAsyncReadTicket {
 
   std::array<NoFDBMemtable*, NoFDBConfig::lower_concurrency> mem_{};
   std::array<NoFDBMemtable*, NoFDBConfig::lower_concurrency> imm_{};
+  std::vector<NoFDBMemtable*> sealed_imm_;
   NoFDBVersion* version_ = nullptr;
   bool refs_held_ = false;
 

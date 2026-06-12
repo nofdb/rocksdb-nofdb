@@ -84,6 +84,10 @@ NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
     wal_man_[i] = nullptr;
     mem_[i] = nullptr;
     imm_[i] = nullptr;
+    active_mem_epoch_id_[i] = 1;
+    next_mem_epoch_id_[i] = 2;
+    active_mem_wal_epoch_count_[i] = 1;
+    next_wal_epoch_id_[i] = 2;
     bg_flush_scheduled_[i] = false;
   }
   for(uint64_t i = 0; i < NoFDBConfig::backgroud_thread_num; i++){
@@ -182,7 +186,18 @@ NoFDBImpl::~NoFDBImpl()
   {
     if (versions_ != nullptr) delete versions_;
     for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-      if (imm_[i] != nullptr) imm_[i]->Unref();
+      if (sealed_mem_epochs_[i].empty() && imm_[i] != nullptr) {
+        imm_[i]->Unref();
+      }
+      for (auto& epoch : sealed_mem_epochs_[i]) {
+        if (epoch.memtable != nullptr) {
+          epoch.memtable->Unref();
+        }
+        ReleaseWALRefs(&epoch.protected_wals);
+      }
+      sealed_mem_epochs_[i].clear();
+      imm_[i] = nullptr;
+      ReleaseWALRefs(&active_mem_wal_refs_[i]);
       if (wal_man_[i] != nullptr) wal_man_[i]->Unref();
     }
     if (ss_manager_ != nullptr) ss_manager_->Unref();

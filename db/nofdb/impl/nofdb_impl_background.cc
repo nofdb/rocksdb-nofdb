@@ -6,6 +6,7 @@
 #include <numeric>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "db/column_family.h"
@@ -40,32 +41,41 @@
 namespace ROCKSDB_NAMESPACE {
 
 // TRACE: Flush Mem -> L0
-Status NoFDBImpl::FlushL0SSTables(std::vector<SSMetaData>& metas, uint8_t parallel_number) {
-  return ss_manager_->FlushMemTable(imm_[parallel_number], metas, parallel_number, env_);
+Status NoFDBImpl::FlushL0SSTables(std::vector<SSMetaData>& metas,
+                                  uint8_t parallel_number,
+                                  NoFDBMemtable* memtable) {
+  return ss_manager_->FlushMemTable(memtable, metas, parallel_number, env_);
 }
 
-Status NoFDBImpl::FlushL0SSTables(std::vector<SSMetaData>& metas, uint8_t parallel_number, const InternalKeyComparator* icmp, std::vector<SSTableIndexCompressed*>& iterators){
-  return ss_manager_->FlushMemTable(imm_[parallel_number], metas, parallel_number, env_, icmp, iterators);
+Status NoFDBImpl::FlushL0SSTables(
+    std::vector<SSMetaData>& metas, uint8_t parallel_number,
+    NoFDBMemtable* memtable, const InternalKeyComparator* icmp,
+    std::vector<SSTableIndexCompressed*>& iterators) {
+  return ss_manager_->FlushMemTable(memtable, metas, parallel_number, env_,
+                                    icmp, iterators);
 }
 
 Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
   NOFDB_LOG_INFO("CompactMemtable start\n");
   NOFDB_LOG_INFO("CompactMemtable wati for mutex_\n");
   mutex_.AssertHeld();
+  assert(HasSealedMemtableEpochs(parallel_number));
+  RefreshImmutableAlias(parallel_number);
+  NoFDBMemtable* flush_mem = imm_[parallel_number];
+  assert(flush_mem != nullptr);
   // Wait till there is space to flush (* 1.2 leaves buffer space for
   // serialisation)
-  while (imm_[parallel_number]->GetInternalSize() * 1.2 >
+  while (flush_mem->GetInternalSize() * 1.2 >
          ss_manager_->SpaceRemainingInBytesL0(parallel_number)) {
     // Maybe there is no peer yet?, try to create one.
     MaybeScheduleCompactionL0(true);
     NOFDB_LOG_DEBUG(
         "Flush: waiting for peer thread, can not flush: memtable %f Mb "
         "approaches available %f Mb \n",
-        (float)imm_[parallel_number]->GetInternalSize() / 1024. / 1024.,
+        (float)flush_mem->GetInternalSize() / 1024. / 1024.,
         (float)ss_manager_->SpaceRemainingInBytesL0(parallel_number) / 1024. / 1024.);
     bg_work_l0_finished_signal_.Wait();
   }
-  assert(imm_[parallel_number] != nullptr);
   assert(bg_flush_scheduled_[parallel_number]);
 
   uint64_t before = 0;
@@ -84,9 +94,10 @@ Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
     // TRACE: Flush
     std::vector<SSTableIndexCompressed*> iterators;
     if(NoFDBConfig::insert_cache_while_create_new_sstable){
-      status = FlushL0SSTables(metas, parallel_number, &this->versions_->icmp_, iterators);
+      status = FlushL0SSTables(metas, parallel_number, flush_mem,
+                               &this->versions_->icmp_, iterators);
     }else{
-      status = FlushL0SSTables(metas, parallel_number);
+      status = FlushL0SSTables(metas, parallel_number, flush_mem);
     }
     NOFDB_LOG_INFO("CompactMemtable wati for mutex_\n");
     mutex_.Lock();
@@ -146,9 +157,15 @@ Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
     }
     NOFDB_LOG_INFO("CompactMemtable wati for _lock_imm_and_version_ref\n");
     _lock_imm_and_version_ref->lock();
-    imm_[parallel_number]->Unref();
-    imm_[parallel_number] = nullptr;
+    SealedMemtableEpoch flushed_epoch =
+        std::move(sealed_mem_epochs_[parallel_number].front());
+    sealed_mem_epochs_[parallel_number].pop_front();
+    RefreshImmutableAlias(parallel_number);
     _lock_imm_and_version_ref->unlock();
+    if (flushed_epoch.memtable != nullptr) {
+      flushed_epoch.memtable->Unref();
+    }
+    ReleaseWALRefs(&flushed_epoch.protected_wals);
   }
   NOFDB_LOG_INFO("CompactMemtable flush and set new version end\n");
 
@@ -177,7 +194,7 @@ void NoFDBImpl::BackgroundFlush(uint8_t parallel_number) {
 
   // It is possible that a flush is scheduled because there are no WALs left,
   // but there is no immutable table. Only reset WAL in this case.
-  if (imm_[parallel_number] != nullptr) {
+  if (HasSealedMemtableEpochs(parallel_number)) {
     // TRACE: Flush
     s = CompactMemtable(parallel_number);
     if (!s.ok()) {
@@ -245,7 +262,7 @@ void NoFDBImpl::MaybeScheduleFlush(uint8_t parallel_number) {
   if (bg_flush_scheduled_[parallel_number]) {
     NOFDB_LOG_INFO("MaybeScheduleFlush end\n");
     return;
-  } else if ((imm_[parallel_number] == nullptr &&
+  } else if ((!HasSealedMemtableEpochs(parallel_number) &&
               wal_man_[parallel_number]->WALAvailable())) {
     NOFDB_LOG_INFO("MaybeScheduleFlush end\n");
     return;

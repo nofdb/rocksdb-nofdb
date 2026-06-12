@@ -1,6 +1,8 @@
 #ifndef NOFDB_VERSION_SET_H
 #define NOFDB_VERSION_SET_H
 
+#include <atomic>
+
 #include "db/dbformat.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/index/nofdb_version.h"
@@ -50,10 +52,20 @@ class NoFDBVersionSet {
   Status ReclaimStaleSSTablesLN(port::Mutex* mutex_, port::CondVar* cond, SpinLock* lock_imm_and_version_ref);
 
   inline NoFDBVersion* current() const { return current_; }
-  inline uint64_t LastSequence() const { return last_sequence_; }
+  inline uint64_t LastSequence() const {
+    return last_sequence_.load(std::memory_order_acquire);
+  }
   inline void SetLastSequence(uint64_t s) {
-    assert(s >= last_sequence_);
-    last_sequence_ = s;
+    uint64_t cur = last_sequence_.load(std::memory_order_acquire);
+    while (cur < s &&
+           !last_sequence_.compare_exchange_weak(
+               cur, s, std::memory_order_acq_rel,
+               std::memory_order_acquire)) {
+    }
+  }
+  inline uint64_t AllocateSequenceBlock(uint64_t count) {
+    assert(count > 0);
+    return last_sequence_.fetch_add(count, std::memory_order_acq_rel) + 1;
   }
   inline uint64_t NewSSNumber() { return ss_number_++; }
   inline uint64_t NewSSNumberL0() { return ss_number_l0_++; }
@@ -133,7 +145,7 @@ class NoFDBVersionSet {
   NoFDBSSTableManager* sstable_manager_;
   NoFDBManifest* manifest_;
   uint64_t lba_size_;
-  uint64_t last_sequence_;
+  std::atomic<uint64_t> last_sequence_;
   std::atomic<uint64_t> ss_number_;
   std::atomic<uint64_t> ss_number_l0_;
   bool logged_;
