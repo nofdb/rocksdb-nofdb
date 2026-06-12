@@ -95,7 +95,12 @@ public:
                                                      std::forward<callback_t>(cb_fn), std::forward<ctx_t>(cb_ctx));
     nof_subop_vec nof_subops;
     for (node_id_t node_id: node_ids_) {
+#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+      nof_subops.emplace_back(this, node_id, nof_op, false,
+                              NoFSubOpRetryPolicy::NoRetry);
+#else
       nof_subops.emplace_back(this, node_id, nof_op);
+#endif
     }
     nof_op->set_subops(std::move(nof_subops));
     send_subops_to_initiator(nof_op);
@@ -108,7 +113,12 @@ public:
     NoFOpBase* nof_op = new NoFOp<callback_t, ctx_t>(NoFOpCode::Read, offset, len, buffer,
                                                      std::forward<callback_t>(cb_fn), std::forward<ctx_t>(cb_ctx));
     nof_subop_vec nof_subops;
+#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+    nof_subops.emplace_back(this, whoami_, nof_op, false,
+                            NoFSubOpRetryPolicy::NoRetry); // TODO: Load Balance
+#else
     nof_subops.emplace_back(this, whoami_, nof_op); // TODO: Load Balance
+#endif
     nof_op->set_subops(std::move(nof_subops));
     send_subops_to_initiator(nof_op);
     return 0;

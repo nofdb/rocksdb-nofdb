@@ -251,7 +251,7 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   device_info.max_lba = this->nof_initiator_->get_block_num();
   device_info.min_lba = 0;
   device_info.lba_size = this->nof_initiator_->get_block_size();
-  device_info.max_size_for_single_append = this->nof_initiator_->max_xfer_size() * NoFDBConfig::multiplier_for_single_transmission_data_size;
+  device_info.max_size_for_single_append = this->nof_initiator_->max_xfer_size();
   NOFDB_LOG_INFO("\nInitDB---------------------------------------------------------------------------------------------\n"
                  "device_info.lba_cap: %lu\ndevice_info.max_lba: %lu\ndevice_info.min_lba: %lu\ndevice_info.lba_size: %lu\ndevice_info.max_size_for_single_append: %lu\n"
                  "InitDB---------------------------------------------------------------------------------------------\n",
