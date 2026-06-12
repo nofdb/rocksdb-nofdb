@@ -343,6 +343,13 @@ Status NoFDBImpl::MakeRoomForDirectWrite(size_t aligned_wal_size,
       goto end;
     }
 
+    if (!locked_wal_has_room && !wal_man_[parallel_number]->WALAvailable()) {
+      status = wal_man_[parallel_number]->ResetOldWALs();
+      if (!status.ok()) {
+        return restore_fast_path_ref_and_return(status);
+      }
+    }
+
     if (!locked_mem_has_room ||
         (!locked_wal_has_room &&
          active_mem_wal_epoch_count_[parallel_number] >=
@@ -368,13 +375,11 @@ Status NoFDBImpl::MakeRoomForDirectWrite(size_t aligned_wal_size,
 #endif
       _lock_imm_and_version_ref->unlock();
       if (!status.ok()) {
-        if (non_blocking_on_pending_refs) {
-          return restore_fast_path_ref_and_return(status);
-        }
         NOFDB_LOG_INFO("MakeRoomForDirectWrite: wait for seal resources begin\n");
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
         before = clock_->NowMicros();
 #endif
+        MaybeScheduleFlush(parallel_number);
         bg_flush_work_finished_signal_.Wait();
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
         uint64_t elapsed = clock_->NowMicros() - before;
@@ -389,13 +394,11 @@ Status NoFDBImpl::MakeRoomForDirectWrite(size_t aligned_wal_size,
     } else if (!locked_wal_has_room) {
       status = RotateDirectWALs(parallel_number, thread_id);
       if (!status.ok()) {
-        if (non_blocking_on_pending_refs) {
-          return restore_fast_path_ref_and_return(status);
-        }
         NOFDB_LOG_INFO("MakeRoomForDirectWrite: wal space is null begin\n");
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
         before = clock_->NowMicros();
 #endif
+        MaybeScheduleFlush(parallel_number);
         bg_flush_work_finished_signal_.Wait();
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
         uint64_t elapsed = clock_->NowMicros() - before;

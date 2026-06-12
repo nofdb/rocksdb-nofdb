@@ -74,9 +74,17 @@ constexpr static size_t manifest_blocks = 2048;
 
 // WAL options
 /** Amount of blocks for each WAL */
-constexpr static size_t blocks_foreach_wal = 196608U; 
+#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+constexpr static size_t blocks_foreach_wal = 1048576U;
+#else
+constexpr static size_t blocks_foreach_wal = 196608U;
+#endif
 /** Amount of WALs on one zone region */
+#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+constexpr static size_t wal_count = 11;
+#else
 constexpr static size_t wal_count = 3;
+#endif
 /** Amount of blocks of each concurrency */
 constexpr static size_t  wal_manager_count = wal_count;
 /** If writes are allowed to be buffered when written to the WAL.
