@@ -165,6 +165,148 @@ Status NoFDBVersion::Get(const ReadOptions& options, const LookupKey& lkey,
   return Status::NotFound("No matching table");
 }
 
+Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
+                                        const LookupKey& lkey,
+                                        NoFDBReadPlan* plan) {
+  (void)options;
+  if (plan == nullptr) {
+    return Status::InvalidArgument("NoFDB read plan is null");
+  }
+  plan->Clear();
+
+  EntryStatus entry_status = EntryStatus::notfound;
+  const Comparator* ucmp = vset_->icmp_.user_comparator();
+  Slice key = lkey.user_key();
+  Slice internal_key = lkey.internal_key();
+
+  if (NoFDBConfig::use_global_index_cache &&
+      vset_->_global_index_cache != nullptr) {
+    NoFDBReadCandidate candidate;
+    candidate.kind = NoFDBReadCandidateKind::kGlobalIndex;
+    int judge =
+        vset_->_global_index_cache->LookupValueLocation(internal_key,
+                                                        &candidate.value_location);
+    if (judge == GLOBAL_FIND_VALUE || judge == GLOBAL_DELETED) {
+      candidate.has_value_location = true;
+      plan->candidates.push_back(candidate);
+      return Status::OK();
+    }
+  } else if (NoFDBConfig::use_flatmap_cache &&
+             vset_->_flatmap_cache != nullptr) {
+    NoFDBReadCandidate candidate;
+    candidate.kind = NoFDBReadCandidateKind::kFlatMap;
+    int judge =
+        vset_->_flatmap_cache->LookupValueLocation(internal_key,
+                                                   &candidate.value_location);
+    if (judge == FLATMAP_FIND_VALUE || judge == FLATMAP_DELETED) {
+      candidate.has_value_location = true;
+      plan->candidates.push_back(candidate);
+      return Status::OK();
+    }
+  }
+
+  auto add_table_candidate = [&](SSMetaData* meta,
+                                 uint8_t level) -> Status {
+    bool cache_hit = false;
+    NoFDBReadCandidate candidate;
+    candidate.level = level;
+    candidate.meta = meta;
+
+    if (NoFDBConfig::use_index_cache && vset_->_index_cache != nullptr) {
+      candidate.kind = NoFDBReadCandidateKind::kIndexCache;
+      Status s = vset_->_index_cache->LookupIfPresent(
+          *meta, level, internal_key, &candidate.value_location,
+          &entry_status, &cache_hit);
+      if (!s.ok()) {
+        return s;
+      }
+      if (cache_hit) {
+        if (entry_status == EntryStatus::notfound) {
+          return Status::OK();
+        }
+        candidate.has_value_location = true;
+        plan->candidates.push_back(candidate);
+        return Status::OK();
+      }
+    } else if (vset_->table_cache_ != nullptr) {
+      candidate.kind = NoFDBReadCandidateKind::kTableCache;
+      Status s = vset_->table_cache_->LookupIfPresent(
+          *meta, level, internal_key, &candidate.value_location,
+          &entry_status, &cache_hit);
+      if (!s.ok()) {
+        return s;
+      }
+      if (cache_hit) {
+        if (entry_status == EntryStatus::notfound) {
+          return Status::OK();
+        }
+        candidate.has_value_location = true;
+        plan->candidates.push_back(candidate);
+        return Status::OK();
+      }
+    }
+
+    candidate.kind = NoFDBReadCandidateKind::kTableCold;
+    candidate.has_value_location = false;
+    plan->candidates.push_back(candidate);
+    return Status::OK();
+  };
+
+  {
+    std::vector<SSMetaData*> tmp;
+    tmp.reserve(ss_[0].size());
+    for (size_t i = ss_[0].size(); i != 0; --i) {
+      SSMetaData* z = ss_[0][i - 1];
+      if (ucmp->Compare(key, z->smallest.user_key()) >= 0 &&
+          ucmp->Compare(key, z->largest.user_key()) <= 0) {
+        tmp.push_back(z);
+      }
+    }
+    if (!tmp.empty()) {
+      std::sort(tmp.begin(), tmp.end(),
+                [](SSMetaData* a, SSMetaData* b) {
+                  if (a->L0.version_no > b->L0.version_no) {
+                    return true;
+                  } else if (a->L0.version_no < b->L0.version_no) {
+                    return false;
+                  } else {
+                    return a->version_no > b->version_no;
+                  }
+                });
+      for (SSMetaData* meta : tmp) {
+        Status s = add_table_candidate(meta, 0);
+        if (!s.ok()) {
+          return s;
+        }
+      }
+    }
+  }
+
+  {
+    for (uint8_t level = 1; level < NoFDBConfig::level_count; ++level) {
+      size_t sstable_nrs = ss_[level].size();
+      if (sstable_nrs == 0) continue;
+
+      uint32_t index = NoFDBSSTableManager::FindSSTableIndex(
+          vset_->icmp_.user_comparator(), ss_[level], internal_key);
+      if (index >= sstable_nrs) {
+        continue;
+      }
+
+      SSMetaData* meta = ss_[level][index];
+      if (ucmp->Compare(key, meta->smallest.user_key()) >= 0 &&
+          ucmp->Compare(key, meta->largest.user_key()) <= 0) {
+        Status s = add_table_candidate(meta, level);
+        if (!s.ok()) {
+          return s;
+        }
+      }
+    }
+  }
+
+  return Status::OK();
+}
+
 Iterator* NoFDBVersion::GetLNIterator(void* arg, const Slice& file_value,
                                       const Comparator* cmp) {
   return reinterpret_cast<NoFDBSSTableManager*>(arg)->GetLNIterator(file_value,

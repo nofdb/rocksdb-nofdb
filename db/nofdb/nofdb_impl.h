@@ -11,8 +11,10 @@
 #include <limits>
 #include <list>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "port/port.h"
@@ -30,6 +32,7 @@
 #include "db/nofdb/meta/nofdb_metadata.h"
 #include "db/nofdb/wal/nofdb_wal_spinlock.h"
 #include "db/nofdb/io/nof_initiator.h"
+#include "db/nofdb/read/nofdb_async_read.h"
 #include "db/nofdb/table/nofdb_index_cache.h"
 #include "db/nofdb/table/nofdb_global_index_cache.h"
 #include "db/nofdb/table/nofdb_flatmap_cache.h"
@@ -47,6 +50,28 @@
 #include "rocksdb/transaction_log.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+class NoFDBAsyncWriteTicket {
+public:
+  bool Valid() const { return active_; }
+
+private:
+  friend class NoFDBImpl;
+
+  NoFDBWALAppendTicket wal_ticket_;
+  NoFDBWAL* wal_ = nullptr;
+  NoFDBMemtable* memtable_ = nullptr;
+  uint64_t thread_id_ = 0;
+  uint8_t stripe_ = 0;
+  uint64_t pending_bytes_ = 0;
+  Status mem_status_;
+  Status wal_status_;
+  bool active_ = false;
+  bool completed_ = false;
+  bool mem_ref_held_ = false;
+  bool wal_ready_ = false;
+  bool in_async_frontier_ = false;
+};
 
 class NoFDBImpl : public DB {
 public:
@@ -109,6 +134,16 @@ public:
   using DB::Write;
   Status Write(const WriteOptions& options, WriteBatch* updates) override;
   Status Write(const WriteOptions& options, WriteBatch* updates, uint64_t thread_id) override;
+  Status SubmitAsyncWrite(const WriteOptions& options, WriteBatch* updates,
+                          uint64_t thread_id,
+                          NoFDBAsyncWriteTicket* ticket);
+  Status SubmitAsyncPut(const WriteOptions& options, const Slice& key,
+                        const Slice& value, uint64_t thread_id,
+                        NoFDBAsyncWriteTicket* ticket);
+  Status CheckAsyncWrite(NoFDBAsyncWriteTicket* ticket, bool* ready);
+  Status WaitAsyncWrite(NoFDBAsyncWriteTicket* ticket);
+  void ReapAsyncWrite(NoFDBAsyncWriteTicket* ticket);
+  uint32_t PollAsyncWrite(uint64_t thread_id, uint32_t budget = 0);
 
   using DB::Get;
   Status Get(const ReadOptions& options, const Slice& key,
@@ -118,6 +153,15 @@ public:
   Status Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
              const Slice& key, PinnableSlice* value,
              std::string* timestamp) override;
+
+  Status SubmitAsyncGet(const ReadOptions& options, const Slice& key,
+                        uint64_t thread_id, std::string* value,
+                        NoFDBAsyncReadTicket* ticket);
+  uint32_t PollAsyncRead(uint64_t thread_id, uint32_t budget = 0);
+  Status CheckAsyncRead(NoFDBAsyncReadTicket* ticket, bool* ready);
+  Status WaitAsyncRead(NoFDBAsyncReadTicket* ticket);
+  void ReapAsyncRead(NoFDBAsyncReadTicket* ticket);
+  NoFDBAsyncReadStats GetAsyncReadStats() const;
 
   Status GetMergeOperands(const ReadOptions& options,
                           ColumnFamilyHandle* column_family, const Slice& key,
@@ -318,11 +362,46 @@ public:
   const Snapshot* GetSnapshot() override;
   void ReleaseSnapshot(const Snapshot* snapshot) override;
 
- private:
+	 private:
+  struct AsyncWriteThreadState {
+    bool owner_thread_set = false;
+    bool frontier_poisoned = false;
+    std::thread::id owner_thread;
+    std::deque<NoFDBAsyncWriteTicket*> frontier;
+    Status frontier_status;
+  };
+
+  struct AsyncReadThreadState {
+    explicit AsyncReadThreadState(node_id_t whoami)
+        : local_read_client(whoami) {}
+
+    bool owner_thread_set = false;
+    std::thread::id owner_thread;
+    NoFClient local_read_client;
+    bool local_io_prepared = false;
+    std::vector<NoFDBAsyncReadTicket*> active;
+  };
+
   struct Writer;
   Status Recover();
   Status RemoveObsoleteZonesL0();
   Status RemoveObsoleteZonesLN();
+  AsyncWriteThreadState* GetAsyncWriteThreadState(uint64_t thread_id);
+  Status ValidateAsyncWriteThread(AsyncWriteThreadState* state);
+  void AdvanceAsyncWriteFrontier(AsyncWriteThreadState* state);
+  Status AsyncWriteResult(const NoFDBAsyncWriteTicket& ticket) const;
+  AsyncReadThreadState* GetAsyncReadThreadState(uint64_t thread_id);
+  Status ValidateAsyncReadThread(AsyncReadThreadState* state);
+  Status PrepareAsyncReadThread(AsyncReadThreadState* state);
+  void ReleaseAsyncReadRefs(NoFDBAsyncReadTicket* ticket);
+  Status AdvanceAsyncReadTicket(AsyncReadThreadState* state,
+                                NoFDBAsyncReadTicket* ticket);
+  Status SubmitAsyncReadForCandidate(AsyncReadThreadState* state,
+                                     NoFDBAsyncReadTicket* ticket,
+                                     const NoFDBReadCandidate& candidate);
+  Status DecodeAsyncReadCandidate(NoFDBAsyncReadTicket* ticket);
+  void CompleteAsyncReadTicket(NoFDBAsyncReadTicket* ticket, Status status,
+                               NoFDBAsyncReadSource source);
 
   void PrintCompactionStats();
   void PrintSSTableStats();
@@ -384,6 +463,18 @@ public:
   std::array<std::vector<SSMetaData*>, 1 + NoFDBConfig::backgroud_thread_num> reserved_comp_;
   int reserve_claimed_ = -1;
   std::atomic<uint64_t> _bytes_in_direct_submit{0};
+  std::mutex async_write_mu_;
+  std::vector<std::unique_ptr<AsyncWriteThreadState>> async_write_threads_;
+  std::mutex async_read_mu_;
+  std::vector<std::unique_ptr<AsyncReadThreadState>> async_read_threads_;
+  std::atomic<uint64_t> async_read_submitted_{0};
+  std::atomic<uint64_t> async_read_completed_{0};
+  std::atomic<uint64_t> async_read_memtable_completed_{0};
+  std::atomic<uint64_t> async_read_cache_value_completed_{0};
+  std::atomic<uint64_t> async_read_lower_value_submitted_{0};
+  std::atomic<uint64_t> async_read_cold_table_submitted_{0};
+  std::atomic<uint64_t> async_read_notfound_{0};
+  std::atomic<uint64_t> async_read_failed_{0};
 
   // diagnostics
   SystemClock* const clock_;

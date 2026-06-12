@@ -6,6 +6,7 @@
 #include "db/nofdb/nofdb_config_default.h"
 
 #include "db/nofdb/meta/nofdb_manifest.h"
+#include "db/nofdb/read/nofdb_read_plan.h"
 #include "db/nofdb/ref_counter.h"
 #include "db/nofdb/table/nofdb_sstable_manager.h"
 #include "db/nofdb/meta/nofdb_metadata.h"
@@ -44,6 +45,8 @@ class NoFDBVersion : public RefCounter {
   void Clear();
   Status Get(const ReadOptions& options, const LookupKey& key,
              std::string* value);
+  Status BuildPointReadPlan(const ReadOptions& options, const LookupKey& key,
+                            NoFDBReadPlan* plan);
   void GetOverlappingInputs(uint8_t level, const InternalKey* begin,
                             const InternalKey* end,
                             std::vector<SSMetaData*>* inputs);

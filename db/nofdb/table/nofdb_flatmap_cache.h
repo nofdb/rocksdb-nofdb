@@ -3,6 +3,7 @@
 
 #include "db/dbformat.h"
 #include "db/nofdb/io/nof_client.h"
+#include "db/nofdb/read/nofdb_read_plan.h"
 #include "db/nofdb/table/nofdb_sstable.h"
 #include "db/nofdb/space/nof_log_common.h"
 #include "db/nofdb/table/nofdb_index_compressed.h"
@@ -107,6 +108,7 @@ public:
     ~NoFDBFlatMapCache();
 
     Status Get(const Slice& key, std::string* value, EntryStatus* status);
+    int LookupValueLocation(const Slice& key, NoFDBReadValueLocation* out);
     int FindValue(const Slice& key, std::string* value);
     Status InsertCache(SSTableIndexCompressed* iterator);
 

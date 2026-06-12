@@ -377,10 +377,11 @@ list(APPEND SOURCES
 # 添加可执行文件
 add_executable(manifest_test
     manifest_test.cc
-    nofdb_manifest.cc
-    ../wal/nofdb_wal_manager.ipp
-    ../wal/nofdb_wal.cc
-    ../space/nof_append_log.cc
+	    nofdb_manifest.cc
+	    ../wal/nofdb_wal_manager.ipp
+	    ../wal/nofdb_wal.cc
+	    ../wal/nofdb_wal_pipeline.cc
+	    ../space/nof_append_log.cc
     ../space/nof_circle_log.cc
     ../space/nof_log.cc
     ../space/nof_log_buffer.cc

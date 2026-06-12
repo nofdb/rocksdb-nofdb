@@ -182,7 +182,7 @@ public:
 
   void Recover(uint64_t addr_begin, uint64_t is_degraded_service){
     for(uint64_t i = 0; i < hotspot_cap; i++){
-      void* addr = (void*)(addr_begin + i * HOTPOINT_BUFFER_SIZE);
+      char* addr = reinterpret_cast<char*>(addr_begin + i * HOTPOINT_BUFFER_SIZE);
       if(is_degraded_service){
         uint64_t key_size = *(uint64_t*)addr;
         if(key_size == 0){
@@ -293,10 +293,12 @@ public:
       _l1_index(0),
       _l2_index(0){
         _buffers->GetBuffer(&_buffers_begin);
-        _cache_n.reserve(_thread_num);
+        _cache_n.resize(_thread_num);
         for (uint64_t i = 0; i < _thread_num; ++i) {
             _cache_n[i] = new HotspotKVCache(default_l1_cap, default_l2_cap, i);
-            uint64_t addr_begin = (uint64_t)(_buffers_begin + HOTPOINT_CACHE_OFFSET + i * (default_l2_cap) * HOTPOINT_BUFFER_SIZE);
+            uint64_t addr_begin = reinterpret_cast<uint64_t>(
+                static_cast<char*>(_buffers_begin) + HOTPOINT_CACHE_OFFSET +
+                i * default_l2_cap * HOTPOINT_BUFFER_SIZE);
             _cache_n[i]->Recover(addr_begin, _is_degraded_service);
         }
     }

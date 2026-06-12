@@ -89,6 +89,65 @@ Status NoFDBIndexCache::Get(const ReadOptions& options, const SSMetaData& meta,
     return function_status;
 }
 
+Status NoFDBIndexCache::LookupIfPresent(
+    const SSMetaData& meta, const uint8_t level, const Slice& key,
+    NoFDBReadValueLocation* out, EntryStatus* status, bool* cache_hit) {
+  (void)level;
+  if (cache_hit != nullptr) {
+    *cache_hit = false;
+  }
+  if (status != nullptr) {
+    *status = EntryStatus::notfound;
+  }
+  if (out != nullptr) {
+    *out = NoFDBReadValueLocation();
+  }
+
+  char buf[sizeof(meta.version_no)];
+  EncodeFixed64(buf, meta.version_no);
+  Cache::Handle* handle = cache_->Lookup(Slice(buf, sizeof(buf)));
+  if (handle == nullptr) {
+    return Status::OK();
+  }
+  if (cache_hit != nullptr) {
+    *cache_hit = true;
+  }
+
+  IndexCache* iterator = reinterpret_cast<IndexCache*>(cache_->Value(handle));
+  SSTableIndexCompressed* it = iterator->iterator;
+  IndexValueMap location;
+  int judge = it->LookupValueLocation(key, &location);
+  if (judge == FIND_VALUE) {
+    if (status != nullptr) {
+      *status = EntryStatus::found;
+    }
+    if (out != nullptr) {
+      out->entry_status = EntryStatus::found;
+      out->internal_key = location.str_key;
+      out->value_offset = location.offset_value;
+      out->value_length = location.value_length;
+#ifdef USE_TLKVCACHE
+      if (!location.str_value.empty()) {
+        out->has_cached_value = true;
+        out->cached_value = location.str_value;
+      }
+#endif
+    }
+  } else if (judge == DELETED) {
+    if (status != nullptr) {
+      *status = EntryStatus::deleted;
+    }
+    if (out != nullptr) {
+      out->entry_status = EntryStatus::deleted;
+      out->internal_key = location.str_key;
+    }
+  } else if (status != nullptr) {
+    *status = EntryStatus::notfound;
+  }
+  cache_->Release(handle);
+  return Status::OK();
+}
+
 Status NoFDBIndexCache::InsertCache(const SSMetaData& meta, SSTableIndexCompressed* iterator){
     Status status;
     char buf[sizeof(meta.version_no)];

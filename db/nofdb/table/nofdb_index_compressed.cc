@@ -175,10 +175,64 @@ void SSTableIndexCompressed::Seek(const Slice& target){
 }
 
 int SSTableIndexCompressed::FindValue(const Slice& key, std::string* value, NoFClient* nof_client) const{
+    IndexValueMap location;
+    int lookup = LookupValueLocation(key, &location);
+    if (lookup != FIND_VALUE) {
+        if (lookup == DELETED) {
+            value->clear();
+        }
+        return lookup;
+    }
+
+    uint64_t length_to_read = (location.offset_value % this->_lba_size) + location.value_length;
+    uint64_t lba_start = location.offset_value / this->_lba_size;
+    if(length_to_read == 0 || location.value_length == 0){
+        return NOT_FOUND;
+    }
+    void* dma_buffer = nullptr;
+    uint32_t size = 0;
+    if(length_to_read < MIN_SPDK_READ_SIZE){
+        dma_buffer = spdk_dma_zmalloc(MIN_SPDK_READ_SIZE, this->_lba_size, NULL);
+        size = MIN_SPDK_READ_SIZE;
+    }else{
+        size = (length_to_read + this->_lba_size - 1) / this->_lba_size * this->_lba_size;
+        dma_buffer = spdk_dma_zmalloc(size, this->_lba_size, NULL);
+    }
+    if(nof_log_unlikely(dma_buffer == nullptr)){
+        NOFDB_LOG_ERROR("FindValue: dma_buffer alloc fail\n");
+        return NOT_FOUND;
+    }
+    uint64_t offset = lba_start * this->_lba_size;
+#ifdef BATCH_SUBMIT
+    NoFIORequest batch_io;
+    batch_io.buffer = dma_buffer;
+    batch_io.offset = offset;
+    batch_io.len = size;
+    std::vector<NoFIORequest> batch_submit;
+    batch_submit.push_back(batch_io);
+    nof_client->submit_local_read_batch(batch_submit);
+    nof_client->wait_local_batch();
+#else
+    NOFLOG::LogOperationCompletion completion;
+    completion.finished = false;
+    completion.error_code = 0;
+    completion.buffer = nullptr;
+    nof_client->submit_background_read<NOFLOG::complete_function, NOFLOG::LogOperationCompletion*>(
+        offset, size, dma_buffer, NOFLOG::LogCompleteFunction, &completion);
+    while(!completion.finished){
+        usleep(10);
+    }
+#endif
+    value->assign((char*)dma_buffer + (location.offset_value % this->_lba_size), location.value_length);
+    spdk_dma_free(dma_buffer);
+    return FIND_VALUE;
+}
+
+int SSTableIndexCompressed::LookupValueLocation(const Slice& key,
+                                                IndexValueMap* out) const {
     if (!IsValidInternalKeyForUserExtraction(key)) {
         return NOT_FOUND;
     }
-    Status status = Status::OK();
     Slice target_ptr_stripped = ExtractUserKey(key);
     auto it = _index.seek(target_ptr_stripped.ToString());
     if (it.has_value()){
@@ -187,49 +241,17 @@ int SSTableIndexCompressed::FindValue(const Slice& key, std::string* value, NoFC
             NOFDB_LOG_ERROR("ERROR: SSTable cache: corrupt key in table cache, for level str %s\n", it->str_key.data());
             return NOT_FOUND;
         }else if(parsed_key.type == kTypeDeletion){
-            value->clear();
+            if (out != nullptr) {
+                *out = *it;
+            }
             return DELETED;
         }else{
-            uint64_t length_to_read = (it->offset_value % this->_lba_size) + it->value_length;
-            uint64_t lba_start = it->offset_value / this->_lba_size;
-            if(length_to_read == 0 || it->value_length == 0){
+            if (it->value_length == 0) {
                 return NOT_FOUND;
             }
-            void* dma_buffer = nullptr;
-            uint32_t size = 0;
-            if(length_to_read < MIN_SPDK_READ_SIZE){
-                dma_buffer = spdk_dma_zmalloc(MIN_SPDK_READ_SIZE, this->_lba_size, NULL);
-                size = MIN_SPDK_READ_SIZE;
-            }else{
-                size = (length_to_read + this->_lba_size - 1) / this->_lba_size * this->_lba_size;
-                dma_buffer = spdk_dma_zmalloc(size, this->_lba_size, NULL);
+            if (out != nullptr) {
+                *out = *it;
             }
-            if(nof_log_unlikely(dma_buffer == nullptr)){
-                NOFDB_LOG_ERROR("FindValue: dma_buffer alloc fail\n");
-                return NOT_FOUND;
-            }
-            uint64_t offset = lba_start * this->_lba_size;
-#ifdef BATCH_SUBMIT
-            NoFIORequest batch_io;
-            batch_io.buffer = dma_buffer;
-            batch_io.offset = offset;
-            batch_io.len = size;
-            std::vector<NoFIORequest> batch_submit;
-            batch_submit.push_back(batch_io);
-            nof_client->submit_local_read_batch(batch_submit);
-            nof_client->wait_local_batch();
-#else
-            NOFLOG::LogOperationCompletion completion;
-            completion.finished = false;
-            completion.error_code = 0;
-            completion.buffer = nullptr;
-            nof_client->read<NOFLOG::complete_function, NOFLOG::LogOperationCompletion*>(offset, size, dma_buffer, NOFLOG::LogCompleteFunction, &completion);
-            while(!completion.finished){
-                usleep(10);
-            }
-#endif
-            value->assign((char*)dma_buffer + (it->offset_value % this->_lba_size), it->value_length);
-            spdk_dma_free(dma_buffer);
         }
     }else{
         return NOT_FOUND;

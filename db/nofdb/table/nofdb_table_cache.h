@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "db/dbformat.h"
+#include "db/nofdb/read/nofdb_read_plan.h"
 #include "db/nofdb/table/nofdb_sstable.h"
 #include "db/nofdb/table/nofdb_sstable_manager.h"
 #include "rocksdb/cache.h"
@@ -35,6 +36,9 @@ public:
   Status Get(const ReadOptions& options, const SSMetaData& meta,
              const uint8_t level, const Slice& key, std::string* value,
              EntryStatus* status);
+  Status LookupIfPresent(const SSMetaData& meta, const uint8_t level,
+                         const Slice& key, NoFDBReadValueLocation* out,
+                         EntryStatus* status, bool* cache_hit);
 
   void Evict(const uint64_t ss_number);
 

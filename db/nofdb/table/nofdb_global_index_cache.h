@@ -2,9 +2,11 @@
 #define NOFDB_GLOBAL_INDEX_CACHE_H
 
 #include <memory>
+#include <optional>
 
 #include "db/dbformat.h"
 #include "db/nofdb/io/nof_client.h"
+#include "db/nofdb/read/nofdb_read_plan.h"
 #include "db/nofdb/table/nofdb_sstable.h"
 #include "db/nofdb/space/nof_log_common.h"
 #include "db/nofdb/table/nofdb_index_compressed.h"
@@ -44,6 +46,15 @@ public:
     return nullptr;
   }
 
+  std::optional<IndexValueMap> seek_copy(const std::string& key){
+    MutexLock l(&_mutex);
+    auto it = map_.find(key);
+    if (it != map_.end()){
+        return it->second;
+    }
+    return std::nullopt;
+  }
+
   bool remove(const std::string& key){
     MutexLock l(&_mutex);
     return map_.erase(key) > 0;
@@ -78,6 +89,7 @@ public:
     NoFDBGlobalIndexCache(uint8_t whoami, uint64_t lba_size, const Comparator* comparator);
     ~NoFDBGlobalIndexCache();
     Status Get(const Slice& key, std::string* value, EntryStatus* status);
+    int LookupValueLocation(const Slice& key, NoFDBReadValueLocation* out);
     int FindValue(const Slice& key, std::string* value);
     Status InsertCache(SSTableIndexCompressed* iterator);
 

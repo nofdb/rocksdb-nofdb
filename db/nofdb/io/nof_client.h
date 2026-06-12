@@ -27,6 +27,63 @@ struct NoFIOHandle {
   void* impl = nullptr;
 };
 
+class NoFSubmitCheckOp : public NoFOpBase {
+public:
+  NoFSubmitCheckOp() = default;
+  NoFSubmitCheckOp(NoFOpCode op_code, uint64_t offset, uint32_t len,
+                   void* buffer) {
+    Reset(op_code, offset, len, buffer);
+  }
+
+  void Reset(NoFOpCode op_code, uint64_t offset, uint32_t len, void* buffer);
+  void ResetSubOps(NoFClient* nof_client, const nof_id_vec& node_ids);
+
+  void finish(NoFOpAck r) override;
+  void set_subops(nof_subop_vec&& subops) override;
+  void set_canceled() override { is_canceled_ = true; }
+  bool is_canceled() override { return is_canceled_; }
+  NoFOpCode get_op_code() override { return op_code_; }
+  uint64_t get_offset() override { return offset_; }
+  uint32_t get_len() override { return len_; }
+  void* get_buffer() override { return buffer_; }
+  std::chrono::steady_clock::time_point get_create_time() override {
+    return create_time_;
+  }
+  unsigned get_finish_num() override { return succeeded_nodes_ + failed_nodes_; }
+  unsigned get_subop_num() override { return subop_num_; }
+  NoFSubOp* get_subop(unsigned i) override { return &subops_[i]; }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  ROCKSDB_NAMESPACE::NoFDBRequestTraceContext get_trace_context() override {
+    return trace_context_;
+  }
+#endif
+  bool is_failed() override { return failed_nodes_ > 0; }
+  void add_succeeded_nodes() override { succeeded_nodes_++; }
+  void add_failed_nodes() override { failed_nodes_++; }
+
+  bool completed() const { return completed_; }
+  NoFOpAck ack() const { return ack_; }
+  NoFIOCompletionStatus completion_status() const;
+
+private:
+  NoFOpCode op_code_ = NoFOpCode::Write;
+  uint64_t offset_ = 0;
+  uint32_t len_ = 0;
+  void* buffer_ = nullptr;
+  std::chrono::steady_clock::time_point create_time_{};
+  std::chrono::steady_clock::time_point completion_time_{};
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  ROCKSDB_NAMESPACE::NoFDBRequestTraceContext trace_context_;
+#endif
+  nof_subop_vec subops_;
+  unsigned subop_num_ = 0;
+  unsigned succeeded_nodes_ = 0;
+  unsigned failed_nodes_ = 0;
+  bool is_canceled_ = false;
+  bool completed_ = false;
+  NoFOpAck ack_ = NoFOpAck::Failed;
+};
+
 class NoFClient {
 public:
   // Interface
@@ -67,10 +124,20 @@ public:
   void cleanup_local_io();
   int submit_local_replicated_write(uint64_t offset, uint32_t len, void* buffer,
                                     NoFIOHandle* handle);
+  int submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
+                                             uint64_t offset, uint32_t len,
+                                             void* buffer,
+                                             NoFIOHandle* handle);
+  int submit_local_read(uint64_t offset, uint32_t len, void* buffer,
+                        NoFIOHandle* handle);
+  int submit_prepared_local_read(NoFSubmitCheckOp* op, uint64_t offset,
+                                 uint32_t len, void* buffer,
+                                 NoFIOHandle* handle);
   uint32_t poll_local_completions(uint32_t max_completions = 0);
   NoFIOCompletionStatus check_local_completion(const NoFIOHandle& handle);
   NoFIOResult wait_local_completion(NoFIOHandle* handle);
   void reap_local_io(NoFIOHandle* handle);
+  void reap_prepared_local_io(NoFIOHandle* handle);
 
   NoFIOResult write_replicated_blocking(uint64_t offset, uint32_t len,
                                         void* buffer);

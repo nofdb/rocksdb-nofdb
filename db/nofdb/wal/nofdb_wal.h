@@ -1,6 +1,9 @@
 #ifndef NOFDB_WAL_H
 #define NOFDB_WAL_H
 
+#include <memory>
+#include <mutex>
+
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_diagnostics.h"
 #include "db/nofdb/memtable/nofdb_memtable.h"
@@ -24,7 +27,20 @@ namespace ROCKSDB_NAMESPACE {
 
 void WalCompletionFunction(void* ctx, NoFOpAck ack);
 
+class NoFDBWALPipelineState;
+
+class NoFDBWALAppendTicket {
+public:
+  bool Valid() const { return impl_ != nullptr; }
+
+private:
+  friend class NoFDBWAL;
+  friend class NoFDBWALPipelineState;
+  void* impl_ = nullptr;
+};
+
 class NoFDBWAL : public RefCounter {
+  friend class NoFDBWALPipelineState;
 public:
   NoFDBWAL(const NOFLOG::DeviceInfo& info,
            const uint64_t min_lba, const uint64_t max_lba,
@@ -38,6 +54,14 @@ public:
 
   // Append data to WAL
   Status Append(const Slice& data, uint64_t thread_id, uint64_t sequence_nr, bool sync = true);
+  Status SubmitDirectForegroundAppend(const Slice& data, uint64_t thread_id,
+                                      uint64_t sequence_nr,
+                                      NoFDBWALAppendTicket* ticket);
+  Status CheckDirectForegroundAppend(NoFDBWALAppendTicket* ticket,
+                                     bool* durable);
+  Status WaitDirectForegroundAppend(NoFDBWALAppendTicket* ticket);
+  void ReapDirectForegroundAppend(NoFDBWALAppendTicket* ticket);
+  uint32_t PollDirectForegroundAppend(uint64_t thread_id, uint32_t budget = 0);
   // Sync buffer from heap to I/O
   Status DataSync(uint64_t thread_id);
   // Ensure WAL in heap buffer/DMA buffer is persisted to storage
@@ -123,6 +147,7 @@ public:
   Status SubmitAppend(const Slice& data, bool alligned, WalOperationCompletion* ctx);
   // Append data to storage persistently
   Status DirectAppend(const Slice& data, bool alligned);
+  Status ReserveDirectRange(uint64_t aligned_len, uint64_t* byte_offset);
   Status ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq);
   uint64_t GetBufferAddr(uint64_t thread_id, uint64_t buffer_id, uint64_t offset, void** buffer_addr);
   Status SetSync(uint64_t thread_id, uint64_t buffer_id);
@@ -150,6 +175,8 @@ public:
   uint64_t _wal_id;
   SpinLock* _lock;
   NoFClient* _nof_client;
+  std::mutex _direct_pipeline_mu;
+  std::unique_ptr<NoFDBWALPipelineState> _direct_pipeline;
   NOFRdmaControlBlock* _rdma_block;
   uint64_t* _client_write_bytes;
   uint64_t* _wal_write_bytes;

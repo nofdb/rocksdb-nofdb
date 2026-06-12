@@ -24,6 +24,9 @@ public:
   NOFLOGStatus WALAsyncAppend(const char *data, const size_t size,
                         uint64_t *lbas = nullptr, bool alligned = true,
                         complete_function complete = nullptr, void* ctx = nullptr);
+  NOFLOGStatus ReserveAppendRange(const size_t size, uint64_t* byte_offset,
+                                  uint64_t* lbas = nullptr,
+                                  bool alligned = true);
   NOFLOGStatus Sync();
 
   NOFLOGStatus Read(uint64_t lba, char *data, uint64_t size, bool alligned = true) override;

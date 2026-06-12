@@ -112,6 +112,7 @@ class SSTableIndexCompressed : public Iterator {
   void SeekForPrev(const Slice& target) override;
   void Prev() override;
   void Seek(const Slice& target) override;
+  int LookupValueLocation(const Slice& key, IndexValueMap* out) const;
   int FindValue(const Slice& key, std::string* value, NoFClient* nof_client) const;
 
   bool Valid() const override {

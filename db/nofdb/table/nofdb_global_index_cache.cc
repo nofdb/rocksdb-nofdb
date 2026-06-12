@@ -27,6 +27,41 @@ Status NoFDBGlobalIndexCache::Get(const Slice& key, std::string* value, EntrySta
     return function_status;
 }
 
+int NoFDBGlobalIndexCache::LookupValueLocation(const Slice& key,
+                                               NoFDBReadValueLocation* out) {
+  if (out != nullptr) {
+    *out = NoFDBReadValueLocation();
+  }
+  Slice target_ptr_stripped = ExtractUserKey(key);
+  auto location = _index.seek_copy(target_ptr_stripped.ToString());
+  if (!location.has_value()) {
+    return GLOBAL_NOT_FOUND;
+  }
+
+  ParsedInternalKey parsed_key;
+  if (!ParseInternalKey(location->str_key, &parsed_key, false).ok()) {
+    NOFDB_LOG_ERROR("ERROR: Global index cache: corrupt key in cache, for level str %s\n", location->str_key.data());
+    return GLOBAL_NOT_FOUND;
+  }
+  if (parsed_key.type == kTypeDeletion) {
+    if (out != nullptr) {
+      out->entry_status = EntryStatus::deleted;
+      out->internal_key = location->str_key;
+    }
+    return GLOBAL_DELETED;
+  }
+  if (location->value_length == 0) {
+    return GLOBAL_NOT_FOUND;
+  }
+  if (out != nullptr) {
+    out->entry_status = EntryStatus::found;
+    out->internal_key = location->str_key;
+    out->value_offset = location->offset_value;
+    out->value_length = location->value_length;
+  }
+  return GLOBAL_FIND_VALUE;
+}
+
 int NoFDBGlobalIndexCache::FindValue(const Slice& key, std::string* value){
   Status status = Status::OK();
   Slice target_ptr_stripped = ExtractUserKey(key);

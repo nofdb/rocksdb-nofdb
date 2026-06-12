@@ -281,7 +281,7 @@ NoFDBFlatMapCache::NoFDBFlatMapCache(uint8_t whoami, uint64_t lba_size,
                                      uint32_t key_range_num, uint64_t default_l1_cap, uint64_t default_l2_cap) 
     : _comparator(comparator), _lba_size(lba_size), _key_range_num(key_range_num) {
   this->_nof_client = new NoFClient(whoami, true);
-  _cache_n.reserve(_key_range_num);
+  _cache_n.resize(_key_range_num);
   for (uint32_t i = 0; i < _key_range_num; ++i) {
 #ifdef USE_TLKVCACHE
     _cache_n[i] = new TLKVCache<std::string, IndexValueMap, KVCacheWithLock>(default_l1_cap, default_l2_cap);
@@ -309,6 +309,77 @@ Status NoFDBFlatMapCache::Get(const Slice& key, std::string* value, EntryStatus*
     *status = EntryStatus::notfound;
   }
   return function_status;
+}
+
+int NoFDBFlatMapCache::LookupValueLocation(const Slice& key,
+                                           NoFDBReadValueLocation* out) {
+  if (out != nullptr) {
+    *out = NoFDBReadValueLocation();
+  }
+  Slice target_ptr_stripped = ExtractUserKey(key);
+  std::size_t hash_val =
+      std::hash<std::string>{}(target_ptr_stripped.ToString()) %
+      this->_key_range_num;
+#ifdef USE_TLKVCACHE
+  IndexValueMap* temp = nullptr;
+  if (this->_cache_n[hash_val]->get(target_ptr_stripped.ToString(), temp) != 0 ||
+      temp == nullptr) {
+    return FLATMAP_NOT_FOUND;
+  }
+  ParsedInternalKey parsed_key;
+  if (!ParseInternalKey(temp->str_key, &parsed_key, false).ok()) {
+    NOFDB_LOG_ERROR("ERROR: FlatMap cache: corrupt key in cache, for level str %s\n", temp->str_key.c_str());
+    return FLATMAP_NOT_FOUND;
+  }
+  if (parsed_key.type == kTypeDeletion) {
+    if (out != nullptr) {
+      out->entry_status = EntryStatus::deleted;
+      out->internal_key = temp->str_key;
+    }
+    return FLATMAP_DELETED;
+  }
+  if (temp->value_length == 0) {
+    return FLATMAP_NOT_FOUND;
+  }
+  if (out != nullptr) {
+    out->entry_status = EntryStatus::found;
+    out->internal_key = temp->str_key;
+    out->value_offset = temp->offset_value;
+    out->value_length = temp->value_length;
+    if (!temp->str_value.empty()) {
+      out->has_cached_value = true;
+      out->cached_value = temp->str_value;
+    }
+  }
+  return FLATMAP_FIND_VALUE;
+#else
+  IndexValueMap temp;
+  if (this->_cache_n[hash_val]->get(target_ptr_stripped.ToString(), temp) != 0) {
+    return FLATMAP_NOT_FOUND;
+  }
+  ParsedInternalKey parsed_key;
+  if (!ParseInternalKey(temp.str_key, &parsed_key, false).ok()) {
+    NOFDB_LOG_ERROR("ERROR: FlatMap cache: corrupt key in cache, for level str %s\n", temp.str_key.c_str());
+    return FLATMAP_NOT_FOUND;
+  }
+  if (parsed_key.type == kTypeDeletion) {
+    if (out != nullptr) {
+      out->entry_status = EntryStatus::deleted;
+      out->internal_key = temp.str_key;
+    }
+    return FLATMAP_DELETED;
+  }
+  if (temp.value_length == 0) {
+    return FLATMAP_NOT_FOUND;
+  }
+  if (out != nullptr) {
+    out->entry_status = EntryStatus::found;
+    out->internal_key = temp.str_key;
+    out->value_offset = temp.offset_value;
+    out->value_length = temp.value_length;
+  }
+  return FLATMAP_FIND_VALUE;
+#endif
 }
 
 int NoFDBFlatMapCache::FindValue(const Slice& key, std::string* value) {

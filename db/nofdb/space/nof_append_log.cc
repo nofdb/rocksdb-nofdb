@@ -116,6 +116,37 @@ NOFLOGStatus NOFAppendLog::WALAsyncAppend(const char* data, const size_t size,
   return status;
 }
 
+NOFLOGStatus NOFAppendLog::ReserveAppendRange(const size_t size,
+                                              uint64_t* byte_offset,
+                                              uint64_t* lbas,
+                                              bool alligned) {
+  if (byte_offset == nullptr) {
+    return NOFLOGStatus::InvalidArguments;
+  }
+  const uint64_t alligned_size = AllignSize(size, alligned);
+  if (alligned && alligned_size != size) {
+    return NOFLOGStatus::InvalidArguments;
+  }
+  if(nof_log_unlikely(!SpaceLeft(size, alligned))){
+    if(lbas != nullptr){
+        *lbas = 0;
+    }
+    *byte_offset = 0;
+    NOFDB_LOG_ERROR("NOFAppendLog: No space to reserve append range\n");
+    return NOFLOGStatus::IOError;
+  }
+
+  const uint64_t write_head_before = _write_head;
+  const uint64_t used_blocks = alligned_size / _lba_size;
+  _write_head += used_blocks;
+  _space_left = _space_left - used_blocks * _lba_size;
+  *byte_offset = write_head_before * _lba_size;
+  if(lbas != nullptr){
+    *lbas = used_blocks;
+  }
+  return NOFLOGStatus::Success;
+}
+
 NOFLOGStatus NOFAppendLog::Sync() {
   NOFLOGStatus status = NOFLOGStatus::Success;
   if(_async_completions == nullptr){

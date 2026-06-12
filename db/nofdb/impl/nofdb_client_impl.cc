@@ -86,7 +86,6 @@ Status NoFDBImpl::Delete(const WriteOptions& options, const Slice& key){
 Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t parallel_number) {
   //mutex_.AssertHeld();
   Status status;
-  bool allow_delay = false;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before;
 #endif
@@ -97,24 +96,7 @@ Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t para
       exit(0);
       return status;
     }
-    if (allow_delay && versions_->NumLevelZones(0) > NoFDBConfig::L0_slow_down) {
-      mem_[parallel_number]->Unref();
-      NOFDB_LOG_INFO("MakeRoomForWrite: wait l0 start\n");
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-      before = clock_->NowMicros();
-#endif
-      env_->SleepForMicroseconds(1000);
-      allow_delay = false;
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-      uint64_t elapsed = clock_->NowMicros() - before;
-      put_slowdown_.AddTiming(elapsed);
-      NoFDBDiagnosticsRecordStage("nofdb_slowdown_us", elapsed);
-#endif
-      NOFDB_LOG_INFO("MakeRoomForWrite: wait l0 end\n");
-      _lock_imm_and_version_ref->lock();
-      mem_[parallel_number]->Ref();
-      _lock_imm_and_version_ref->unlock();
-    } else if (!mem_[parallel_number]->ShouldScheduleFlush() && wal_[parallel_number][thread_id]->SpaceLeft(size + _bytes_in_direct_submit, thread_id)) {
+    if (!mem_[parallel_number]->ShouldScheduleFlush() && wal_[parallel_number][thread_id]->SpaceLeft(size + _bytes_in_direct_submit, thread_id)) {
       _bytes_in_direct_submit += size;
       return Status::OK();
     }
@@ -152,7 +134,7 @@ Status NoFDBImpl::MakeRoomForWrite(size_t size, uint64_t thread_id, uint8_t para
       _lock_imm_and_version_ref->lock();
       //_get_and_put_ref->lock();
       while(mem_[parallel_number]->Getref() > 1){
-        usleep(1);
+        port::AsmVolatilePause();
       }
       NOFDB_LOG_INFO("MakeRoomForWrite: change wal begin\n");
       NOFDB_LOG_INFO("MakeRoomForWrite: mem_[parallel_number]->ShouldScheduleFlush(): %u, wal_[parallel_number][thread_id]->SpaceLeft(size + _bytes_in_direct_submit, thread_id): %u\n",
@@ -197,6 +179,282 @@ Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   return Write(options, updates, 0);
 }
 
+NoFDBImpl::AsyncWriteThreadState* NoFDBImpl::GetAsyncWriteThreadState(
+    uint64_t thread_id) {
+  if (thread_id >= _nofdb_thread_num) {
+    return nullptr;
+  }
+  if (async_write_threads_.size() <= thread_id || !async_write_threads_[thread_id]) {
+    std::lock_guard<std::mutex> guard(async_write_mu_);
+    if (async_write_threads_.size() <= thread_id) {
+      async_write_threads_.resize(thread_id + 1);
+    }
+    if (!async_write_threads_[thread_id]) {
+      async_write_threads_[thread_id].reset(new AsyncWriteThreadState());
+    }
+  }
+  return async_write_threads_[thread_id].get();
+}
+
+Status NoFDBImpl::ValidateAsyncWriteThread(AsyncWriteThreadState* state) {
+  if (state == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB async write thread state");
+  }
+  const std::thread::id current_thread = std::this_thread::get_id();
+  if (!state->owner_thread_set) {
+    state->owner_thread = current_thread;
+    state->owner_thread_set = true;
+    return Status::OK();
+  }
+  if (state->owner_thread != current_thread) {
+    return Status::InvalidArgument(
+        "NoFDB async write ticket used from a different OS thread");
+  }
+  return Status::OK();
+}
+
+Status NoFDBImpl::AsyncWriteResult(
+    const NoFDBAsyncWriteTicket& ticket) const {
+  return ticket.wal_status_.ok() ? ticket.mem_status_ : ticket.wal_status_;
+}
+
+void NoFDBImpl::AdvanceAsyncWriteFrontier(AsyncWriteThreadState* state) {
+  if (state == nullptr || state->frontier_poisoned) {
+    return;
+  }
+  while (!state->frontier.empty()) {
+    NoFDBAsyncWriteTicket* ticket = state->frontier.front();
+    if (ticket == nullptr || !ticket->active_) {
+      state->frontier.pop_front();
+      continue;
+    }
+    if (!ticket->wal_ready_) {
+      bool wal_ready = false;
+      Status wal_status =
+          ticket->wal_->CheckDirectForegroundAppend(&ticket->wal_ticket_,
+                                                    &wal_ready);
+      if (!wal_status.ok() && !wal_ready) {
+        ticket->wal_status_ = wal_status;
+        ticket->wal_ready_ = true;
+      } else if (!wal_ready) {
+        break;
+      } else {
+        ticket->wal_status_ = wal_status;
+        ticket->wal_ready_ = true;
+      }
+    }
+    ticket->completed_ = true;
+    ticket->in_async_frontier_ = false;
+    state->frontier.pop_front();
+    Status result = AsyncWriteResult(*ticket);
+    if (!result.ok()) {
+      state->frontier_poisoned = true;
+      state->frontier_status = result;
+      break;
+    }
+  }
+}
+
+Status NoFDBImpl::SubmitAsyncPut(const WriteOptions& options, const Slice& key,
+                                 const Slice& value, uint64_t thread_id,
+                                 NoFDBAsyncWriteTicket* ticket) {
+  WriteBatch batch;
+  batch.Put(key, value);
+  return SubmitAsyncWrite(options, &batch, thread_id, ticket);
+}
+
+Status NoFDBImpl::SubmitAsyncWrite(const WriteOptions& options,
+                                   WriteBatch* updates, uint64_t thread_id,
+                                   NoFDBAsyncWriteTicket* ticket) {
+  if (ticket == nullptr || ticket->active_) {
+    return Status::InvalidArgument("invalid NoFDB async write ticket");
+  }
+  if (updates == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB async write batch");
+  }
+  if (!NoFDBConfig::wal_direct_foreground_batch || options.sync) {
+    return Status::NotSupported(
+        "NoFDB async write requires direct no-buffer foreground WAL");
+  }
+  if (thread_id >= _nofdb_thread_num) {
+    return Status::InvalidArgument("invalid NoFDB async write thread id");
+  }
+  Status status;
+  AsyncWriteThreadState* async_state = GetAsyncWriteThreadState(thread_id);
+  status = ValidateAsyncWriteThread(async_state);
+  if (!status.ok()) {
+    return status;
+  }
+  if (async_state->frontier_poisoned) {
+    return async_state->frontier_status.ok()
+               ? Status::IOError("NoFDB async write frontier is poisoned")
+               : async_state->frontier_status;
+  }
+
+  *ticket = NoFDBAsyncWriteTicket();
+
+  _lock->lock();
+  uint64_t last_sequence = versions_->LastSequence();
+  WriteBatchInternal::SetSequence(updates, last_sequence + 1);
+  versions_->SetLastSequence(last_sequence + WriteBatchInternal::Count(updates));
+  uint8_t striped_index = writer_striper_;
+  writer_striper_ = writer_striper_ + 1 == NoFDBConfig::lower_concurrency
+                        ? 0
+                        : writer_striper_ + 1;
+  _lock_imm_and_version_ref->lock();
+  assert(mem_[striped_index] != nullptr);
+  mem_[striped_index]->Ref();
+  _lock_imm_and_version_ref->unlock();
+
+  Slice write_contents = WriteBatchInternal::Contents(updates);
+  status = MakeRoomForWrite(write_contents.size(), thread_id, striped_index);
+  NoFDBMemtable* memtable = mem_[striped_index];
+  NoFDBWAL* wal = wal_[striped_index][thread_id];
+  _lock->unlock();
+
+  if (!status.ok()) {
+    if (memtable != nullptr) {
+      memtable->Unref();
+    }
+    return status;
+  }
+
+  if (wal == nullptr || memtable == nullptr) {
+    if (memtable != nullptr) {
+      memtable->Unref();
+    }
+    this->_bytes_in_direct_submit.fetch_sub(write_contents.size());
+    return Status::InvalidArgument("invalid NoFDB async write target");
+  }
+
+  ticket->wal_ = wal;
+  ticket->memtable_ = memtable;
+  ticket->thread_id_ = thread_id;
+  ticket->stripe_ = striped_index;
+  ticket->pending_bytes_ = write_contents.size();
+  ticket->mem_ref_held_ = true;
+  ticket->mem_status_ = Status::OK();
+  ticket->wal_status_ = Status::OK();
+
+  status = wal->SubmitDirectForegroundAppend(
+      write_contents, thread_id, last_sequence + 1, &ticket->wal_ticket_);
+  if (!status.ok()) {
+    if (ticket->mem_ref_held_ && ticket->memtable_ != nullptr) {
+      ticket->memtable_->Unref();
+    }
+    this->_bytes_in_direct_submit.fetch_sub(ticket->pending_bytes_);
+    *ticket = NoFDBAsyncWriteTicket();
+    return status;
+  }
+
+  ticket->active_ = true;
+  ticket->mem_status_ = memtable->Write(options, updates);
+  if (!ticket->mem_status_.ok()) {
+    NOFDB_LOG_ERROR("ERROR: memtable async write error: %s\n",
+                    ticket->mem_status_.getState());
+  }
+  ticket->in_async_frontier_ = true;
+  async_state->frontier.push_back(ticket);
+  AdvanceAsyncWriteFrontier(async_state);
+  return Status::OK();
+}
+
+Status NoFDBImpl::CheckAsyncWrite(NoFDBAsyncWriteTicket* ticket, bool* ready) {
+  if (ready == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB async write ready pointer");
+  }
+  *ready = false;
+  if (ticket == nullptr || !ticket->active_ || ticket->wal_ == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB async write ticket");
+  }
+  AsyncWriteThreadState* async_state =
+      GetAsyncWriteThreadState(ticket->thread_id_);
+  Status status = ValidateAsyncWriteThread(async_state);
+  if (!status.ok()) {
+    return status;
+  }
+  if (async_state->frontier_poisoned && !ticket->completed_) {
+    return async_state->frontier_status.ok()
+               ? Status::IOError("NoFDB async write frontier is poisoned")
+               : async_state->frontier_status;
+  }
+  AdvanceAsyncWriteFrontier(async_state);
+  if (ticket->completed_) {
+    *ready = true;
+    return AsyncWriteResult(*ticket);
+  }
+  return Status::OK();
+}
+
+Status NoFDBImpl::WaitAsyncWrite(NoFDBAsyncWriteTicket* ticket) {
+  if (ticket == nullptr || !ticket->active_ || ticket->wal_ == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB async write ticket");
+  }
+  AsyncWriteThreadState* async_state =
+      GetAsyncWriteThreadState(ticket->thread_id_);
+  Status status = ValidateAsyncWriteThread(async_state);
+  if (!status.ok()) {
+    return status;
+  }
+  while (!ticket->completed_) {
+    if (async_state->frontier_poisoned) {
+      return async_state->frontier_status.ok()
+                 ? Status::IOError("NoFDB async write frontier is poisoned")
+                 : async_state->frontier_status;
+    }
+    AdvanceAsyncWriteFrontier(async_state);
+    if (ticket->completed_) {
+      break;
+    }
+    PollAsyncWrite(ticket->thread_id_, 0);
+  }
+  return AsyncWriteResult(*ticket);
+}
+
+void NoFDBImpl::ReapAsyncWrite(NoFDBAsyncWriteTicket* ticket) {
+  if (ticket == nullptr || !ticket->active_) {
+    return;
+  }
+  if (!ticket->completed_) {
+    bool ready = false;
+    Status status = CheckAsyncWrite(ticket, &ready);
+    if (!status.ok() && !ready) {
+      return;
+    }
+    if (!ready) {
+      return;
+    }
+  }
+  if (ticket->wal_ != nullptr && ticket->wal_ticket_.Valid()) {
+    ticket->wal_->ReapDirectForegroundAppend(&ticket->wal_ticket_);
+  }
+  if (ticket->pending_bytes_ > 0) {
+    this->_bytes_in_direct_submit.fetch_sub(ticket->pending_bytes_);
+  }
+  if (ticket->mem_ref_held_ && ticket->memtable_ != nullptr) {
+    ticket->memtable_->Unref();
+  }
+  *ticket = NoFDBAsyncWriteTicket();
+}
+
+uint32_t NoFDBImpl::PollAsyncWrite(uint64_t thread_id, uint32_t budget) {
+  if (thread_id >= NoFDBConfig::nofdb_thread_num) {
+    return 0;
+  }
+  uint32_t completed = 0;
+  for (uint8_t stripe = 0; stripe < NoFDBConfig::lower_concurrency; ++stripe) {
+    if (wal_[stripe][thread_id] != nullptr) {
+      completed +=
+          wal_[stripe][thread_id]->PollDirectForegroundAppend(thread_id, budget);
+    }
+  }
+  AsyncWriteThreadState* async_state = GetAsyncWriteThreadState(thread_id);
+  if (ValidateAsyncWriteThread(async_state).ok()) {
+    AdvanceAsyncWriteFrontier(async_state);
+  }
+  return completed;
+}
+
 Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates,
                         uint64_t thread_id) {
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
@@ -208,6 +466,24 @@ Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates,
   writer.batch = updates;
   writer.done = false;
   WriteBatch* write_batch = updates;
+
+  const bool use_direct_foreground_wal =
+      NoFDBConfig::wal_direct_foreground_batch && !options.sync;
+
+  if (use_direct_foreground_wal) {
+    NoFDBAsyncWriteTicket async_ticket;
+    status = SubmitAsyncWrite(options, write_batch, thread_id, &async_ticket);
+    if (status.ok()) {
+      status = WaitAsyncWrite(&async_ticket);
+      ReapAsyncWrite(&async_ticket);
+    }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    uint64_t total_elapsed = clock_->NowMicros() - before;
+    put_total_.AddTiming(total_elapsed);
+    NoFDBDiagnosticsRecordStage("nofdb_put_total_us", total_elapsed);
+#endif
+    return status;
+  }
 
   _lock->lock();
   uint64_t last_sequence = versions_->LastSequence();
@@ -228,38 +504,43 @@ Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates,
 #endif
   _lock->unlock();
   
+  Slice write_contents = WriteBatchInternal::Contents(write_batch);
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t before_wal = clock_->NowMicros();
+    uint64_t before_wal = clock_->NowMicros();
 #endif
-  if (options.sync) {
-    status = wal_[striped_index][thread_id]->Append(WriteBatchInternal::Contents(write_batch), thread_id, last_sequence + 1, true);
-  } else {
-    status = wal_[striped_index][thread_id]->Append(WriteBatchInternal::Contents(write_batch), thread_id, last_sequence + 1, false);
-  }
-  this->_bytes_in_direct_submit.fetch_sub(WriteBatchInternal::Contents(write_batch).size());
+    if (options.sync) {
+      status = wal_[striped_index][thread_id]->Append(write_contents, thread_id,
+                                                      last_sequence + 1, true);
+    } else {
+      status = wal_[striped_index][thread_id]->Append(write_contents, thread_id,
+                                                      last_sequence + 1, false);
+    }
+    this->_bytes_in_direct_submit.fetch_sub(write_contents.size());
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t wal_elapsed = clock_->NowMicros() - before_wal;
-  put_wal_.AddTiming(wal_elapsed);
-  NoFDBDiagnosticsRecordStage("nofdb_put_wal_us", wal_elapsed);
+    uint64_t wal_elapsed = clock_->NowMicros() - before_wal;
+    put_wal_.AddTiming(wal_elapsed);
+    NoFDBDiagnosticsRecordStage("nofdb_put_wal_us", wal_elapsed);
 #endif
 
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t before_mem = clock_->NowMicros();
+    uint64_t before_mem = clock_->NowMicros();
 #endif
-  assert(mem_[striped_index] != nullptr);
-  if (status.ok()) {
-    status = mem_[striped_index]->Write(options, write_batch);
-    if (!status.ok()) {
-      NOFDB_LOG_ERROR("ERROR: memtable error: %s\n", status.getState());
+    assert(mem_[striped_index] != nullptr);
+    if (status.ok()) {
+      status = mem_[striped_index]->Write(options, write_batch);
+      if (!status.ok()) {
+        NOFDB_LOG_ERROR("ERROR: memtable error: %s\n", status.getState());
+      }
+    } else {
+      NOFDB_LOG_ERROR("ERROR: WAL append error\n");
     }
-  } else {
-    NOFDB_LOG_ERROR("ERROR: WAL append error\n");
-  }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    uint64_t mem_elapsed = clock_->NowMicros() - before_mem;
+    put_mem_.AddTiming(mem_elapsed);
+    NoFDBDiagnosticsRecordStage("nofdb_put_mem_us", mem_elapsed);
+#endif
   mem_[striped_index]->Unref();
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t mem_elapsed = clock_->NowMicros() - before_mem;
-  put_mem_.AddTiming(mem_elapsed);
-  NoFDBDiagnosticsRecordStage("nofdb_put_mem_us", mem_elapsed);
 
   uint64_t total_elapsed = clock_->NowMicros() - before;
   put_total_.AddTiming(total_elapsed);

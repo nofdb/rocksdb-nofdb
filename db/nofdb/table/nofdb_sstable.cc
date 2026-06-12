@@ -244,7 +244,7 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
 //     AsyncWriteCtx *async_write_ctx = new AsyncWriteCtx(spdk_buffer, &write_finished);
 //     // invoke async write interface
 //     // 起始地址为字节地址，长度为字节长度
-//     int res = this->nof_client_->write<CompleteFunction, AsyncWriteCtx*>(lba_max_range.first * NoFDBConfig::lba_size, data_size_alligned, spdk_buffer, WriteComplete, async_write_ctx);
+//     int res = this->nof_client_->submit_background_replicated_write<CompleteFunction, AsyncWriteCtx*>(lba_max_range.first * NoFDBConfig::lba_size, data_size_alligned, spdk_buffer, WriteComplete, async_write_ctx);
 //     if (res)
 //     {
 //         s = Status::Corruption();
@@ -277,7 +277,8 @@ Status NoFDBSSTable::DoWriteSPDK(const uint64_t lba_start_in_bytes,
         async_write_ctx = new AsyncWriteCtx(spdk_buffer, &write_finished);
     // invoke async write interface
     // 起始地址为字节地址，长度为字节长度
-    int res = this->nof_client_->write<CompleteFunction, AsyncWriteCtx*>(lba_start_in_bytes, size_alligned, spdk_buffer, WriteComplete, async_write_ctx);
+    int res = this->nof_client_->submit_background_replicated_write<CompleteFunction, AsyncWriteCtx*>(
+        lba_start_in_bytes, size_alligned, spdk_buffer, WriteComplete, async_write_ctx);
     if (res)
         s = Status::Corruption();
     // if non-async, then block itself until finished
@@ -378,7 +379,7 @@ Status NoFDBSSTable::DoRead(const std::pair<uint64_t, uint64_t> &lba_max_range, 
 //     AsyncReadCtx *async_read_ctx = new AsyncReadCtx(data, spdk_buffer, lba_offset * NoFDBConfig::lba_size, &read_finished);
 //     // invoke async read interface
 //     // 起始地址为字节地址，长度为字节长度
-//     int res = this->nof_client_->read<CompleteFunction, AsyncReadCtx*>(lba_max_range.first * NoFDBConfig::lba_size, lba_offset * NoFDBConfig::lba_size, spdk_buffer, ReadComplete, async_read_ctx);
+//     int res = this->nof_client_->submit_background_read<CompleteFunction, AsyncReadCtx*>(lba_max_range.first * NoFDBConfig::lba_size, lba_offset * NoFDBConfig::lba_size, spdk_buffer, ReadComplete, async_read_ctx);
 //     if (res)
 //     {
 //         s = Status::Corruption();
@@ -412,7 +413,8 @@ Status NoFDBSSTable::DoReadSPDK(const uint64_t lba_start_in_bytes,
         async_read_ctx = new AsyncReadCtx(data, spdk_buffer, size_alligned, &read_finished);
     // invoke async read interface
     // 起始地址为字节地址，长度为字节长度
-    int res = this->nof_client_->read<CompleteFunction, AsyncReadCtx*>(lba_start_in_bytes, size_alligned, spdk_buffer, ReadComplete, async_read_ctx);
+    int res = this->nof_client_->submit_background_read<CompleteFunction, AsyncReadCtx*>(
+        lba_start_in_bytes, size_alligned, spdk_buffer, ReadComplete, async_read_ctx);
     if (res)
         s = Status::Corruption();
     // if non-async, then block itself until finished

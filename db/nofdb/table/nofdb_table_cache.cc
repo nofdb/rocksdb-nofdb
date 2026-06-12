@@ -116,6 +116,71 @@ Status NoFDBTableCache::Get(const ReadOptions& options,
   return s;
 }
 
+Status NoFDBTableCache::LookupIfPresent(
+    const SSMetaData& meta, const uint8_t level, const Slice& key,
+    NoFDBReadValueLocation* out, EntryStatus* status, bool* cache_hit) {
+  if (cache_hit != nullptr) {
+    *cache_hit = false;
+  }
+  if (status != nullptr) {
+    *status = EntryStatus::notfound;
+  }
+  if (out != nullptr) {
+    *out = NoFDBReadValueLocation();
+  }
+
+  char buf[sizeof(meta.version_no)];
+  EncodeFixed64(buf, meta.version_no);
+  Cache::Handle* handle = cache_->Lookup(Slice(buf, sizeof(buf)));
+  if (handle == nullptr) {
+    return Status::OK();
+  }
+  if (cache_hit != nullptr) {
+    *cache_hit = true;
+  }
+
+  LockedIterator* lit = reinterpret_cast<LockedIterator*>(cache_->Value(handle));
+  lit->mutex_.Lock();
+  Iterator* it = lit->it;
+  it->Seek(key);
+  if (it->Valid()) {
+    ParsedInternalKey parsed_key;
+    if (!ParseInternalKey(it->key(), &parsed_key, false).ok()) {
+      if (status != nullptr) {
+        *status = EntryStatus::notfound;
+      }
+      NOFDB_LOG_ERROR(
+          "ERROR: SSTable cache: corrupt key in table cache, for level %u "
+          "and table %lu, str %s\n",
+          level, meta.version_no, it->key().ToString().data());
+    } else if (parsed_key.type == kTypeDeletion) {
+      if (status != nullptr) {
+        *status = EntryStatus::deleted;
+      }
+      if (out != nullptr) {
+        out->entry_status = EntryStatus::deleted;
+        out->internal_key = it->key().ToString();
+      }
+    } else {
+      if (status != nullptr) {
+        *status = EntryStatus::found;
+      }
+      if (out != nullptr) {
+        out->entry_status = EntryStatus::found;
+        out->internal_key = it->key().ToString();
+        out->has_cached_value = true;
+        out->cached_value = it->value().ToString();
+        out->value_length = static_cast<uint32_t>(out->cached_value.size());
+      }
+    }
+  } else if (status != nullptr) {
+    *status = EntryStatus::notfound;
+  }
+  lit->mutex_.Unlock();
+  cache_->Release(handle);
+  return Status::OK();
+}
+
 void NoFDBTableCache::Evict(const uint64_t ss_number) 
 {
   char buf[sizeof(ss_number)];

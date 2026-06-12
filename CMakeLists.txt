@@ -1110,6 +1110,8 @@ set(NOFDB_SOURCES
   db/nofdb/impl/nofdb_impl_not_supported.cc
   db/nofdb/impl/nofdb_impl_diagnostics.cc
   db/nofdb/impl/nofdb_impl_background.cc
+  db/nofdb/read/nofdb_async_read.cc
+  db/nofdb/read/nofdb_read_value_io.cc
   db/nofdb/memtable/nofdb_memtable.cc
   db/nofdb/table/nofdb_ln_sstable.cc
   db/nofdb/table/nofdb_sstable_builder.cc
@@ -1125,9 +1127,10 @@ set(NOFDB_SOURCES
   db/nofdb/table/nofdb_sstable.cc
   db/nofdb/wal/rdma/rdma_node.cc
   db/nofdb/wal/rdma/rdma_common.cc
-  db/nofdb/wal/rdma/rdma_control_block.cc
-  db/nofdb/wal/nofdb_wal.cc
-  db/nofdb/wal/nofdb_committer.cc
+	  db/nofdb/wal/rdma/rdma_control_block.cc
+	  db/nofdb/wal/nofdb_wal.cc
+	  db/nofdb/wal/nofdb_wal_pipeline.cc
+	  db/nofdb/wal/nofdb_committer.cc
   db/nofdb/utils/nofdb_diagnostics.cc
   db/nofdb/utils/nofdb_logger.cc
   db/impl_change/impl_change.cc

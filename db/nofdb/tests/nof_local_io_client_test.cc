@@ -278,7 +278,7 @@ nvme_perf_allocate_iovs(struct perf_task *task, void *buf, uint32_t length)
 	while (length > 0) {
 		iov = &task->iovs[iovpos];
 		iov->iov_len = spdk_min(length, g_io_unit_size);
-		iov->iov_base = buf + offset;
+		iov->iov_base = static_cast<char*>(buf) + offset;
 		length -= iov->iov_len;
 		offset += iov->iov_len;
 		iovpos++;
@@ -354,7 +354,7 @@ submit_io(struct nof_client_worker_ctx *nofcli_ctx, int queue_depth)
 
 		uint64_t tsc_diff = spdk_get_ticks() - task->submit_tsc;
 		if (spdk_unlikely(status != NoFIOCompletionStatus::Succeeded)) {
-			fprintf(stderr, "nof client submit/check write failed\n");
+			fprintf(stderr, "nof client submit/check I/O failed\n");
 			if (!g_continue_on_error) {
 				nofcli_ctx->status = 1;
 				nofcli_ctx->is_draining = true;
@@ -424,10 +424,20 @@ submit_io(struct nof_client_worker_ctx *nofcli_ctx, int queue_depth)
 			is_read = true;
 		}
 		if (spdk_unlikely(is_read)) {
-			fprintf(stderr, "nof submit/check test only supports write workload\n");
-			nofcli_ctx->status = 1;
-			nofcli_ctx->is_draining = true;
-			break;
+			task->submit_tsc = spdk_get_ticks();
+			int rc = entry->nofcli->submit_local_read(
+				lba, g_io_size_bytes, task->iovs[0].iov_base, &task->nof_handle);
+			nofcli_ctx->stats.io_submitted++;
+			if (spdk_unlikely(rc != 0 && task->nof_handle.impl == nullptr)) {
+				fprintf(stderr, "nof client submit/check read submit failed\n");
+				if (!g_continue_on_error) {
+					nofcli_ctx->status = 1;
+					nofcli_ctx->is_draining = true;
+					break;
+				}
+			}
+			task->in_flight = task->nof_handle.impl != nullptr;
+			continue;
 		}
 
 		task->submit_tsc = spdk_get_ticks();

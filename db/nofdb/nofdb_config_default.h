@@ -95,6 +95,15 @@ constexpr static uint64_t wal_buffered_pages = 4; //deprecated
 constexpr static uint64_t wal_buffers_log_num = 100;
 /** Outstanding queue depth for each WAL. */
 constexpr static uint8_t wal_iodepth = 4;
+/** Direct foreground WAL pipeline profile for single-process NoFDB. */
+#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+constexpr static bool wal_direct_foreground_batch = true;
+#else
+constexpr static bool wal_direct_foreground_batch = false;
+#endif
+constexpr static uint32_t wal_direct_pipeline_slot_count = 8;
+constexpr static uint64_t wal_direct_pipeline_slot_size = 128 * 1024;
+constexpr static uint32_t wal_direct_pipeline_poll_budget = 0;
 
 constexpr static bool print_breakdown_recover_time = false;
 

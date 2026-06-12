@@ -5,6 +5,7 @@
 
 #include "db/nofdb/memtable/nofdb_memtable.h"
 #include "db/nofdb/wal/nofdb_committer.h"
+#include "db/nofdb/wal/nofdb_wal_pipeline.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "db/write_batch_internal.h"

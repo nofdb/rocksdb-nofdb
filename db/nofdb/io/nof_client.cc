@@ -203,82 +203,61 @@ private:
   NoFOpAck ack_ = NoFOpAck::Failed;
 };
 
-class NoFSubmitCheckOp : public NoFOpBase {
-public:
-  NoFSubmitCheckOp(NoFOpCode op_code, uint64_t offset, uint32_t len,
-                   void* buffer)
-      : op_code_(op_code),
-        offset_(offset),
-        len_(len),
-        buffer_(buffer),
-        create_time_(std::chrono::steady_clock::now()) {}
-
-  void finish(NoFOpAck r) override {
-    ack_ = r;
-    completed_ = true;
-    completion_time_ = std::chrono::steady_clock::now();
-  }
-  void set_subops(nof_subop_vec&& subops) override {
-    subops_ = std::move(subops);
-    subop_num_ = subops_.size();
-  }
-  void set_canceled() override { is_canceled_ = true; }
-  bool is_canceled() override { return is_canceled_; }
-  NoFOpCode get_op_code() override { return op_code_; }
-  uint64_t get_offset() override { return offset_; }
-  uint32_t get_len() override { return len_; }
-  void* get_buffer() override { return buffer_; }
-  std::chrono::steady_clock::time_point get_create_time() override {
-    return create_time_;
-  }
-  unsigned get_finish_num() override { return succeeded_nodes_ + failed_nodes_; }
-  unsigned get_subop_num() override { return subop_num_; }
-  NoFSubOp* get_subop(unsigned i) override { return &subops_[i]; }
+void NoFSubmitCheckOp::Reset(NoFOpCode op_code, uint64_t offset, uint32_t len,
+                             void* buffer) {
+  op_code_ = op_code;
+  offset_ = offset;
+  len_ = len;
+  buffer_ = buffer;
+  create_time_ = std::chrono::steady_clock::now();
+  completion_time_ = {};
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
-  ROCKSDB_NAMESPACE::NoFDBRequestTraceContext get_trace_context() override {
-    return trace_context_;
-  }
+  trace_context_ = ROCKSDB_NAMESPACE::NoFDBDiagnosticsCurrentRequestContext();
 #endif
-  bool is_failed() override { return failed_nodes_ > 0; }
-  void add_succeeded_nodes() override { succeeded_nodes_++; }
-  void add_failed_nodes() override { failed_nodes_++; }
+  subops_.clear();
+  subop_num_ = 0;
+  succeeded_nodes_ = 0;
+  failed_nodes_ = 0;
+  is_canceled_ = false;
+  completed_ = false;
+  ack_ = NoFOpAck::Failed;
+}
 
-  bool completed() const { return completed_; }
-  NoFOpAck ack() const { return ack_; }
-  NoFIOCompletionStatus completion_status() const {
-    if (!completed_) {
-      return NoFIOCompletionStatus::InProgress;
-    }
-    switch (ack_) {
-      case NoFOpAck::Succeeded:
-        return NoFIOCompletionStatus::Succeeded;
-      case NoFOpAck::Canceled:
-        return NoFIOCompletionStatus::Canceled;
-      case NoFOpAck::Failed:
-      default:
-        return NoFIOCompletionStatus::Failed;
-    }
+void NoFSubmitCheckOp::ResetSubOps(NoFClient* nof_client,
+                                   const nof_id_vec& node_ids) {
+  subops_.clear();
+  for (node_id_t node_id : node_ids) {
+    subops_.emplace_back(nof_client, node_id, this, true,
+                         NoFSubOpRetryPolicy::NoRetry);
   }
+  subop_num_ = subops_.size();
+}
 
-private:
-  NoFOpCode op_code_;
-  uint64_t offset_;
-  uint32_t len_;
-  void* buffer_;
-  std::chrono::steady_clock::time_point create_time_;
-  std::chrono::steady_clock::time_point completion_time_;
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  ROCKSDB_NAMESPACE::NoFDBRequestTraceContext trace_context_ =
-      ROCKSDB_NAMESPACE::NoFDBDiagnosticsCurrentRequestContext();
-#endif
-  nof_subop_vec subops_;
-  unsigned subop_num_ = 0;
-  unsigned succeeded_nodes_ = 0;
-  unsigned failed_nodes_ = 0;
-  bool is_canceled_ = false;
-  bool completed_ = false;
-  NoFOpAck ack_ = NoFOpAck::Failed;
-};
+void NoFSubmitCheckOp::finish(NoFOpAck r) {
+  ack_ = r;
+  completed_ = true;
+  completion_time_ = std::chrono::steady_clock::now();
+}
+
+void NoFSubmitCheckOp::set_subops(nof_subop_vec&& subops) {
+  subops_ = std::move(subops);
+  subop_num_ = subops_.size();
+}
+
+NoFIOCompletionStatus NoFSubmitCheckOp::completion_status() const {
+  if (!completed_) {
+    return NoFIOCompletionStatus::InProgress;
+  }
+  switch (ack_) {
+    case NoFOpAck::Succeeded:
+      return NoFIOCompletionStatus::Succeeded;
+    case NoFOpAck::Canceled:
+      return NoFIOCompletionStatus::Canceled;
+    case NoFOpAck::Failed:
+    default:
+      return NoFIOCompletionStatus::Failed;
+  }
+}
 
 class NoFLocalIOEngine {
 public:
@@ -364,7 +343,7 @@ public:
 
   bool prepared() const { return prepared_; }
 
-  int submit(NoFSubmitCheckOp* op) {
+  int submit(NoFSubmitCheckOp* op, bool owned_by_engine) {
     if (!prepared_) {
       std::cerr << "NoF local I/O engine is not prepared" << std::endl;
       op->finish(NoFOpAck::Failed);
@@ -376,7 +355,7 @@ public:
       return -1;
     }
 
-    outstanding_ops_.emplace_back(op);
+    outstanding_ops_.emplace_back(op, owned_by_engine);
     const uint64_t subop_num = op->get_subop_num();
     int rc = 0;
     for (unsigned i = 0; i < subop_num; ++i) {
@@ -430,14 +409,20 @@ public:
     return op->ack();
   }
 
-  void reap(NoFIOHandle* handle) {
+  void reap(NoFIOHandle* handle, bool delete_op) {
     auto op = reinterpret_cast<NoFSubmitCheckOp*>(handle ? handle->impl : nullptr);
     if (op == nullptr) {
       return;
     }
-    auto iter = std::remove(outstanding_ops_.begin(), outstanding_ops_.end(), op);
-    outstanding_ops_.erase(iter, outstanding_ops_.end());
-    delete op;
+    auto iter = std::find_if(outstanding_ops_.begin(), outstanding_ops_.end(),
+                             [op](const auto& item) { return item.first == op; });
+    if (iter != outstanding_ops_.end()) {
+      const bool owned_by_engine = iter->second;
+      outstanding_ops_.erase(iter);
+      if (delete_op && owned_by_engine) {
+        delete op;
+      }
+    }
     handle->impl = nullptr;
   }
 
@@ -490,7 +475,8 @@ private:
   }
 
   void fail_all_unfinished() {
-    for (auto op : outstanding_ops_) {
+    for (auto& item : outstanding_ops_) {
+      auto* op = item.first;
       if (!op->completed()) {
         fail_unfinished(op);
       }
@@ -499,8 +485,10 @@ private:
 
   void cleanup() {
     fail_all_unfinished();
-    for (auto op : outstanding_ops_) {
-      delete op;
+    for (auto& item : outstanding_ops_) {
+      if (item.second) {
+        delete item.first;
+      }
     }
     outstanding_ops_.clear();
     for (auto qpair : nof_qpair_vec_) {
@@ -523,7 +511,7 @@ private:
   NoFInitiator* initiator_;
   std::vector<NoFConn*> nof_conn_vec_;
   std::vector<spdk_nvme_qpair*> nof_qpair_vec_;
-  std::vector<NoFSubmitCheckOp*> outstanding_ops_;
+  std::vector<std::pair<NoFSubmitCheckOp*, bool>> outstanding_ops_;
   spdk_nvme_poll_group* poll_group_ = nullptr;
   bool prepared_ = false;
   bool disconnected_ = false;
@@ -541,12 +529,14 @@ static NoFLocalIOEngine* get_local_io_engine(NoFInitiator* initiator){
 
 void local_conn_disconnected_cb(struct spdk_nvme_qpair *qpair, void* arg)
 {
-  auto local_conn_manager = reinterpret_cast<LocalConnManager*>(arg);
+  (void)qpair;
+  (void)arg;
   std::cerr << "NoFClient Local Conn poll completion error: disconnected" <<  std::endl;
 }
 
 void local_io_conn_disconnected_cb(struct spdk_nvme_qpair *qpair, void* arg)
 {
+  (void)qpair;
   auto local_io_engine = reinterpret_cast<NoFLocalIOEngine*>(arg);
   std::cerr << "NoFClient local I/O poll completion error: disconnected"
             << std::endl;
@@ -652,7 +642,85 @@ int NoFClient::submit_local_replicated_write(uint64_t offset, uint32_t len,
   }
   nof_op->set_subops(std::move(nof_subops));
   handle->impl = nof_op;
-  return local_engine->submit(nof_op);
+  return local_engine->submit(nof_op, true);
+}
+
+int NoFClient::submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
+                                                      uint64_t offset,
+                                                      uint32_t len,
+                                                      void* buffer,
+                                                      NoFIOHandle* handle) {
+  if (op == nullptr || handle == nullptr || handle->impl != nullptr) {
+    return -1;
+  }
+  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  if (!local_engine->prepared()) {
+    std::cerr << "NoFClient::submit_prepared_local_replicated_write called "
+              << "before prepare_local_io" << std::endl;
+    return -1;
+  }
+
+  op->Reset(NoFOpCode::Write, offset, len, buffer);
+  op->ResetSubOps(this, node_ids_);
+  handle->impl = op;
+  int rc = local_engine->submit(op, false);
+  if (rc != 0) {
+    while (!op->completed()) {
+      local_engine->poll(0);
+    }
+    local_engine->reap(handle, false);
+  }
+  return rc;
+}
+
+int NoFClient::submit_local_read(uint64_t offset, uint32_t len, void* buffer,
+                                 NoFIOHandle* handle) {
+  if (handle == nullptr || handle->impl != nullptr) {
+    return -1;
+  }
+  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  if (!local_engine->prepared()) {
+    std::cerr << "NoFClient::submit_local_read called before "
+              << "prepare_local_io" << std::endl;
+    return -1;
+  }
+
+  auto nof_op = new NoFSubmitCheckOp(NoFOpCode::Read, offset, len, buffer);
+  nof_subop_vec nof_subops;
+  nof_subops.emplace_back(this, whoami_, nof_op, true,
+                          NoFSubOpRetryPolicy::NoRetry);
+  nof_op->set_subops(std::move(nof_subops));
+  handle->impl = nof_op;
+  return local_engine->submit(nof_op, true);
+}
+
+int NoFClient::submit_prepared_local_read(NoFSubmitCheckOp* op,
+                                          uint64_t offset, uint32_t len,
+                                          void* buffer,
+                                          NoFIOHandle* handle) {
+  if (op == nullptr || handle == nullptr || handle->impl != nullptr) {
+    return -1;
+  }
+  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  if (!local_engine->prepared()) {
+    std::cerr << "NoFClient::submit_prepared_local_read called before "
+              << "prepare_local_io" << std::endl;
+    return -1;
+  }
+
+  nof_id_vec read_nodes;
+  read_nodes.push_back(whoami_);
+  op->Reset(NoFOpCode::Read, offset, len, buffer);
+  op->ResetSubOps(this, read_nodes);
+  handle->impl = op;
+  int rc = local_engine->submit(op, false);
+  if (rc != 0) {
+    while (!op->completed()) {
+      local_engine->poll(0);
+    }
+    local_engine->reap(handle, false);
+  }
+  return rc;
 }
 
 uint32_t NoFClient::poll_local_completions(uint32_t max_completions){
@@ -673,7 +741,12 @@ NoFIOResult NoFClient::wait_local_completion(NoFIOHandle* handle){
 
 void NoFClient::reap_local_io(NoFIOHandle* handle){
   NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
-  local_engine->reap(handle);
+  local_engine->reap(handle, true);
+}
+
+void NoFClient::reap_prepared_local_io(NoFIOHandle* handle){
+  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  local_engine->reap(handle, false);
 }
 
 NoFIOResult NoFClient::write_replicated_blocking(uint64_t offset, uint32_t len,

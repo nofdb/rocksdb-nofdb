@@ -377,9 +377,10 @@ list(APPEND SOURCES
 # 添加可执行文件
 add_executable(wal_test
     wal_test.cc
-    nofdb_wal_manager.ipp
-    nofdb_wal.cc
-    ../space/nof_append_log.cc
+	    nofdb_wal_manager.ipp
+	    nofdb_wal.cc
+	    nofdb_wal_pipeline.cc
+	    ../space/nof_append_log.cc
     ../space/nof_log.cc
     ../space/nof_log_buffer.cc
     ../space/nof_log_common.cc
