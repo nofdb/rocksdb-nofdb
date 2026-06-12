@@ -1,16 +1,17 @@
 #include "../io/nof_client.h"
 #include "../io/nof_initiator.h"
+#include <atomic>
 #include <spdk/string.h>
 #include <spdk/env.h>
 
 typedef struct{
-   bool finished;
+   std::atomic<bool> finished;
    uint64_t error_code;
 } LogOperationCompletion;
 
 void LogCompleteFunction(void* ctx, NoFOpAck ack) {
   LogOperationCompletion* completion = (LogOperationCompletion*)ctx;
-  completion->finished = true;
+  completion->finished.store(true, std::memory_order_release);
 }
 
 int main()
@@ -39,16 +40,17 @@ int main()
   LogOperationCompletion completion;
   completion.finished = false;
   completion.error_code = 0;
-  nof_client->write(0, alligned_size, buffer, LogCompleteFunction, &completion);
-  while(!completion.finished){
-    usleep(100);
+  nof_client->submit_background_replicated_write(0, alligned_size, buffer,
+                                                 LogCompleteFunction,
+                                                 &completion);
+  while(!completion.finished.load(std::memory_order_acquire)){
   }
   memset(buffer, 0, alligned_size);
   completion.finished = false;
   completion.error_code = 0;
-  nof_client->read(0, alligned_size, buffer, LogCompleteFunction, &completion);
-  while(!completion.finished){
-    usleep(100);
+  nof_client->submit_background_read(0, alligned_size, buffer,
+                                     LogCompleteFunction, &completion);
+  while(!completion.finished.load(std::memory_order_acquire)){
   }
   for(uint64_t i = 0; i < alligned_size; i++){
     printf("%c", ((char*)buffer)[i]);

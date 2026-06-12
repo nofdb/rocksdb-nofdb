@@ -504,9 +504,12 @@ Status NoFDBWAL::Reset() {
   completion.finished = false;
   completion.error_code = 0;
   completion.buffer = nullptr;
-  this->_nof_client->write((this->_min_lba) * this->_lba_size, this->_buffsize, this->_end_flag, NOFLOG::LogCompleteFunction, &completion);
-  while(!completion.finished){
-    usleep(100);
+  this->_nof_client
+      ->submit_background_replicated_write<NOFLOG::complete_function,
+                                           NOFLOG::LogOperationCompletion*>(
+          (this->_min_lba) * this->_lba_size, this->_buffsize,
+          this->_end_flag, NOFLOG::LogCompleteFunction, &completion);
+  while (!completion.finished.load(std::memory_order_acquire)) {
   }
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   reset_perf_counter_.AddTiming(_clock->NowMicros() - before);
