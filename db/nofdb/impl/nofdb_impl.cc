@@ -239,6 +239,16 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   assert(this->nof_initiator_ != nullptr);
   max_write_buffer_size_ = max_write_buffer_size;
   this->_nofdb_thread_num = options.nofdb_thread_num;
+  if (this->_nofdb_thread_num == 0 ||
+      this->_nofdb_thread_num > NoFDBConfig::nofdb_thread_num) {
+    return Status::InvalidArgument("invalid NoFDB thread count");
+  }
+  async_write_threads_.resize(this->_nofdb_thread_num);
+  async_read_threads_.resize(this->_nofdb_thread_num);
+  for (uint64_t i = 0; i < this->_nofdb_thread_num; ++i) {
+    async_write_threads_[i].reset(new AsyncWriteThreadState());
+    async_read_threads_[i].reset(new AsyncReadThreadState(whoami_));
+  }
 
   // Setup info string
   std::ostringstream info_str;

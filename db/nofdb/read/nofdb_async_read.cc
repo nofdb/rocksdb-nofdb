@@ -148,17 +148,9 @@ void NoFDBAsyncReadTicket::ResetAfterReap() {
 
 NoFDBImpl::AsyncReadThreadState* NoFDBImpl::GetAsyncReadThreadState(
     uint64_t thread_id) {
-  if (thread_id >= _nofdb_thread_num) {
+  if (thread_id >= _nofdb_thread_num ||
+      thread_id >= async_read_threads_.size()) {
     return nullptr;
-  }
-  if (async_read_threads_.size() <= thread_id || !async_read_threads_[thread_id]) {
-    std::lock_guard<std::mutex> guard(async_read_mu_);
-    if (async_read_threads_.size() <= thread_id) {
-      async_read_threads_.resize(thread_id + 1);
-    }
-    if (!async_read_threads_[thread_id]) {
-      async_read_threads_[thread_id].reset(new AsyncReadThreadState(whoami_));
-    }
   }
   return async_read_threads_[thread_id].get();
 }

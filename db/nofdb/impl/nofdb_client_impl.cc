@@ -422,17 +422,9 @@ Status NoFDBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
 
 NoFDBImpl::AsyncWriteThreadState* NoFDBImpl::GetAsyncWriteThreadState(
     uint64_t thread_id) {
-  if (thread_id >= _nofdb_thread_num) {
+  if (thread_id >= _nofdb_thread_num ||
+      thread_id >= async_write_threads_.size()) {
     return nullptr;
-  }
-  if (async_write_threads_.size() <= thread_id || !async_write_threads_[thread_id]) {
-    std::lock_guard<std::mutex> guard(async_write_mu_);
-    if (async_write_threads_.size() <= thread_id) {
-      async_write_threads_.resize(thread_id + 1);
-    }
-    if (!async_write_threads_[thread_id]) {
-      async_write_threads_[thread_id].reset(new AsyncWriteThreadState());
-    }
   }
   return async_write_threads_[thread_id].get();
 }
