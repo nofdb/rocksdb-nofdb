@@ -50,6 +50,13 @@ class NoFDBWALManager : public RefCounter {
   uint64_t GetWalWriteBytes(){
     return this->_wal_write_bytes;
   }
+  void CollectWalBytes(NoFDBWAL* wal) {
+    if (wal == nullptr) {
+      return;
+    }
+    AddClientBytes(wal->GetClientBytes());
+    AddWalWriteBytes(wal->GetWalWriteBytes());
+  }
   NOFRdmaControlBlock* GetRdmaBlock() {
     return _rdma_block;
   }

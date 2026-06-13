@@ -155,6 +155,9 @@ NoFDBImpl::~NoFDBImpl()
       for(uint64_t j = 0; j < this->_nofdb_thread_num; j++){
         if (wal_[i][j] != nullptr) {
           wal_[i][j]->Close(j);
+          if (NoFDBConfig::calculate_write_amplification) {
+            wal_man_[i]->CollectWalBytes(wal_[i][j]);
+          }
           wal_[i][j]->Unref();
           if(wal_[i][j]->Getref() <= 1){
             wal_[i][j]->MarkInactive();
@@ -182,7 +185,10 @@ NoFDBImpl::~NoFDBImpl()
     uint64_t all_disk_write_bytes = all_wal_write_bytes + this->ss_manager_->GetFlushWriteBytes() + this->ss_manager_->GetCompactionWriteBytes();
     std::cerr << "All Disk Write Bytes: " << all_disk_write_bytes << std::endl;
     if(all_client_write_bytes != 0){
-      std::cerr << "Write Amplification: " << all_disk_write_bytes / all_client_write_bytes << std::endl;
+      std::cerr << "Write Amplification: "
+                << static_cast<double>(all_disk_write_bytes) /
+                       static_cast<double>(all_client_write_bytes)
+                << std::endl;
     }else{
       std::cerr << "Write Amplification: nullptr" << std::endl;
     }

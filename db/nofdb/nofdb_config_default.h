@@ -143,7 +143,11 @@ constexpr static uint64_t use_flatmap_cache = true;
 constexpr static uint64_t flatmap_num = 16;
 constexpr static uint64_t init_flatmap_l1_cache_size = 10000000;
 constexpr static uint64_t init_flatmap_l2_cache_size = 10;
+#ifdef NOFDB_CALCULATE_WRITE_AMPLIFICATION
+constexpr static bool calculate_write_amplification = true;
+#else
 constexpr static bool calculate_write_amplification = false;
+#endif
 constexpr static bool use_hotpoint_cache = false;
 constexpr static uint64_t hotpoint_cache_l1_size = 1000;
 constexpr static uint64_t hotpoint_cache_l2_size = 100;
