@@ -220,6 +220,34 @@ NoFDBImpl::~NoFDBImpl()
   NOFDB_LOG_INFO("INFO: Exiting\n");
 }
 
+NoFDBWriteByteStats NoFDBImpl::GetWriteByteStatsForExport()
+{
+  NoFDBWriteByteStats stats;
+  if (!NoFDBConfig::calculate_write_amplification) {
+    return stats;
+  }
+
+  for (uint64_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
+    stats.client_write_bytes += this->wal_man_[i]->GetClientWriteBytes();
+    stats.wal_write_bytes += this->wal_man_[i]->GetWalWriteBytes();
+    for (uint64_t j = 0; j < this->_nofdb_thread_num; j++) {
+      NoFDBWAL* wal = this->wal_[i][j];
+      if (wal == nullptr) {
+        continue;
+      }
+      stats.client_write_bytes += wal->GetClientBytes();
+      stats.wal_write_bytes += wal->GetWalWriteBytes();
+    }
+  }
+
+  stats.flush_write_bytes = this->ss_manager_->GetFlushWriteBytes();
+  stats.compaction_write_bytes = this->ss_manager_->GetCompactionWriteBytes();
+  stats.all_disk_write_bytes = stats.wal_write_bytes +
+                               stats.flush_write_bytes +
+                               stats.compaction_write_bytes;
+  return stats;
+}
+
 Status NoFDBImpl::ValidateOptions(const DBOptions& db_options) 
 {
   if (db_options.db_paths.size() > 1) {

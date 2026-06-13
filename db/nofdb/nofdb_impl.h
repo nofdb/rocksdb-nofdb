@@ -56,6 +56,22 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+struct NoFDBWriteByteStats {
+  uint64_t client_write_bytes = 0;
+  uint64_t wal_write_bytes = 0;
+  uint64_t flush_write_bytes = 0;
+  uint64_t compaction_write_bytes = 0;
+  uint64_t all_disk_write_bytes = 0;
+
+  double WriteAmplification() const {
+    if (client_write_bytes == 0) {
+      return 0.0;
+    }
+    return static_cast<double>(all_disk_write_bytes) /
+           static_cast<double>(client_write_bytes);
+  }
+};
+
 class NoFDBAsyncWriteTicket {
 public:
   bool Valid() const { return active_; }
@@ -199,6 +215,7 @@ public:
   Status WaitQueuedWrite(NoFDBQueuedWriteTicket* ticket);
   void ReapQueuedWrite(NoFDBQueuedWriteTicket* ticket);
   uint32_t PollQueuedWrite(uint64_t owner_thread_id, uint32_t budget = 0);
+  NoFDBWriteByteStats GetWriteByteStatsForExport();
 
   using DB::Get;
   Status Get(const ReadOptions& options, const Slice& key,
