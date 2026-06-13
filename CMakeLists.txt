@@ -101,6 +101,8 @@ option(NOFDB_DIRECT_SINGLE_PROCESS
   "Build NoFDB for single-process direct YCSB diagnostics without WAL peer RDMA buffering" OFF)
 option(NOFDB_CALCULATE_WRITE_AMPLIFICATION
   "Enable low-overhead NoFDB WAL/flush/compaction write byte counters" OFF)
+option(NOFDB_IO_ENGINE_BREAKDOWN_STATS
+  "Enable source-aware NoFDB io engine traffic counters" OFF)
 set(NOFDB_DEPS_PREFIX "" CACHE PATH "Optional install prefix for NoFDB dependencies")
 set(NOFDB_SPDK_ROOT "" CACHE PATH "SPDK source root for NoFDB plugin")
 set(NOFDB_BRPC_ROOT "" CACHE PATH "brpc-nofdb source root for NoFDB plugin")
@@ -121,6 +123,9 @@ if(NOFDB_PLUGIN)
   endif()
   if(NOFDB_CALCULATE_WRITE_AMPLIFICATION)
     add_definitions(-DNOFDB_CALCULATE_WRITE_AMPLIFICATION)
+  endif()
+  if(NOFDB_IO_ENGINE_BREAKDOWN_STATS)
+    add_definitions(-DNOFDB_IO_ENGINE_BREAKDOWN_STATS)
   endif()
   include("${CMAKE_CURRENT_LIST_DIR}/db/nofdb/table/cmake/FindSPDK.cmake")
   include_directories(${SPDK_INCLUDE_DIRS})
@@ -1094,6 +1099,7 @@ endif()
 
 set(NOFDB_SOURCES
   db/nofdb/io/nof_client.cc
+  db/nofdb/io/nof_io_engine_stats.cc
   db/nofdb/io/nof_initiator.cc
   db/nofdb/io/nof_conn.cc
   db/nofdb/io/nof_op.cc

@@ -208,6 +208,7 @@ int SSTableIndexCompressed::FindValue(const Slice& key, std::string* value, NoFC
     batch_io.buffer = dma_buffer;
     batch_io.offset = offset;
     batch_io.len = size;
+    batch_io.source = NoFIOEngineSource::Metadata;
     std::vector<NoFIORequest> batch_submit;
     batch_submit.push_back(batch_io);
     nof_client->submit_local_read_batch(batch_submit);
@@ -218,7 +219,8 @@ int SSTableIndexCompressed::FindValue(const Slice& key, std::string* value, NoFC
     completion.error_code = 0;
     completion.buffer = nullptr;
     nof_client->submit_background_read<NOFLOG::complete_function, NOFLOG::LogOperationCompletion*>(
-        offset, size, dma_buffer, NOFLOG::LogCompleteFunction, &completion);
+        offset, size, dma_buffer, NOFLOG::LogCompleteFunction, &completion,
+        NoFIOEngineSource::Metadata);
     while(!completion.finished){
         usleep(10);
     }

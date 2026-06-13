@@ -104,7 +104,11 @@ public:
    * @param is_async is async or not. default: true. !!!currently no use!!!
    */
   Status DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range, uint64_t &lba_offset, 
-                 const char* data, const size_t data_size, bool is_async = true, bool is_batch_flush = false, std::vector<NoFIORequest*>* batch_ios = nullptr, bool is_submit = false);
+                 const char* data, const size_t data_size, bool is_async = true,
+                 bool is_batch_flush = false,
+                 std::vector<NoFIORequest*>* batch_ios = nullptr,
+                 bool is_submit = false,
+                 NoFIOEngineSource source = NoFIOEngineSource::Other);
   
   /** 
    * @brief sub-function of sending write op to SPDK, invoke nof client's interface
@@ -113,7 +117,9 @@ public:
    * @param size_alligned alligned size
    * @param is_async is async or not
    */
-  Status DoWriteSPDK(const uint64_t lba_start_in_bytes, void *spdk_buffer, const size_t size_alligned, bool is_async);
+  Status DoWriteSPDK(const uint64_t lba_start_in_bytes, void *spdk_buffer,
+                     const size_t size_alligned, bool is_async,
+                     NoFIOEngineSource source = NoFIOEngineSource::Other);
 
   /** nof client read request encapsulation function */
 
@@ -125,7 +131,8 @@ public:
    * @param is_async is async or not. default: false
    */
   Status DoRead(const std::pair<uint64_t, uint64_t> &lba_max_range, const uint64_t &lba_offset, 
-                char* data, bool is_async = false);
+                char* data, bool is_async = false,
+                NoFIOEngineSource source = NoFIOEngineSource::User);
 
   /** 
    * @brief sub-function of sending read op to SPDK, invoke nof client's interface
@@ -136,7 +143,8 @@ public:
    * @param is_async is async or not. default: false
    */
   Status DoReadSPDK(const uint64_t lba_start_in_bytes, void *spdk_buffer, const size_t size_alligned, 
-                    char *data, bool is_async = false);
+                    char *data, bool is_async = false,
+                    NoFIOEngineSource source = NoFIOEngineSource::User);
 
   virtual NoFDBDiagnostics GetDiagnostics() const = 0;
 

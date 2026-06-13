@@ -248,6 +248,13 @@ NoFDBWriteByteStats NoFDBImpl::GetWriteByteStatsForExport()
   return stats;
 }
 
+NoFIOEngineBreakdownStats NoFDBImpl::GetIOEngineBreakdownStatsForExport(
+    bool reset)
+{
+  return reset ? NoFIOEngineSnapshotAndResetStats()
+               : NoFIOEngineSnapshotStats();
+}
+
 Status NoFDBImpl::ValidateOptions(const DBOptions& db_options) 
 {
   if (db_options.db_paths.size() > 1) {

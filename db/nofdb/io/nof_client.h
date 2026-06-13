@@ -12,6 +12,7 @@ struct NoFIORequest{
   uint64_t offset;
   uint32_t len;
   void* buffer;
+  NoFIOEngineSource source = NoFIOEngineSource::Unknown;
 };
 using NoFIOResult = NoFOpAck;
 
@@ -31,11 +32,13 @@ class NoFSubmitCheckOp : public NoFOpBase {
 public:
   NoFSubmitCheckOp() = default;
   NoFSubmitCheckOp(NoFOpCode op_code, uint64_t offset, uint32_t len,
-                   void* buffer) {
-    Reset(op_code, offset, len, buffer);
+                   void* buffer,
+                   NoFIOEngineSource source = NoFIOEngineSource::Unknown) {
+    Reset(op_code, offset, len, buffer, source);
   }
 
-  void Reset(NoFOpCode op_code, uint64_t offset, uint32_t len, void* buffer);
+  void Reset(NoFOpCode op_code, uint64_t offset, uint32_t len, void* buffer,
+             NoFIOEngineSource source = NoFIOEngineSource::Unknown);
   void ResetSubOps(NoFClient* nof_client, const nof_id_vec& node_ids);
 
   void finish(NoFOpAck r) override;
@@ -43,6 +46,7 @@ public:
   void set_canceled() override { is_canceled_ = true; }
   bool is_canceled() override { return is_canceled_; }
   NoFOpCode get_op_code() override { return op_code_; }
+  NoFIOEngineSource get_io_source() override { return io_source_; }
   uint64_t get_offset() override { return offset_; }
   uint32_t get_len() override { return len_; }
   void* get_buffer() override { return buffer_; }
@@ -67,6 +71,7 @@ public:
 
 private:
   NoFOpCode op_code_ = NoFOpCode::Write;
+  NoFIOEngineSource io_source_ = NoFIOEngineSource::Unknown;
   uint64_t offset_ = 0;
   uint32_t len_ = 0;
   void* buffer_ = nullptr;
@@ -90,9 +95,12 @@ public:
   template <typename callback_t, typename ctx_t>
   int submit_background_replicated_write(uint64_t offset, uint32_t len,
                                          void* buffer, callback_t cb_fn,
-                                         ctx_t cb_ctx){
+                                         ctx_t cb_ctx,
+                                         NoFIOEngineSource source =
+                                             NoFIOEngineSource::Unknown){
     NoFOpBase* nof_op = new NoFOp<callback_t, ctx_t>(NoFOpCode::Write, offset, len, buffer,
-                                                     std::forward<callback_t>(cb_fn), std::forward<ctx_t>(cb_ctx));
+                                                     std::forward<callback_t>(cb_fn), std::forward<ctx_t>(cb_ctx),
+                                                     source);
     nof_subop_vec nof_subops;
     for (node_id_t node_id: node_ids_) {
 #ifdef NOFDB_DIRECT_SINGLE_PROCESS
@@ -103,15 +111,19 @@ public:
 #endif
     }
     nof_op->set_subops(std::move(nof_subops));
+    NoFIOEngineRecordSubmit(source, NoFOpCode::Write, len);
     send_subops_to_initiator(nof_op);
     return 0;
   }
 
   template <typename callback_t, typename ctx_t>
   int submit_background_read(uint64_t offset, uint32_t len, void* buffer,
-                             callback_t cb_fn, ctx_t cb_ctx){
+                             callback_t cb_fn, ctx_t cb_ctx,
+                             NoFIOEngineSource source =
+                                 NoFIOEngineSource::Unknown){
     NoFOpBase* nof_op = new NoFOp<callback_t, ctx_t>(NoFOpCode::Read, offset, len, buffer,
-                                                     std::forward<callback_t>(cb_fn), std::forward<ctx_t>(cb_ctx));
+                                                     std::forward<callback_t>(cb_fn), std::forward<ctx_t>(cb_ctx),
+                                                     source);
     nof_subop_vec nof_subops;
 #ifdef NOFDB_DIRECT_SINGLE_PROCESS
     nof_subops.emplace_back(this, whoami_, nof_op, false,
@@ -120,6 +132,7 @@ public:
     nof_subops.emplace_back(this, whoami_, nof_op); // TODO: Load Balance
 #endif
     nof_op->set_subops(std::move(nof_subops));
+    NoFIOEngineRecordSubmit(source, NoFOpCode::Read, len);
     send_subops_to_initiator(nof_op);
     return 0;
   }
@@ -133,16 +146,24 @@ public:
   int prepare_local_io();
   void cleanup_local_io();
   int submit_local_replicated_write(uint64_t offset, uint32_t len, void* buffer,
-                                    NoFIOHandle* handle);
+                                    NoFIOHandle* handle,
+                                    NoFIOEngineSource source =
+                                        NoFIOEngineSource::Unknown);
   int submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
                                              uint64_t offset, uint32_t len,
                                              void* buffer,
-                                             NoFIOHandle* handle);
+                                             NoFIOHandle* handle,
+                                             NoFIOEngineSource source =
+                                                 NoFIOEngineSource::Unknown);
   int submit_local_read(uint64_t offset, uint32_t len, void* buffer,
-                        NoFIOHandle* handle);
+                        NoFIOHandle* handle,
+                        NoFIOEngineSource source =
+                            NoFIOEngineSource::Unknown);
   int submit_prepared_local_read(NoFSubmitCheckOp* op, uint64_t offset,
                                  uint32_t len, void* buffer,
-                                 NoFIOHandle* handle);
+                                 NoFIOHandle* handle,
+                                 NoFIOEngineSource source =
+                                     NoFIOEngineSource::Unknown);
   uint32_t poll_local_completions(uint32_t max_completions = 0);
   NoFIOCompletionStatus check_local_completion(const NoFIOHandle& handle);
   NoFIOResult wait_local_completion(NoFIOHandle* handle);
@@ -150,8 +171,12 @@ public:
   void reap_prepared_local_io(NoFIOHandle* handle);
 
   NoFIOResult write_replicated_blocking(uint64_t offset, uint32_t len,
-                                        void* buffer);
-  NoFIOResult read_blocking(uint64_t offset, uint32_t len, void* buffer);
+                                        void* buffer,
+                                        NoFIOEngineSource source =
+                                            NoFIOEngineSource::Unknown);
+  NoFIOResult read_blocking(uint64_t offset, uint32_t len, void* buffer,
+                            NoFIOEngineSource source =
+                                NoFIOEngineSource::Unknown);
 
   void nof_subop_cb(NoFSubOp* subop, NoFSubOpRetCode rc);
 

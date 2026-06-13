@@ -145,14 +145,17 @@ public:
 
 class NoFBlockingOp : public NoFOpBase {
 public:
-  NoFBlockingOp(NoFOpCode op_code, uint64_t offset, uint32_t len, void* buffer)
+  NoFBlockingOp(NoFOpCode op_code, uint64_t offset, uint32_t len, void* buffer,
+                NoFIOEngineSource source = NoFIOEngineSource::Unknown)
       : op_code_(op_code),
+        io_source_(source),
         offset_(offset),
         len_(len),
         buffer_(buffer),
         create_time_(std::chrono::steady_clock::now()) {}
 
   void finish(NoFOpAck r) override {
+    NoFIOEngineRecordCompletion(io_source_, op_code_, len_, r);
     ack_ = r;
     finished_ = true;
   }
@@ -163,6 +166,7 @@ public:
   void set_canceled() override { is_canceled_ = true; }
   bool is_canceled() override { return is_canceled_; }
   NoFOpCode get_op_code() override { return op_code_; }
+  NoFIOEngineSource get_io_source() override { return io_source_; }
   uint64_t get_offset() override { return offset_; }
   uint32_t get_len() override { return len_; }
   void* get_buffer() override { return buffer_; }
@@ -186,6 +190,7 @@ public:
 
 private:
   NoFOpCode op_code_;
+  NoFIOEngineSource io_source_ = NoFIOEngineSource::Unknown;
   uint64_t offset_;
   uint32_t len_;
   void* buffer_;
@@ -204,8 +209,9 @@ private:
 };
 
 void NoFSubmitCheckOp::Reset(NoFOpCode op_code, uint64_t offset, uint32_t len,
-                             void* buffer) {
+                             void* buffer, NoFIOEngineSource source) {
   op_code_ = op_code;
+  io_source_ = source;
   offset_ = offset;
   len_ = len;
   buffer_ = buffer;
@@ -234,6 +240,7 @@ void NoFSubmitCheckOp::ResetSubOps(NoFClient* nof_client,
 }
 
 void NoFSubmitCheckOp::finish(NoFOpAck r) {
+  NoFIOEngineRecordCompletion(io_source_, op_code_, len_, r);
   ack_ = r;
   completed_ = true;
   completion_time_ = std::chrono::steady_clock::now();
@@ -356,6 +363,8 @@ public:
     }
 
     outstanding_ops_.emplace_back(op, owned_by_engine);
+    NoFIOEngineRecordSubmit(op->get_io_source(), op->get_op_code(),
+                            op->get_len());
     const uint64_t subop_num = op->get_subop_num();
     int rc = 0;
     for (unsigned i = 0; i < subop_num; ++i) {
@@ -433,6 +442,8 @@ public:
     }
 
     disconnected_ = false;
+    NoFIOEngineRecordSubmit(op->get_io_source(), op->get_op_code(),
+                            op->get_len());
     const uint64_t subop_num = op->get_subop_num();
     for (unsigned i = 0; i < subop_num; ++i) {
       NoFSubOp* subop = op->get_subop(i);
@@ -566,7 +577,8 @@ int NoFClient::submit_local_replicated_write_batch(
   for(auto single_io : batch_ios){
     NoFOpBase* nof_op = new NoFOp<decltype(&local_cb_fn), local_cb_ctx*>(NoFOpCode::Write, 
                                                                          single_io.offset, single_io.len, single_io.buffer,
-                                                                         local_cb_fn, local_conn_manager->GetCtx());
+                                                                         local_cb_fn, local_conn_manager->GetCtx(),
+                                                                         single_io.source);
     // construct replication
     nof_subop_vec nof_subops;
     for (node_id_t node_id: node_ids_) {
@@ -575,6 +587,8 @@ int NoFClient::submit_local_replicated_write_batch(
     }
     local_conn_manager->GetCtx()->num_running++;
     nof_op->set_subops(std::move(nof_subops));
+    NoFIOEngineRecordSubmit(single_io.source, NoFOpCode::Write,
+                            single_io.len);
     // add to submit_subops
     uint64_t subop_num = nof_op->get_subop_num();
     for(unsigned i = 0; i < subop_num; ++i) {
@@ -594,12 +608,15 @@ int NoFClient::submit_local_read_batch(
   for(auto single_io : batch_ios){
     NoFOpBase* nof_op = new NoFOp<decltype(&local_cb_fn), local_cb_ctx*>(NoFOpCode::Read,
                                                                          single_io.offset, single_io.len, single_io.buffer,
-                                                                         local_cb_fn, local_conn_manager->GetCtx());
+                                                                         local_cb_fn, local_conn_manager->GetCtx(),
+                                                                         single_io.source);
     // construct replication
     nof_subop_vec nof_subops;
     nof_subops.emplace_back(this, whoami_, nof_op, true,
                             NoFSubOpRetryPolicy::NoRetry); // TODO: Load Balance
     nof_op->set_subops(std::move(nof_subops));
+    NoFIOEngineRecordSubmit(single_io.source, NoFOpCode::Read,
+                            single_io.len);
     // add to submit_subops
     submit_subops.emplace_back(nof_op->get_subop(0));
     local_conn_manager->GetCtx()->num_running++;
@@ -625,7 +642,8 @@ void NoFClient::cleanup_local_io(){
 
 int NoFClient::submit_local_replicated_write(uint64_t offset, uint32_t len,
                                              void* buffer,
-                                             NoFIOHandle* handle){
+                                             NoFIOHandle* handle,
+                                             NoFIOEngineSource source){
   if (handle == nullptr || handle->impl != nullptr) {
     return -1;
   }
@@ -636,7 +654,8 @@ int NoFClient::submit_local_replicated_write(uint64_t offset, uint32_t len,
     return -1;
   }
 
-  auto nof_op = new NoFSubmitCheckOp(NoFOpCode::Write, offset, len, buffer);
+  auto nof_op =
+      new NoFSubmitCheckOp(NoFOpCode::Write, offset, len, buffer, source);
   nof_subop_vec nof_subops;
   for (node_id_t node_id: node_ids_) {
     nof_subops.emplace_back(this, node_id, nof_op, true,
@@ -651,7 +670,8 @@ int NoFClient::submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
                                                       uint64_t offset,
                                                       uint32_t len,
                                                       void* buffer,
-                                                      NoFIOHandle* handle) {
+                                                      NoFIOHandle* handle,
+                                                      NoFIOEngineSource source) {
   if (op == nullptr || handle == nullptr || handle->impl != nullptr) {
     return -1;
   }
@@ -662,7 +682,7 @@ int NoFClient::submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
     return -1;
   }
 
-  op->Reset(NoFOpCode::Write, offset, len, buffer);
+  op->Reset(NoFOpCode::Write, offset, len, buffer, source);
   op->ResetSubOps(this, node_ids_);
   handle->impl = op;
   int rc = local_engine->submit(op, false);
@@ -676,7 +696,8 @@ int NoFClient::submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
 }
 
 int NoFClient::submit_local_read(uint64_t offset, uint32_t len, void* buffer,
-                                 NoFIOHandle* handle) {
+                                 NoFIOHandle* handle,
+                                 NoFIOEngineSource source) {
   if (handle == nullptr || handle->impl != nullptr) {
     return -1;
   }
@@ -687,7 +708,8 @@ int NoFClient::submit_local_read(uint64_t offset, uint32_t len, void* buffer,
     return -1;
   }
 
-  auto nof_op = new NoFSubmitCheckOp(NoFOpCode::Read, offset, len, buffer);
+  auto nof_op =
+      new NoFSubmitCheckOp(NoFOpCode::Read, offset, len, buffer, source);
   nof_subop_vec nof_subops;
   nof_subops.emplace_back(this, whoami_, nof_op, true,
                           NoFSubOpRetryPolicy::NoRetry);
@@ -699,7 +721,8 @@ int NoFClient::submit_local_read(uint64_t offset, uint32_t len, void* buffer,
 int NoFClient::submit_prepared_local_read(NoFSubmitCheckOp* op,
                                           uint64_t offset, uint32_t len,
                                           void* buffer,
-                                          NoFIOHandle* handle) {
+                                          NoFIOHandle* handle,
+                                          NoFIOEngineSource source) {
   if (op == nullptr || handle == nullptr || handle->impl != nullptr) {
     return -1;
   }
@@ -712,7 +735,7 @@ int NoFClient::submit_prepared_local_read(NoFSubmitCheckOp* op,
 
   nof_id_vec read_nodes;
   read_nodes.push_back(whoami_);
-  op->Reset(NoFOpCode::Read, offset, len, buffer);
+  op->Reset(NoFOpCode::Read, offset, len, buffer, source);
   op->ResetSubOps(this, read_nodes);
   handle->impl = op;
   int rc = local_engine->submit(op, false);
@@ -752,7 +775,8 @@ void NoFClient::reap_prepared_local_io(NoFIOHandle* handle){
 }
 
 NoFIOResult NoFClient::write_replicated_blocking(uint64_t offset, uint32_t len,
-                                                 void* buffer){
+                                                 void* buffer,
+                                                 NoFIOEngineSource source){
   NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
   if (!local_engine->prepared()) {
     std::cerr << "NoFClient::write_replicated_blocking called before "
@@ -760,7 +784,7 @@ NoFIOResult NoFClient::write_replicated_blocking(uint64_t offset, uint32_t len,
     return NoFOpAck::Failed;
   }
 
-  NoFBlockingOp nof_op(NoFOpCode::Write, offset, len, buffer);
+  NoFBlockingOp nof_op(NoFOpCode::Write, offset, len, buffer, source);
   nof_subop_vec nof_subops;
   for (node_id_t node_id: node_ids_) {
     nof_subops.emplace_back(this, node_id, &nof_op, true,
@@ -771,7 +795,8 @@ NoFIOResult NoFClient::write_replicated_blocking(uint64_t offset, uint32_t len,
 }
 
 NoFIOResult NoFClient::read_blocking(uint64_t offset, uint32_t len,
-                                     void* buffer){
+                                     void* buffer,
+                                     NoFIOEngineSource source){
   NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
   if (!local_engine->prepared()) {
     std::cerr << "NoFClient::read_blocking called before prepare_local_io"
@@ -779,7 +804,7 @@ NoFIOResult NoFClient::read_blocking(uint64_t offset, uint32_t len,
     return NoFOpAck::Failed;
   }
 
-  NoFBlockingOp nof_op(NoFOpCode::Read, offset, len, buffer);
+  NoFBlockingOp nof_op(NoFOpCode::Read, offset, len, buffer, source);
   nof_subop_vec nof_subops;
   nof_subops.emplace_back(this, whoami_, &nof_op, true,
                           NoFSubOpRetryPolicy::NoRetry);

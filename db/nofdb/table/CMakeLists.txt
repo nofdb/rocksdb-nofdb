@@ -424,6 +424,7 @@ add_executable(sstable_manager_test
                                     ../space/nof_log_status.cc
                                     ../space/nofdb_sstable_allocator.cc
                                     ../io/nof_client.cc
+                                    ../io/nof_io_engine_stats.cc
                                     ../io/nof_initiator.cc
                                     ../io/nof_op.cc
                                     ../io/nof_conn.cc
@@ -454,6 +455,7 @@ add_executable(sstable_iterator_test
                                      ../space/nof_log_status.cc
                                      ../space/nofdb_sstable_allocator.cc
                                      ../io/nof_client.cc
+                                     ../io/nof_io_engine_stats.cc
                                      ../io/nof_initiator.cc
                                      ../io/nof_op.cc
                                      ../io/nof_conn.cc

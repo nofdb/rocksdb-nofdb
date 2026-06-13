@@ -52,7 +52,9 @@ Status NoFDBL0SSTable::WriteSSTable(const Slice& content, SSMetaData* meta, cons
   if (!status.ok())
     return status;
   // 2. 调用写接口，指定写入的内容、大小等
-  status = DoWrite(new_lba_range, lba_offset, content.data(), content.size(), true);
+  status = DoWrite(new_lba_range, lba_offset, content.data(),
+                   content.size(), true, false, nullptr, false,
+                   NoFIOEngineSource::Flush);
   if (!status.ok())
     return status;
   // 3. Set metadata
@@ -120,7 +122,9 @@ Status NoFDBL0SSTable::WriteSSTable(const Slice& content, SSMetaData* meta, std:
   if (!status.ok())
     return status;
   // 2. 调用写接口，指定写入的内容、大小等
-  status = DoWrite(new_lba_range, lba_offset, content.data(), content.size(), true, true, batch_ios, is_submit);
+  status = DoWrite(new_lba_range, lba_offset, content.data(),
+                   content.size(), true, true, batch_ios, is_submit,
+                   NoFIOEngineSource::Flush);
   if (!status.ok())
     return status;
   // 3. Set metadata
@@ -512,7 +516,7 @@ Status NoFDBL0SSTable::ReadSSTable(Slice* sstable, const SSMetaData& meta)
   // 1. 调用读取接口，传入起始地址、读入缓冲区等
   s = DoRead(std::pair<uint64_t, uint64_t>(meta.LBAInfo.lba_start_, meta.LBAInfo.lba_end_),
              meta.LBAInfo.lba_offset_,
-             data, false);
+             data, false, NoFIOEngineSource::User);
   NOFDB_LOG_INFO("ReadSSTable DoRead end\n");
   // 这里需要阻塞，直到读到 sstable
   release_read_queue(readernr);
@@ -549,6 +553,7 @@ Status NoFDBL0SSTable::BatchRead(const std::pair<uint64_t, uint64_t> &lba_max_ra
     batch_io.buffer = data;
     batch_io.offset = lba_max_range.first * this->lba_size_;
     batch_io.len = lba_offset * this->lba_size_;
+    batch_io.source = NoFIOEngineSource::User;
     std::vector<NoFIORequest> batch_submit;
     batch_submit.push_back(batch_io);
     this->nof_client_->submit_local_read_batch(batch_submit);

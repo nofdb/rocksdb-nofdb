@@ -421,6 +421,7 @@ int NoFDBFlatMapCache::FindValue(const Slice& key, std::string* value) {
         batch_io.buffer = dma_buffer;
         batch_io.offset = offset;
         batch_io.len = size;
+        batch_io.source = NoFIOEngineSource::User;
         std::vector<NoFIORequest> batch_submit;
         batch_submit.push_back(batch_io);
         this->_nof_client->submit_local_read_batch(batch_submit);
@@ -484,6 +485,7 @@ int NoFDBFlatMapCache::FindValue(const Slice& key, std::string* value) {
       batch_io.buffer = dma_buffer;
       batch_io.offset = offset;
       batch_io.len = size;
+      batch_io.source = NoFIOEngineSource::User;
       std::vector<NoFIORequest> batch_submit;
       batch_submit.push_back(batch_io);
       this->_nof_client->submit_local_read_batch(batch_submit);

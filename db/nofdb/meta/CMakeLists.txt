@@ -388,6 +388,7 @@ add_executable(manifest_test
     ../space/nof_log_common.cc
     ../space/nof_log_status.cc
     ../io/nof_client.cc
+    ../io/nof_io_engine_stats.cc
     ../io/nof_initiator.cc
     ../io/nof_op.cc
     ../io/nof_conn.cc

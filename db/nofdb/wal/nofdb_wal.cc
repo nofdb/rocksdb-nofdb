@@ -591,7 +591,8 @@ Status NoFDBWAL::Reset() {
       ->submit_background_replicated_write<NOFLOG::complete_function,
                                            NOFLOG::LogOperationCompletion*>(
           (this->_min_lba) * this->_lba_size, this->_buffsize,
-          this->_end_flag, NOFLOG::LogCompleteFunction, &completion);
+          this->_end_flag, NOFLOG::LogCompleteFunction, &completion,
+          NoFIOEngineSource::WAL);
   while (!completion.finished.load(std::memory_order_acquire)) {
   }
 #ifdef NOFDB_ENABLE_DIAGNOSTICS

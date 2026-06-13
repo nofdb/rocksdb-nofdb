@@ -187,7 +187,7 @@ Status NoFDBWALPipelineState::SubmitRecord(
 
   const int rc = nof_client_->submit_prepared_local_replicated_write(
       &ticket->nof_op, reserved_offset, static_cast<uint32_t>(slot->aligned_len),
-      slot->buffer, &ticket->nof_handle);
+      slot->buffer, &ticket->nof_handle, NoFIOEngineSource::WAL);
   if (rc != 0) {
     ticket->status = Status::IOError("NoF local replicated WAL submit failed");
     thread_state->frontier_poisoned = true;

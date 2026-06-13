@@ -20,6 +20,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../table/cmake/FindSPDK.cmake")
 
 set(NOF_SOURCES 
   ../io/nof_client.cc
+  ../io/nof_io_engine_stats.cc
   ../io/nof_conn.cc
   ../io/nof_initiator.cc
   ../io/nof_op.cc)

@@ -39,7 +39,9 @@ Status NoFDBSSTable::DeleteSSTable(const uint8_t &level, const SSMetaData &meta)
 }
 
 Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range, uint64_t &lba_offset, 
-                            const char* data, const size_t data_size, bool is_async, bool is_batch_flush, std::vector<NoFIORequest*>* batch_ios, bool is_submit){
+                            const char* data, const size_t data_size, bool is_async,
+                            bool is_batch_flush, std::vector<NoFIORequest*>* batch_ios,
+                            bool is_submit, NoFIOEngineSource source){
     Status s = Status::OK();
     if(is_batch_flush){
         if(batch_ios == nullptr){
@@ -59,6 +61,7 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
             memcpy(batch_io->buffer, data, data_size);
             batch_io->offset = lba_max_range.first * this->lba_size_;
             batch_io->len = data_size_alligned;
+            batch_io->source = source;
             std::vector<NoFIORequest> batch_submit;
             batch_submit.push_back(*batch_io);
             batch_ios->push_back(batch_io);
@@ -74,6 +77,7 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
                     memcpy(batch_io->buffer, data + has_written_size, dma_buffer_size);
                     batch_io->offset = lba_max_range.first * this->lba_size_ + has_written_size;
                     batch_io->len = dma_buffer_size;
+                    batch_io->source = source;
                     std::vector<NoFIORequest> batch_submit;
                     batch_submit.push_back(*batch_io);
                     batch_ios->push_back(batch_io);
@@ -84,6 +88,7 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
                     memcpy(batch_io->buffer, data + has_written_size, data_size - has_written_size);
                     batch_io->offset = lba_max_range.first * this->lba_size_ + has_written_size;
                     batch_io->len = last_write_size;
+                    batch_io->source = source;
                     std::vector<NoFIORequest> batch_submit;
                     batch_submit.push_back(*batch_io);
                     batch_ios->push_back(batch_io);
@@ -142,7 +147,7 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
             // so only copy data_size bytes to spdk_buffer
             memcpy(spdk_buffer, data, data_size);
             // 起始地址为字节地址，长度为字节长度
-            s = this->DoWriteSPDK(lba_max_range.first * this->lba_size_, spdk_buffer, data_size_alligned, true);
+            s = this->DoWriteSPDK(lba_max_range.first * this->lba_size_, spdk_buffer, data_size_alligned, true, source);
             if (!s.ok()){
                 NOFDB_LOG_ERROR("ERROR: DoWriteSPDK Async failed\n");
                 return s;
@@ -165,7 +170,7 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
                 if (has_written_size + dma_buffer_size < data_size_alligned){
                     memcpy(spdk_buffer, data + has_written_size, dma_buffer_size);
                     // 同步写，起始地址为字节地址，长度为字节长度
-                    s = this->DoWriteSPDK(lba_max_range.first * this->lba_size_ + has_written_size, spdk_buffer, dma_buffer_size, false);
+                    s = this->DoWriteSPDK(lba_max_range.first * this->lba_size_ + has_written_size, spdk_buffer, dma_buffer_size, false, source);
                     if (!s.ok()){
                         NOFDB_LOG_ERROR("ERROR: DoWriteSPDK Direct failed\n");
                         return s;
@@ -176,7 +181,7 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
                     size_t last_write_size = data_size_alligned - has_written_size;
                     memcpy(spdk_buffer, data + has_written_size, data_size - has_written_size);
                     // 异步写，起始地址为字节地址，长度为字节长度
-                    s = this->DoWriteSPDK(lba_max_range.first * this->lba_size_ + has_written_size, spdk_buffer, last_write_size, true);
+                    s = this->DoWriteSPDK(lba_max_range.first * this->lba_size_ + has_written_size, spdk_buffer, last_write_size, true, source);
                     if (!s.ok()){
                         NOFDB_LOG_ERROR("ERROR: DoWriteSPDK Async failed\n");
                         return s;
@@ -264,7 +269,8 @@ Status NoFDBSSTable::DoWrite(const std::pair<uint64_t, uint64_t> &lba_max_range,
 
 Status NoFDBSSTable::DoWriteSPDK(const uint64_t lba_start_in_bytes, 
                                     void *spdk_buffer,  
-                                    const size_t size_alligned, bool is_async)
+                                    const size_t size_alligned, bool is_async,
+                                    NoFIOEngineSource source)
 {
     Status s = Status::OK();
     
@@ -278,7 +284,8 @@ Status NoFDBSSTable::DoWriteSPDK(const uint64_t lba_start_in_bytes,
     // invoke async write interface
     // 起始地址为字节地址，长度为字节长度
     int res = this->nof_client_->submit_background_replicated_write<CompleteFunction, AsyncWriteCtx*>(
-        lba_start_in_bytes, size_alligned, spdk_buffer, WriteComplete, async_write_ctx);
+        lba_start_in_bytes, size_alligned, spdk_buffer, WriteComplete, async_write_ctx,
+        source);
     if (res)
         s = Status::Corruption();
     // if non-async, then block itself until finished
@@ -294,7 +301,7 @@ Status NoFDBSSTable::DoWriteSPDK(const uint64_t lba_start_in_bytes,
 
 
 Status NoFDBSSTable::DoRead(const std::pair<uint64_t, uint64_t> &lba_max_range, const uint64_t &lba_offset, 
-                            char* data, bool is_async)
+                            char* data, bool is_async, NoFIOEngineSource source)
 {
     Status s = Status::OK();
 
@@ -316,7 +323,7 @@ Status NoFDBSSTable::DoRead(const std::pair<uint64_t, uint64_t> &lba_max_range, 
         memset(spdk_buffer, 0, data_size_alligned);
         // 起始地址为字节地址，长度为字节长度
         s = this->DoReadSPDK(lba_max_range.first * this->lba_size_, spdk_buffer, data_size_alligned, 
-                             data, false);
+                             data, false, source);
         if (!s.ok())
         {
             NOFDB_LOG_ERROR("ERROR: DoReadSPDK Direct failed\n");
@@ -340,7 +347,7 @@ Status NoFDBSSTable::DoRead(const std::pair<uint64_t, uint64_t> &lba_max_range, 
             size_t to_read_size = (remain_read_size < dma_buffer_size) ? remain_read_size : dma_buffer_size;
             // non-async
             s = this->DoReadSPDK(lba_max_range.first * this->lba_size_ + has_read_size, spdk_buffer, to_read_size, 
-                                 data + has_read_size, false);
+                                 data + has_read_size, false, source);
             if (!s.ok())
             {
                 NOFDB_LOG_ERROR("ERROR: DoReadSPDK Direct failed\n");
@@ -400,7 +407,8 @@ Status NoFDBSSTable::DoReadSPDK(const uint64_t lba_start_in_bytes,
                                 void *spdk_buffer, 
                                 const size_t size_alligned, 
                                 char *data, 
-                                bool is_async)
+                                bool is_async,
+                                NoFIOEngineSource source)
 {
     Status s = Status::OK();
     
@@ -414,7 +422,8 @@ Status NoFDBSSTable::DoReadSPDK(const uint64_t lba_start_in_bytes,
     // invoke async read interface
     // 起始地址为字节地址，长度为字节长度
     int res = this->nof_client_->submit_background_read<CompleteFunction, AsyncReadCtx*>(
-        lba_start_in_bytes, size_alligned, spdk_buffer, ReadComplete, async_read_ctx);
+        lba_start_in_bytes, size_alligned, spdk_buffer, ReadComplete, async_read_ctx,
+        source);
     if (res)
         s = Status::Corruption();
     // if non-async, then block itself until finished

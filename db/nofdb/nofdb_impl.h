@@ -36,6 +36,7 @@
 #include "db/nofdb/space/nofdb_sstable_allocator.h"
 #include "db/nofdb/meta/nofdb_metadata.h"
 #include "db/nofdb/wal/nofdb_wal_spinlock.h"
+#include "db/nofdb/io/nof_io_engine_stats.h"
 #include "db/nofdb/io/nof_initiator.h"
 #include "db/nofdb/read/nofdb_async_read.h"
 #include "db/nofdb/table/nofdb_index_cache.h"
@@ -216,6 +217,7 @@ public:
   void ReapQueuedWrite(NoFDBQueuedWriteTicket* ticket);
   uint32_t PollQueuedWrite(uint64_t owner_thread_id, uint32_t budget = 0);
   NoFDBWriteByteStats GetWriteByteStatsForExport();
+  NoFIOEngineBreakdownStats GetIOEngineBreakdownStatsForExport(bool reset);
 
   using DB::Get;
   Status Get(const ReadOptions& options, const Slice& key,

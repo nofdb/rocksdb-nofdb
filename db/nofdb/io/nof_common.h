@@ -35,6 +35,17 @@ enum class NoFOpCode {
   Read,
 };
 
+enum class NoFIOEngineSource {
+  Unknown = 0,
+  WAL,
+  Flush,
+  Compaction,
+  Metadata,
+  User,
+  Other,
+  Count,
+};
+
 enum class NoFSubOpRetCode {
   Succeeded = 0,
   QPairFailed,

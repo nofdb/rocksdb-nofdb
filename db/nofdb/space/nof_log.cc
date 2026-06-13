@@ -60,7 +60,8 @@ namespace NOF_LOG_NAMESPACE{
     //NOFDB_LOG_INFO("WriteToSPDKDirect lba: %lu, buffer_addr: %p, size: %lu\n", *lba, buffer, size);
     //sleep(3);//暂时以这种形式避免nof队列溢出
     _nof_client->submit_background_replicated_write<complete_function, LogOperationCompletion*>(
-        offset, size, buffer, LogCompleteFunction, completion);
+        offset, size, buffer, LogCompleteFunction, completion,
+        NoFIOEngineSource::WAL);
     if(is_sync){
       while(!completion->finished.load(std::memory_order_acquire)){  //SPDK需要一个后台线程不断轮询完成队列，否则会造成死锁&&似乎会与rocksdb自带的线程管理逻辑冲突
       }
@@ -142,7 +143,8 @@ namespace NOF_LOG_NAMESPACE{
                                         uint64_t size, const uint64_t chosed_asyc_nr) {
     uint64_t offset = (*lba) * _lba_size;
     _nof_client->submit_background_replicated_write<complete_function, LogOperationCompletion*>(
-        offset, size, buffer, LogCompleteFunction, _async_completions[chosed_asyc_nr]);
+        offset, size, buffer, LogCompleteFunction, _async_completions[chosed_asyc_nr],
+        NoFIOEngineSource::WAL);
     *lba = *lba + size / _lba_size;
     return NOFLOGStatus::Success;
   }
@@ -202,7 +204,8 @@ namespace NOF_LOG_NAMESPACE{
                                            complete_function complete, void* ctx) {
     uint64_t offset = (*lba) * _lba_size;
     _nof_client->submit_background_replicated_write<complete_function, WalOperationCompletion*>(
-        offset, size, buffer, complete, (WalOperationCompletion*)ctx);
+        offset, size, buffer, complete, (WalOperationCompletion*)ctx,
+        NoFIOEngineSource::WAL);
     *lba = *lba + size / _lba_size;
     return NOFLOGStatus::Success;
   }
@@ -300,7 +303,8 @@ namespace NOF_LOG_NAMESPACE{
     completion.finished = false;
     completion.error_code = 0;
     _nof_client->submit_background_read<complete_function, LogOperationCompletion*>(
-        offset, size, buffer, LogCompleteFunction, &completion);
+        offset, size, buffer, LogCompleteFunction, &completion,
+        NoFIOEngineSource::WAL);
     while(!completion.finished){
       usleep(100);
     }

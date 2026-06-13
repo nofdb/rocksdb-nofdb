@@ -279,7 +279,8 @@ Status NoFDBImpl::SubmitAsyncReadForCandidate(
     read.size = range.aligned_size;
     read.buffer_offset = 0;
     int rc = state->local_read_client.submit_prepared_local_read(
-        &read.op, read.offset, read.size, ticket->dma_buffer_, &read.handle);
+        &read.op, read.offset, read.size, ticket->dma_buffer_, &read.handle,
+        NoFIOEngineSource::User);
     if (rc != 0 && read.handle.impl == nullptr) {
       status = Status::IOError("submit async lower value read failed");
       CompleteAsyncReadTicket(ticket, status, NoFDBAsyncReadSource::kLowerValue);
@@ -335,7 +336,8 @@ Status NoFDBImpl::SubmitAsyncReadForCandidate(
     read.buffer_offset = static_cast<size_t>(submitted);
     char* buffer = static_cast<char*>(ticket->dma_buffer_) + read.buffer_offset;
     int rc = state->local_read_client.submit_prepared_local_read(
-        &read.op, read.offset, read.size, buffer, &read.handle);
+        &read.op, read.offset, read.size, buffer, &read.handle,
+        NoFIOEngineSource::User);
     if (rc != 0 && read.handle.impl == nullptr) {
       status = Status::IOError("submit async cold table read failed");
       CompleteAsyncReadTicket(ticket, status, NoFDBAsyncReadSource::kColdTable);

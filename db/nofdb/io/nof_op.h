@@ -1,6 +1,7 @@
 #ifndef NOF_OP_H
 #define NOF_OP_H
 
+#include "db/nofdb/io/nof_io_engine_stats.h"
 #include "nof_common.h"
 #include "db/nofdb/utils/nofdb_diagnostics.h"
 
@@ -46,6 +47,7 @@ public:
   virtual void set_canceled() = 0;
   virtual bool is_canceled() = 0;
   virtual NoFOpCode get_op_code() = 0;
+  virtual NoFIOEngineSource get_io_source() = 0;
   virtual uint64_t get_offset() = 0;
   virtual uint32_t get_len() = 0;
   virtual void* get_buffer() = 0;
@@ -65,6 +67,7 @@ template <typename callback_t, typename ctx_t>
 class NoFOp : public NoFOpBase{
 public:
   NoFOpCode op_code_ = NoFOpCode::Write;
+  NoFIOEngineSource io_source_ = NoFIOEngineSource::Unknown;
   uint64_t offset_;
   uint32_t len_;
   void* buffer_;
@@ -85,8 +88,9 @@ public:
   bool is_canceled_ = false;
 
   template <typename u_callback_t, typename u_ctx_t>
-  explicit NoFOp(NoFOpCode op_code, uint64_t offset, uint32_t len, void* buffer, u_callback_t&& cb_fn, u_ctx_t&& cb_ctx) 
-    : op_code_(op_code), offset_(offset), len_(len), buffer_(buffer),
+  explicit NoFOp(NoFOpCode op_code, uint64_t offset, uint32_t len, void* buffer, u_callback_t&& cb_fn, u_ctx_t&& cb_ctx,
+                 NoFIOEngineSource io_source = NoFIOEngineSource::Unknown)
+    : op_code_(op_code), io_source_(io_source), offset_(offset), len_(len), buffer_(buffer),
       cb_fn_(std::forward<u_callback_t>(cb_fn)), cb_ctx_(std::forward<u_ctx_t>(cb_ctx)),
       create_time_(std::chrono::steady_clock::now())
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
@@ -95,6 +99,7 @@ public:
       {}
 
   void finish(NoFOpAck r) { 
+    NoFIOEngineRecordCompletion(io_source_, op_code_, len_, r);
     cb_fn_(cb_ctx_, r); 
     delete this; 
   }
@@ -102,6 +107,7 @@ public:
   bool is_canceled() { return is_canceled_; }
   void set_subops(nof_subop_vec&& subops) { subops_ = subops; subop_num_ = subops.size(); }
   NoFOpCode get_op_code() { return op_code_; }
+  NoFIOEngineSource get_io_source() { return io_source_; }
   uint64_t get_offset()   { return offset_; }
   uint32_t get_len()      { return len_; }
   void* get_buffer()      { return buffer_; }

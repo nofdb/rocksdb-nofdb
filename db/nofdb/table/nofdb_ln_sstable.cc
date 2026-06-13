@@ -56,7 +56,9 @@ Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, uint
   std::cout << "    free sstable count of this level after allocated: " << this->sstable_allocator_->GetSpaceAvailableInFiles(meta->level) << std::endl;
   #endif
   // 调用写接口，指定写入的内容、大小等
-  Status status = DoWrite(new_lba_range, lba_offset, content.data(), content.size(), true);
+  Status status = DoWrite(new_lba_range, lba_offset, content.data(),
+                          content.size(), true, false, nullptr, false,
+                          NoFIOEngineSource::Compaction);
   if (!status.ok())
     return status;
   // set metadata
@@ -122,7 +124,9 @@ Status NoFDBLNSSTable::WriteSSTable(const Slice& content, SSMetaData* meta, uint
   #endif
   // 调用写接口，指定写入的内容、大小等
   NOFDB_LOG_INFO("LN WriteSSTable Dowrite begin\n");
-  Status status = DoWrite(new_lba_range, lba_offset, content.data(), content.size(), true, true, batch_ios, is_submit);
+  Status status = DoWrite(new_lba_range, lba_offset, content.data(),
+                          content.size(), true, true, batch_ios, is_submit,
+                          NoFIOEngineSource::Compaction);
   NOFDB_LOG_INFO("LN WriteSSTable Dowrite end\n");
   if (!status.ok())
     return status;
@@ -231,7 +235,7 @@ Status NoFDBLNSSTable::ReadSSTable(Slice* sstable, const SSMetaData& meta)
   // 1. 调用读取接口，传入起始地址、读入缓冲区等
   s = DoRead(std::pair<uint64_t, uint64_t>(meta.LBAInfo.lba_start_, meta.LBAInfo.lba_end_),
              meta.LBAInfo.lba_offset_,
-             data, false);
+             data, false, NoFIOEngineSource::User);
   // 这里需要阻塞，直到读到 sstable
   release_read_queue(readernr);
   // 2. 通过读入缓冲区 data 创建 Slice；
@@ -413,6 +417,7 @@ Status NoFDBLNSSTable::BatchRead(const std::pair<uint64_t, uint64_t>& lba_max_ra
   batch_io.buffer = data;
   batch_io.offset = lba_max_range.first * this->lba_size_;
   batch_io.len = lba_offset * this->lba_size_;
+  batch_io.source = NoFIOEngineSource::Compaction;
   std::vector<NoFIORequest> batch_submit;
   batch_submit.push_back(batch_io);
   this->nof_client_->submit_local_read_batch(batch_submit);
