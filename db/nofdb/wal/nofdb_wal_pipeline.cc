@@ -13,6 +13,29 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+namespace {
+
+uint64_t ClientPayloadBytes(const Slice* data, const Slice* key,
+                            const Slice* value,
+                            const NoFDBPutRecord* records,
+                            uint32_t record_count) {
+  if (data != nullptr) {
+    return data->size();
+  }
+  if (key != nullptr && value != nullptr) {
+    return key->size() + value->size();
+  }
+  uint64_t bytes = 0;
+  if (records != nullptr) {
+    for (uint32_t i = 0; i < record_count; ++i) {
+      bytes += records[i].key.size() + records[i].value.size();
+    }
+  }
+  return bytes;
+}
+
+}  // namespace
+
 NoFDBWALPipelineState::NoFDBWALPipelineState(uint64_t thread_num,
                                              uint64_t wal_block_size,
                                              uint64_t slot_size,
@@ -171,6 +194,11 @@ Status NoFDBWALPipelineState::SubmitRecord(
     thread_state->frontier_status = ticket->status;
     ReleaseTicket(ticket);
     return ticket->status;
+  }
+  if (NoFDBConfig::calculate_write_amplification) {
+    wal->_client_write_bytes[thread_id] += ClientPayloadBytes(
+        data, key, value, records, record_count);
+    wal->_wal_write_bytes[thread_id] += slot->aligned_len;
   }
 
   slot->state = SlotState::Submitted;
