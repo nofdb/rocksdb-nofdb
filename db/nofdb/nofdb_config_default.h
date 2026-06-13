@@ -60,8 +60,8 @@ constexpr static bool cluster_use_rdma = false;
 /** SPDK Configs */
 //constexpr static const char* server_addrs = "0,trtype:PCIe traddr:0000:c1:00.0|1,trtype:rdma adrfam:IPv4 traddr:10.10.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:10.10.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
 //constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:10.10.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:10.10.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:10.10.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
-constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:192.168.1.6 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:192.168.1.7 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:192.168.1.8 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
-constexpr static const char* rpc_server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:192.168.1.6 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:192.168.1.7 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:192.168.1.8 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
+constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:192.168.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:192.168.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:192.168.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
+constexpr static const char* rpc_server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:192.168.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:192.168.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:192.168.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
 /** For server rep */
 // constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:10.10.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0";
 // constexpr static const char* server_addrs = "1,trtype:rdma adrfam:IPv4 traddr:10.10.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1";
@@ -150,7 +150,18 @@ constexpr static uint64_t lba_space_end = 1470000000U;
 // constexpr static uint64_t lba_space_end = 2516582400U;
 constexpr static uint64_t lba_capacity = 490000000U;
 // constexpr static uint64_t lba_capacity = 838860800U;
+// Foreground Memtable striping is intentionally not tied to
+// NOFDB_DIRECT_SINGLE_PROCESS. By default all foreground writers use one stripe.
+// Defining NOFDB_FOREGROUND_STRIPES_MATCH_THREADS expands the fixed stripe
+// layout to one stripe per configured NoFDB foreground thread.
+#ifdef NOFDB_FOREGROUND_STRIPES_MATCH_THREADS
+static_assert(nofdb_thread_num <= std::numeric_limits<uint8_t>::max(),
+              "nofdb_thread_num must fit in uint8_t lower_concurrency");
+constexpr static uint8_t lower_concurrency =
+    static_cast<uint8_t>(nofdb_thread_num);
+#else
 constexpr static uint8_t lower_concurrency = 1;
+#endif
 constexpr static uint64_t lba_space_start = manifest_blocks + (blocks_foreach_wal * wal_count) * lower_concurrency;
 /** modify: Amount of concurrent L0 SSTable. Increases parallelism */
 /** modify: Amount of LSM-tree levels L0 up to LN */

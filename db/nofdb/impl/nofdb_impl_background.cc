@@ -61,6 +61,15 @@ Status NoFDBImpl::CompactMemtable(uint8_t parallel_number) {
   mutex_.AssertHeld();
   assert(HasSealedMemtableEpochs(parallel_number));
   RefreshImmutableAlias(parallel_number);
+  NoFDBForegroundEpoch* flush_epoch_state =
+      sealed_mem_epochs_[parallel_number].front().epoch_state.get();
+  if (flush_epoch_state != nullptr) {
+    mutex_.Unlock();
+    flush_epoch_state->WaitUntilDrained();
+    mutex_.Lock();
+    assert(HasSealedMemtableEpochs(parallel_number));
+    RefreshImmutableAlias(parallel_number);
+  }
   NoFDBMemtable* flush_mem = imm_[parallel_number];
   assert(flush_mem != nullptr);
   // Wait till there is space to flush (* 1.2 leaves buffer space for

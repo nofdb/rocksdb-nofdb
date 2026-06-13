@@ -13,6 +13,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -21,6 +22,7 @@
 #include "port/port.h"
 
 #include "db/nofdb/nofdb_config_default.h"
+#include "db/nofdb/foreground/nofdb_foreground_epoch.h"
 #include "db/nofdb/index/nofdb_version.h"
 #include "db/nofdb/index/nofdb_version_set.h"
 
@@ -400,7 +402,15 @@ public:
   struct SealedMemtableEpoch {
     NoFDBMemtable* memtable = nullptr;
     std::vector<NoFDBWAL*> protected_wals;
+    std::unique_ptr<NoFDBForegroundEpoch> epoch_state;
     uint64_t mem_epoch_id = 0;
+  };
+
+  struct DirectForegroundWriteContext {
+    NoFDBForegroundEpochGuard epoch_guard;
+    NoFDBMemtable* memtable = nullptr;
+    NoFDBWAL* wal = nullptr;
+    uint8_t stripe = 0;
   };
 
   Status Recover();
@@ -426,8 +436,22 @@ public:
   bool HasSealedMemtableEpochs(uint8_t parallel_number) const;
   void RefreshImmutableAlias(uint8_t parallel_number);
   void CaptureActiveWALRefsForMemEpoch(uint8_t parallel_number);
+  void CaptureWALRefForMemEpoch(uint8_t parallel_number, NoFDBWAL* wal);
   void ReleaseWALRefs(std::vector<NoFDBWAL*>* wal_refs);
+  void PublishForegroundWAL(uint8_t parallel_number, uint64_t thread_id,
+                            NoFDBWAL* wal);
+  void PublishActiveForegroundEpoch(uint8_t parallel_number);
+  Status PrepareDirectForegroundPut(uint64_t aligned_wal_size,
+                                    uint64_t thread_id,
+                                    uint8_t parallel_number,
+                                    DirectForegroundWriteContext* ctx);
+  Status SlowPrepareDirectForegroundPut(uint64_t aligned_wal_size,
+                                        uint64_t thread_id,
+                                        uint8_t parallel_number,
+                                        DirectForegroundWriteContext* ctx);
   Status RotateDirectWALs(uint8_t parallel_number, uint64_t thread_id);
+  Status RotateDirectWALForThread(uint8_t parallel_number,
+                                  uint64_t thread_id);
   Status SealActiveMemtableForDirectWrite(uint8_t parallel_number,
                                           uint64_t thread_id);
 
@@ -470,6 +494,10 @@ public:
   std::array<NoFDBMemtable*, NoFDBConfig::lower_concurrency> imm_;
   std::array<std::deque<SealedMemtableEpoch>, NoFDBConfig::lower_concurrency> sealed_mem_epochs_;
   std::array<std::vector<NoFDBWAL*>, NoFDBConfig::lower_concurrency> active_mem_wal_refs_;
+  std::array<std::unique_ptr<NoFDBForegroundEpoch>, NoFDBConfig::lower_concurrency> active_foreground_epoch_owner_;
+  std::array<std::atomic<NoFDBForegroundEpoch*>, NoFDBConfig::lower_concurrency> active_foreground_epoch_;
+  std::array<std::array<std::atomic<NoFDBWAL*>, NoFDBConfig::nofdb_thread_num>, NoFDBConfig::lower_concurrency> foreground_wal_;
+  std::array<std::mutex, NoFDBConfig::lower_concurrency> foreground_slow_mu_;
   std::array<uint64_t, NoFDBConfig::lower_concurrency> active_mem_epoch_id_;
   std::array<uint64_t, NoFDBConfig::lower_concurrency> next_mem_epoch_id_;
   std::array<uint64_t, NoFDBConfig::lower_concurrency> active_mem_wal_epoch_count_;

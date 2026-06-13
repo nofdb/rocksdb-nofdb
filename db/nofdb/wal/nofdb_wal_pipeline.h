@@ -61,12 +61,14 @@ private:
     uint64_t capacity = 0;
     uint64_t logical_len = 0;
     uint64_t aligned_len = 0;
+    uint32_t pool_index = 0;
     SlotState state = SlotState::Free;
   };
 
   struct Ticket {
     TicketState state = TicketState::Free;
     uint64_t ticket_id = 0;
+    uint32_t pool_index = 0;
     uint64_t thread_id = 0;
     uint64_t sequence_nr = 0;
     uint64_t reserved_offset = 0;
@@ -87,6 +89,9 @@ private:
     std::thread::id owner_thread;
     std::vector<Slot> slots;
     std::vector<Ticket> tickets;
+    std::vector<uint32_t> free_slots;
+    std::vector<uint32_t> free_tickets;
+    std::vector<Ticket*> submitted_tickets;
     std::deque<Ticket*> frontier_queue;
     uint64_t next_ticket_id = 1;
     uint64_t durable_ticket_id = 0;

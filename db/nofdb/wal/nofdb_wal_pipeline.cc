@@ -82,10 +82,32 @@ Status NoFDBWALPipelineState::SubmitRecord(
                : thread_state->frontier_status;
   }
 
+  uint64_t logical_len = 0;
+  uint64_t aligned_len = 0;
+  if (data != nullptr) {
+    logical_len = KHeaderWAL + KHeaderEntry + data->size();
+    aligned_len = Align(logical_len);
+  } else if (key != nullptr && value != nullptr) {
+    status = nofdb_wal_record::CompactPutWALSize(
+        *key, *value, wal_block_size_, &logical_len, &aligned_len);
+    if (!status.ok()) {
+      return status;
+    }
+  } else {
+    return Status::InvalidArgument("invalid WAL direct record input");
+  }
+  if (aligned_len > slot_size_) {
+    return Status::InvalidArgument("WAL direct record exceeds slot capacity");
+  }
+
   Poll(thread_id, poll_budget_);
   Slot* slot = AcquireSlot(thread_state);
+  if (slot == nullptr) {
+    return Status::Busy("no free WAL direct pipeline slot");
+  }
   Ticket* ticket = AcquireTicket(thread_state);
-  if (slot == nullptr || ticket == nullptr) {
+  if (ticket == nullptr) {
+    thread_state->free_slots.push_back(slot->pool_index);
     return Status::Busy("no free WAL direct pipeline slot");
   }
 
@@ -96,27 +118,27 @@ Status NoFDBWALPipelineState::SubmitRecord(
   ticket->sequence_nr = sequence_nr;
   ticket->slot = slot;
   ticket->status = Status::OK();
+  ticket->logical_len = logical_len;
+  ticket->aligned_len = aligned_len;
+
+  uint64_t reserved_offset = 0;
+  status = wal->ReserveDirectRange(aligned_len, &reserved_offset);
+  if (!status.ok()) {
+    ReleaseTicket(ticket);
+    return status;
+  }
+  ticket->reserved_offset = reserved_offset;
 
   if (data != nullptr) {
     status = EncodeRecord(slot, *data, sequence_nr, wal_version);
   } else if (key != nullptr && value != nullptr) {
     status = EncodePutRecord(slot, *key, *value, sequence_nr, wal_version);
-  } else {
-    status = Status::InvalidArgument("invalid WAL direct record input");
   }
   if (!status.ok()) {
     ReleaseTicket(ticket);
     return status;
   }
 
-  uint64_t reserved_offset = 0;
-  status = wal->ReserveDirectRange(slot->aligned_len, &reserved_offset);
-  if (!status.ok()) {
-    ReleaseTicket(ticket);
-    return status;
-  }
-
-  ticket->reserved_offset = reserved_offset;
   ticket->logical_len = slot->logical_len;
   ticket->aligned_len = slot->aligned_len;
   status = Status::OK();
@@ -135,6 +157,7 @@ Status NoFDBWALPipelineState::SubmitRecord(
   slot->state = SlotState::Submitted;
   ticket->state = TicketState::Submitted;
   ticket->in_frontier_queue = true;
+  thread_state->submitted_tickets.push_back(ticket);
   thread_state->frontier_queue.push_back(ticket);
   public_ticket->impl_ = ticket;
   return Status::OK();
@@ -229,11 +252,22 @@ uint32_t NoFDBWALPipelineState::Poll(uint64_t thread_id, uint32_t budget) {
   }
 
   uint32_t completed = nof_client_->poll_local_completions(budget);
-  for (auto& ticket : thread_state->tickets) {
-    if (ticket.state != TicketState::Submitted) {
+  for (size_t i = 0; i < thread_state->submitted_tickets.size();) {
+    Ticket* ticket = thread_state->submitted_tickets[i];
+    if (ticket == nullptr || ticket->state != TicketState::Submitted) {
+      thread_state->submitted_tickets[i] =
+          thread_state->submitted_tickets.back();
+      thread_state->submitted_tickets.pop_back();
       continue;
     }
-    MarkCompleted(&ticket, nof_client_->check_local_completion(ticket.nof_handle));
+    MarkCompleted(ticket, nof_client_->check_local_completion(ticket->nof_handle));
+    if (ticket->state != TicketState::Submitted) {
+      thread_state->submitted_tickets[i] =
+          thread_state->submitted_tickets.back();
+      thread_state->submitted_tickets.pop_back();
+      continue;
+    }
+    ++i;
   }
   AdvanceDurableFrontier(thread_state);
   return completed;
@@ -270,13 +304,21 @@ Status NoFDBWALPipelineState::InitThreadState(ThreadState* state) {
   state->local_io_prepared = true;
   state->slots.resize(slot_count_);
   state->tickets.resize(slot_count_);
-  for (auto& slot : state->slots) {
+  state->free_slots.reserve(slot_count_);
+  state->free_tickets.reserve(slot_count_);
+  state->submitted_tickets.reserve(slot_count_);
+  for (uint32_t i = 0; i < slot_count_; ++i) {
+    auto& slot = state->slots[i];
+    slot.pool_index = i;
     slot.capacity = slot_size_;
     slot.buffer = spdk_dma_zmalloc(slot.capacity, wal_block_size_, nullptr);
     if (slot.buffer == nullptr) {
       return Status::MemoryLimit("allocate WAL direct DMA slot failed");
     }
     std::memset(slot.buffer, 0, slot.capacity);
+    state->free_slots.push_back(i);
+    state->tickets[i].pool_index = i;
+    state->free_tickets.push_back(i);
   }
   state->initialized = true;
   return Status::OK();
@@ -301,22 +343,22 @@ Status NoFDBWALPipelineState::ValidateThreadOwner(ThreadState* state) {
 
 NoFDBWALPipelineState::Slot* NoFDBWALPipelineState::AcquireSlot(
     ThreadState* state) {
-  for (auto& slot : state->slots) {
-    if (slot.state == SlotState::Free) {
-      return &slot;
-    }
+  if (state == nullptr || state->free_slots.empty()) {
+    return nullptr;
   }
-  return nullptr;
+  const uint32_t index = state->free_slots.back();
+  state->free_slots.pop_back();
+  return &state->slots[index];
 }
 
 NoFDBWALPipelineState::Ticket* NoFDBWALPipelineState::AcquireTicket(
     ThreadState* state) {
-  for (auto& ticket : state->tickets) {
-    if (ticket.state == TicketState::Free) {
-      return &ticket;
-    }
+  if (state == nullptr || state->free_tickets.empty()) {
+    return nullptr;
   }
-  return nullptr;
+  const uint32_t index = state->free_tickets.back();
+  state->free_tickets.pop_back();
+  return &state->tickets[index];
 }
 
 Status NoFDBWALPipelineState::EncodeRecord(Slot* slot, const Slice& data,
@@ -379,14 +421,25 @@ void NoFDBWALPipelineState::ReleaseTicket(Ticket* ticket) {
   if (ticket == nullptr) {
     return;
   }
+  if (ticket->state == TicketState::Free) {
+    return;
+  }
+  const uint32_t ticket_pool_index = ticket->pool_index;
+  ThreadState* thread_state = GetThreadState(ticket->thread_id);
   if (ticket->slot != nullptr) {
+    Slot* slot = ticket->slot;
+    const uint32_t slot_pool_index = slot->pool_index;
     ticket->slot->logical_len = 0;
     ticket->slot->aligned_len = 0;
     ticket->slot->state = SlotState::Free;
+    if (thread_state != nullptr) {
+      thread_state->free_slots.push_back(slot_pool_index);
+    }
   }
   ticket->state = TicketState::Free;
   ticket->slot = nullptr;
   ticket->ticket_id = 0;
+  ticket->pool_index = ticket_pool_index;
   ticket->thread_id = 0;
   ticket->sequence_nr = 0;
   ticket->reserved_offset = 0;
@@ -395,6 +448,9 @@ void NoFDBWALPipelineState::ReleaseTicket(Ticket* ticket) {
   ticket->status = Status::OK();
   ticket->nof_handle.impl = nullptr;
   ticket->in_frontier_queue = false;
+  if (thread_state != nullptr) {
+    thread_state->free_tickets.push_back(ticket_pool_index);
+  }
 }
 
 void NoFDBWALPipelineState::MarkCompleted(
@@ -534,6 +590,13 @@ uint32_t NoFDBWAL::PollDirectForegroundAppend(uint64_t thread_id,
 Status NoFDBWAL::ReserveDirectRange(uint64_t aligned_len,
                                     uint64_t* byte_offset) {
   _lock->lock();
+  if (!_log.SpaceLeft(aligned_len, true)) {
+    if (byte_offset != nullptr) {
+      *byte_offset = 0;
+    }
+    _lock->unlock();
+    return Status::Busy("NoFDB WAL direct append range is full");
+  }
   Status status = FromStatus(_log.ReserveAppendRange(aligned_len, byte_offset,
                                                      nullptr, true));
   _lock->unlock();

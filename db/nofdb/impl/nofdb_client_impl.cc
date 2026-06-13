@@ -39,17 +39,10 @@ void NoFDBImpl::RefreshImmutableAlias(uint8_t parallel_number) {
 }
 
 void NoFDBImpl::CaptureActiveWALRefsForMemEpoch(uint8_t parallel_number) {
-  std::vector<NoFDBWAL*>& refs = active_mem_wal_refs_[parallel_number];
   for (uint64_t i = 0; i < _nofdb_thread_num; ++i) {
-    NoFDBWAL* wal = wal_[parallel_number][i];
-    if (wal == nullptr) {
-      continue;
-    }
-    if (std::find(refs.begin(), refs.end(), wal) != refs.end()) {
-      continue;
-    }
-    wal->Ref();
-    refs.push_back(wal);
+    CaptureWALRefForMemEpoch(parallel_number,
+                              foreground_wal_[parallel_number][i].load(
+                                  std::memory_order_acquire));
   }
 }
 
@@ -81,10 +74,33 @@ Status NoFDBImpl::RotateDirectWALs(uint8_t parallel_number,
       NOFDB_LOG_ERROR("ERROR: direct WAL epoch rotation failed\n");
       return status;
     }
+    PublishForegroundWAL(parallel_number, i, wal_[parallel_number][i]);
   }
   active_mem_wal_epoch_count_[parallel_number]++;
   next_wal_epoch_id_[parallel_number]++;
   (void)thread_id;
+  return Status::OK();
+}
+
+Status NoFDBImpl::RotateDirectWALForThread(uint8_t parallel_number,
+                                           uint64_t thread_id) {
+  NoFDBWAL* before_wal =
+      foreground_wal_[parallel_number][thread_id].load(
+          std::memory_order_acquire);
+  if (before_wal == nullptr) {
+    return Status::InvalidArgument("NoFDB direct WAL target is null");
+  }
+  CaptureWALRefForMemEpoch(parallel_number, before_wal);
+  NoFDBWAL* after_wal = nullptr;
+  Status status = wal_man_[parallel_number]->NewThreadWAL(
+      before_wal, &after_wal, thread_id, versions_->LastSequence());
+  if (!status.ok()) {
+    NOFDB_LOG_ERROR("ERROR: direct per-thread WAL rotation failed\n");
+    return status;
+  }
+  PublishForegroundWAL(parallel_number, thread_id, after_wal);
+  active_mem_wal_epoch_count_[parallel_number]++;
+  next_wal_epoch_id_[parallel_number]++;
   return Status::OK();
 }
 
@@ -98,6 +114,12 @@ Status NoFDBImpl::SealActiveMemtableForDirectWrite(uint8_t parallel_number,
     return Status::Busy("NoFDB direct WAL epoch is unavailable for seal");
   }
 
+  NoFDBForegroundEpoch* old_epoch =
+      active_foreground_epoch_[parallel_number].load(
+          std::memory_order_acquire);
+  if (old_epoch != nullptr) {
+    old_epoch->StopAccepting();
+  }
   CaptureActiveWALRefsForMemEpoch(parallel_number);
   Status status;
   const uint64_t version = versions_->LastSequence();
@@ -106,14 +128,19 @@ Status NoFDBImpl::SealActiveMemtableForDirectWrite(uint8_t parallel_number,
     status = wal_man_[parallel_number]->NewWAL(
         before_wal, &wal_[parallel_number][i], i, version);
     if (!status.ok()) {
+      if (old_epoch != nullptr) {
+        old_epoch->StartAccepting();
+      }
       NOFDB_LOG_ERROR("ERROR: WAL rotation during Memtable seal failed\n");
       return status;
     }
+    PublishForegroundWAL(parallel_number, i, wal_[parallel_number][i]);
   }
 
   SealedMemtableEpoch sealed;
   sealed.memtable = mem_[parallel_number];
   sealed.mem_epoch_id = active_mem_epoch_id_[parallel_number];
+  sealed.epoch_state = std::move(active_foreground_epoch_owner_[parallel_number]);
   sealed.protected_wals.swap(active_mem_wal_refs_[parallel_number]);
   sealed_mem_epochs_[parallel_number].push_back(std::move(sealed));
   RefreshImmutableAlias(parallel_number);
@@ -123,6 +150,10 @@ Status NoFDBImpl::SealActiveMemtableForDirectWrite(uint8_t parallel_number,
   mem_[parallel_number]->Ref();
   active_mem_epoch_id_[parallel_number] =
       next_mem_epoch_id_[parallel_number]++;
+  active_foreground_epoch_owner_[parallel_number].reset(
+      new NoFDBForegroundEpoch(mem_[parallel_number],
+                               active_mem_epoch_id_[parallel_number]));
+  PublishActiveForegroundEpoch(parallel_number);
   active_mem_wal_epoch_count_[parallel_number] = 1;
   next_wal_epoch_id_[parallel_number]++;
   (void)thread_id;
@@ -521,67 +552,73 @@ Status NoFDBImpl::SubmitAsyncPut(const WriteOptions& options, const Slice& key,
           : static_cast<uint8_t>(thread_id % NoFDBConfig::lower_concurrency);
 
   uint64_t aligned_wal_size = 0;
-  NoFDBMemtable* memtable = nullptr;
-  NoFDBWAL* wal = nullptr;
-  _lock->lock();
-  _lock_imm_and_version_ref->lock();
-  assert(mem_[striped_index] != nullptr);
-  mem_[striped_index]->Ref();
-  _lock_imm_and_version_ref->unlock();
-  wal = wal_[striped_index][thread_id];
-  if (wal == nullptr) {
-    status = Status::InvalidArgument("invalid NoFDB async put WAL target");
-  } else {
-    status = wal->CompactPutSpaceNeeded(key, value, &aligned_wal_size);
+  NoFDBWAL* sizing_wal = foreground_wal_[striped_index][thread_id].load(
+      std::memory_order_acquire);
+  if (sizing_wal == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB async put WAL target");
   }
-  if (status.ok()) {
-    status = MakeRoomForDirectWrite(aligned_wal_size, thread_id, striped_index,
-                                    true);
-  }
-  memtable = mem_[striped_index];
-  wal = wal_[striped_index][thread_id];
-  _lock->unlock();
-
+  status = sizing_wal->CompactPutSpaceNeeded(key, value, &aligned_wal_size);
   if (!status.ok()) {
-    if (memtable != nullptr) {
-      memtable->Unref();
-    }
     return status;
   }
-  if (wal == nullptr || memtable == nullptr) {
-    if (memtable != nullptr) {
-      memtable->Unref();
-    }
+
+  DirectForegroundWriteContext fg_ctx;
+  status = PrepareDirectForegroundPut(aligned_wal_size, thread_id,
+                                      striped_index, &fg_ctx);
+  if (!status.ok()) {
+    return status;
+  }
+  if (fg_ctx.wal == nullptr || fg_ctx.memtable == nullptr) {
     return Status::InvalidArgument("invalid NoFDB async put target");
   }
 
   const uint64_t sequence = AllocateAsyncWriteSequence(async_state);
 
-  ticket->wal_ = wal;
-  ticket->memtable_ = memtable;
+  ticket->wal_ = fg_ctx.wal;
+  ticket->memtable_ = fg_ctx.memtable;
   ticket->thread_id_ = thread_id;
   ticket->stripe_ = striped_index;
   ticket->pending_bytes_ = 0;
-  ticket->mem_ref_held_ = true;
+  ticket->mem_ref_held_ = false;
   ticket->mem_status_ = Status::OK();
   ticket->wal_status_ = Status::OK();
 
-  status = wal->SubmitDirectForegroundPut(key, value, thread_id, sequence,
-                                          &ticket->wal_ticket_);
-  if (!status.ok()) {
-    if (ticket->mem_ref_held_ && ticket->memtable_ != nullptr) {
-      ticket->memtable_->Unref();
+  bool wal_submitted = false;
+  for (uint32_t attempt = 0; attempt < 2; ++attempt) {
+    status = ticket->wal_->SubmitDirectForegroundPut(
+        key, value, thread_id, sequence, &ticket->wal_ticket_);
+    if (status.ok()) {
+      wal_submitted = true;
+      break;
+    }
+    if (!status.IsBusy() ||
+        ticket->wal_->SpaceLeftDirectAligned(aligned_wal_size)) {
+      break;
+    }
+    fg_ctx.epoch_guard.Reset();
+    status = SlowPrepareDirectForegroundPut(aligned_wal_size, thread_id,
+                                            striped_index, &fg_ctx);
+    if (!status.ok()) {
+      break;
+    }
+    ticket->wal_ = fg_ctx.wal;
+    ticket->memtable_ = fg_ctx.memtable;
+  }
+  if (!wal_submitted) {
+    if (status.ok()) {
+      status = Status::Busy("NoFDB direct foreground WAL submit did not run");
     }
     *ticket = NoFDBAsyncWriteTicket();
     return status;
   }
 
   ticket->active_ = true;
-  ticket->mem_status_ = memtable->Put(options, key, value, sequence);
+  ticket->mem_status_ = fg_ctx.memtable->Put(options, key, value, sequence);
   if (!ticket->mem_status_.ok()) {
     NOFDB_LOG_ERROR("ERROR: memtable async put error: %s\n",
                     ticket->mem_status_.getState());
   }
+  fg_ctx.epoch_guard.Reset();
   ticket->in_async_frontier_ = true;
   async_state->frontier.push_back(ticket);
   AdvanceAsyncWriteFrontier(async_state);

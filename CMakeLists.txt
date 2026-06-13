@@ -1107,6 +1107,7 @@ set(NOFDB_SOURCES
   db/nofdb/index/nofdb_version_set_builder.cc
   db/nofdb/impl/nofdb_impl.cc
   db/nofdb/impl/nofdb_client_impl.cc
+  db/nofdb/impl/nofdb_direct_foreground_impl.cc
   db/nofdb/impl/nofdb_impl_not_supported.cc
   db/nofdb/impl/nofdb_impl_diagnostics.cc
   db/nofdb/impl/nofdb_impl_background.cc

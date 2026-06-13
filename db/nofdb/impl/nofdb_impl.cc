@@ -89,6 +89,10 @@ NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
     next_mem_epoch_id_[i] = 2;
     active_mem_wal_epoch_count_[i] = 1;
     next_wal_epoch_id_[i] = 2;
+    active_foreground_epoch_[i].store(nullptr, std::memory_order_relaxed);
+    for (uint64_t j = 0; j < NoFDBConfig::nofdb_thread_num; ++j) {
+      foreground_wal_[i][j].store(nullptr, std::memory_order_relaxed);
+    }
     bg_flush_scheduled_[i] = false;
   }
   for(uint64_t i = 0; i < NoFDBConfig::backgroud_thread_num; i++){
@@ -318,6 +322,11 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
     for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
       mem_[i] = new NoFDBMemtable(options, internal_comparator_, max_write_buffer_size_);
       mem_[i]->Ref();
+      active_foreground_epoch_owner_[i].reset(
+          new NoFDBForegroundEpoch(mem_[i], active_mem_epoch_id_[i]));
+      active_foreground_epoch_[i].store(
+          active_foreground_epoch_owner_[i].get(),
+          std::memory_order_release);
     }
 
     Options opts(options, ColumnFamilyOptions());
@@ -372,6 +381,7 @@ void NoFDBImpl::RecoverBackgroundFlow()
   for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
     for(uint64_t j = 0; j < this->_nofdb_thread_num; j++){
       wal_[i][j] = wal_man_[i]->GetCurrentWAL(versions_->LastSequence());
+      PublishForegroundWAL(static_cast<uint8_t>(i), j, wal_[i][j]);
     }
     // We must force flush all WALs if there is not enough space.
     // if (!wal_man_[i]->WALAvailable()) {

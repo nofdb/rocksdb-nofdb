@@ -34,6 +34,8 @@ class NoFDBWALManager : public RefCounter {
   bool WALAvailable();
   NoFDBWAL* GetCurrentWAL(uint64_t version);
   Status NewWAL(NoFDBWAL* before_wal, NoFDBWAL** wal, uint64_t thread_id, uint64_t version);
+  Status NewThreadWAL(NoFDBWAL* before_wal, NoFDBWAL** wal,
+                      uint64_t thread_id, uint64_t version);
   Status ResetOldWALs();
   Status ResetAllForFreshOpen();
   Status Recover(NoFDBMemtable* mem, SequenceNumber* seq);

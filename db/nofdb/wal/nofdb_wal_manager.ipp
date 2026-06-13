@@ -141,6 +141,66 @@ Status NoFDBWALManager<N>::NewWAL(NoFDBWAL* before_wal, NoFDBWAL** wal, uint64_t
 }
 
 template <std::size_t N>
+Status NoFDBWALManager<N>::NewThreadWAL(NoFDBWAL* before_wal, NoFDBWAL** wal,
+                                        uint64_t thread_id,
+                                        uint64_t version) {
+  if (wal == nullptr) {
+    return Status::InvalidArgument("invalid WAL output pointer");
+  }
+  lock->lock();
+  if (!WALAvailable()) {
+    lock->unlock();
+    return Status::Busy("NoFDB WAL ring has no free segment");
+  }
+
+  if (before_wal != nullptr) {
+    if (NoFDBConfig::calculate_write_amplification) {
+      this->AddClientBytes(before_wal->GetClientBytes());
+      this->AddWalWriteBytes(before_wal->GetWalWriteBytes());
+    }
+    Status close_status = before_wal->Close(thread_id);
+    if (!close_status.ok()) {
+      lock->unlock();
+      return close_status;
+    }
+  }
+
+  NoFDBWAL* next_wal = wals_[wal_head_];
+  if (next_wal->Getref() > 1) {
+    lock->unlock();
+    return Status::Busy("NoFDB next WAL segment is still referenced");
+  }
+  if (!next_wal->Empty()) {
+    lock->unlock();
+    return Status::Busy("NoFDB next WAL segment is not empty");
+  }
+  Status status = next_wal->Reset();
+  if (!status.ok()) {
+    lock->unlock();
+    return status;
+  }
+  wal_head_++;
+  if (wal_head_ == N) {
+    wal_head_ = 0;
+  }
+
+  next_wal->MarkActiveAndSetVersion(version);
+  next_wal->Ref();
+  *wal = next_wal;
+  current_wal_ = next_wal;
+
+  if (before_wal != nullptr) {
+    const size_t refs_before_unref = before_wal->Getref();
+    before_wal->Unref();
+    if (refs_before_unref == 2) {
+      before_wal->MarkInactive();
+    }
+  }
+  lock->unlock();
+  return Status::OK();
+}
+
+template <std::size_t N>
 NoFDBWAL* NoFDBWALManager<N>::GetCurrentWAL(uint64_t version) {
   lock->lock();
   if (current_wal_ != nullptr) {
