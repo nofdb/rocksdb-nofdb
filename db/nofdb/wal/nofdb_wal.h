@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 
+#include "db/nofdb/foreground/nofdb_foreground_record.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_diagnostics.h"
 #include "db/nofdb/memtable/nofdb_memtable.h"
@@ -61,6 +62,10 @@ public:
   Status SubmitDirectForegroundPut(const Slice& key, const Slice& value,
                                    uint64_t thread_id, uint64_t sequence_nr,
                                    NoFDBWALAppendTicket* ticket);
+  Status SubmitDirectForegroundPutBatch(const NoFDBPutRecord* records,
+                                        uint32_t record_count,
+                                        uint64_t thread_id,
+                                        NoFDBWALAppendTicket* ticket);
   Status CheckDirectForegroundAppend(NoFDBWALAppendTicket* ticket,
                                      bool* durable);
   Status WaitDirectForegroundAppend(NoFDBWALAppendTicket* ticket);
@@ -101,6 +106,13 @@ public:
     return nofdb_wal_record::CompactPutWALSize(key, value, _buffsize,
                                                &logical_len, aligned_len);
   }
+  inline Status CompactPutBatchSpaceNeeded(const NoFDBPutRecord* records,
+                                           uint32_t record_count,
+                                           uint64_t* aligned_len) {
+    uint64_t logical_len = 0;
+    return nofdb_wal_record::CompactPutBatchWALSize(
+        records, record_count, _buffsize, &logical_len, aligned_len);
+  }
   inline bool SpaceLeftDirectAligned(const size_t aligned_len) {
     _lock->lock();
     bool have_space = _log.SpaceLeft(aligned_len, true);
@@ -110,6 +122,16 @@ public:
   inline bool SpaceLeftCompactPut(const Slice& key, const Slice& value) {
     uint64_t aligned_len = 0;
     Status status = CompactPutSpaceNeeded(key, value, &aligned_len);
+    if (!status.ok()) {
+      return false;
+    }
+    return SpaceLeftDirectAligned(aligned_len);
+  }
+  inline bool SpaceLeftCompactPutBatch(const NoFDBPutRecord* records,
+                                       uint32_t record_count) {
+    uint64_t aligned_len = 0;
+    Status status =
+        CompactPutBatchSpaceNeeded(records, record_count, &aligned_len);
     if (!status.ok()) {
       return false;
     }

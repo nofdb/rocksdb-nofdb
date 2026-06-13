@@ -3,6 +3,7 @@
 
 #include "db/memtable.h"
 #include "db/write_batch_internal.h"
+#include "db/nofdb/foreground/nofdb_foreground_record.h"
 #include "db/nofdb/ref_counter.h"
 
 #include "rocksdb/options.h"
@@ -23,6 +24,8 @@ class NoFDBMemtable : public RefCounter {
   Status Write(const WriteOptions& options, WriteBatch* updates);
   Status Put(const WriteOptions& options, const Slice& key,
              const Slice& value, SequenceNumber sequence);
+  Status PutBatch(const WriteOptions& options, const NoFDBPutRecord* records,
+                  size_t record_count);
   bool Get(const ReadOptions& options, const LookupKey& key, std::string* value,
            Status* s, SequenceNumber* seq = nullptr);
   bool ShouldScheduleFlush();

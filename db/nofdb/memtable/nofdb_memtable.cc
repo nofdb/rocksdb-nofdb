@@ -50,6 +50,31 @@ Status NoFDBMemtable::Put(const WriteOptions& options, const Slice& key,
   return status;
 }
 
+Status NoFDBMemtable::PutBatch(const WriteOptions& options,
+                               const NoFDBPutRecord* records,
+                               size_t record_count) {
+  (void)options;
+  if (records == nullptr || record_count == 0) {
+    return Status::InvalidArgument("invalid NoFDB memtable put batch");
+  }
+  MemTablePostProcessInfo post_process_info;
+  for (size_t i = 0; i < record_count; ++i) {
+    Status status = _mem->GetMemTable()->Add(
+        records[i].sequence, kTypeValue, records[i].key, records[i].value,
+        nullptr, true, &post_process_info);
+    if (!status.ok()) {
+      if (post_process_info.num_entries != 0 ||
+          post_process_info.data_size != 0 ||
+          post_process_info.num_deletes != 0) {
+        _mem->GetMemTable()->BatchPostProcess(post_process_info);
+      }
+      return status;
+    }
+  }
+  _mem->GetMemTable()->BatchPostProcess(post_process_info);
+  return Status::OK();
+}
+
 bool NoFDBMemtable::Get(const ReadOptions& options, const LookupKey& lkey,
                         std::string* value, Status* s, SequenceNumber* seq) 
 {

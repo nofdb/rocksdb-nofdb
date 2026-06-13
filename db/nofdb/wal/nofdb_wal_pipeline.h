@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "db/nofdb/foreground/nofdb_foreground_record.h"
 #include "db/nofdb/io/nof_client.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
@@ -34,6 +35,10 @@ public:
                    uint64_t thread_id, uint64_t sequence_nr,
                    uint32_t wal_version,
                    NoFDBWALAppendTicket* public_ticket);
+  Status SubmitPutBatch(NoFDBWAL* wal, const NoFDBPutRecord* records,
+                        uint32_t record_count, uint64_t thread_id,
+                        uint32_t wal_version,
+                        NoFDBWALAppendTicket* public_ticket);
   Status Check(NoFDBWALAppendTicket* public_ticket, bool* durable);
   Status Wait(NoFDBWALAppendTicket* public_ticket);
   void Reap(NoFDBWALAppendTicket* public_ticket);
@@ -105,13 +110,16 @@ private:
   Slot* AcquireSlot(ThreadState* state);
   Ticket* AcquireTicket(ThreadState* state);
   Status SubmitRecord(NoFDBWAL* wal, const Slice* data, const Slice* key,
-                      const Slice* value, uint64_t thread_id,
+                      const Slice* value, const NoFDBPutRecord* records,
+                      uint32_t record_count, uint64_t thread_id,
                       uint64_t sequence_nr, uint32_t wal_version,
                       NoFDBWALAppendTicket* public_ticket);
   Status EncodeRecord(Slot* slot, const Slice& data, uint64_t sequence_nr,
                       uint32_t wal_version);
   Status EncodePutRecord(Slot* slot, const Slice& key, const Slice& value,
                          uint64_t sequence_nr, uint32_t wal_version);
+  Status EncodePutBatchRecord(Slot* slot, const NoFDBPutRecord* records,
+                              uint32_t record_count, uint32_t wal_version);
   uint64_t Align(uint64_t size) const;
   bool IsReadyToAck(const Ticket* ticket) const;
   void ReleaseTicket(Ticket* ticket);

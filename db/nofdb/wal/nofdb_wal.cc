@@ -413,6 +413,38 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
       entries_found++;
       continue;
     }
+    if (nofdb_wal_record::LooksLikeCompactPutBatch(record)) {
+      uint32_t record_count = 0;
+      status = nofdb_wal_record::DecodeCompactPutBatchCount(record,
+                                                            &record_count);
+      if (!status.ok()) {
+        break;
+      }
+      uint64_t batch_offset = nofdb_wal_record::kCompactPutBatchHeaderSize;
+      for (uint32_t i = 0; i < record_count; ++i) {
+        nofdb_wal_record::CompactPutView view;
+        status = nofdb_wal_record::DecodeCompactPutBatchNext(
+            record, &batch_offset, &view);
+        if (!status.ok()) {
+          break;
+        }
+        ReplayEntry entry;
+        entry.sequence = view.sequence;
+        entry.compact_put = true;
+        entry.key.assign(view.key.data(), view.key.size());
+        entry.value.assign(view.value.data(), view.value.size());
+        entries.push_back(std::move(entry));
+        entries_found++;
+      }
+      if (!status.ok()) {
+        break;
+      }
+      if (batch_offset != record.size()) {
+        status = Status::Corruption("compact WAL put batch trailing bytes");
+        break;
+      }
+      continue;
+    }
 
     size_t data_point = 0;
     while (data_point < record.size()) {

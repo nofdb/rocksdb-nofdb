@@ -23,6 +23,8 @@
 
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/foreground/nofdb_foreground_epoch.h"
+#include "db/nofdb/foreground/nofdb_foreground_queue.h"
+#include "db/nofdb/foreground/nofdb_foreground_record.h"
 #include "db/nofdb/index/nofdb_version.h"
 #include "db/nofdb/index/nofdb_version_set.h"
 
@@ -74,6 +76,49 @@ private:
   bool mem_ref_held_ = false;
   bool wal_ready_ = false;
   bool in_async_frontier_ = false;
+};
+
+class NoFDBQueuedWriteTicket {
+public:
+  bool Valid() const {
+    return state_.load(std::memory_order_acquire) != 0;
+  }
+  bool Completed() const {
+    return state_.load(std::memory_order_acquire) == 3;
+  }
+
+private:
+  friend class NoFDBImpl;
+
+  enum State : uint8_t {
+    kEmpty = 0,
+    kQueued = 1,
+    kProcessing = 2,
+    kCompleted = 3,
+  };
+
+  void ResetForSubmit(uint64_t owner_thread_id, const Slice& key,
+                      const Slice& value) {
+    owner_thread_id_ = owner_thread_id;
+    key_ = key;
+    value_ = value;
+    status_ = Status::OK();
+    state_.store(kQueued, std::memory_order_release);
+  }
+
+  void ResetAfterReap() {
+    key_ = Slice();
+    value_ = Slice();
+    owner_thread_id_ = 0;
+    status_ = Status::OK();
+    state_.store(kEmpty, std::memory_order_release);
+  }
+
+  std::atomic<uint8_t> state_{kEmpty};
+  uint64_t owner_thread_id_ = 0;
+  Slice key_;
+  Slice value_;
+  Status status_;
 };
 
 class NoFDBImpl : public DB {
@@ -147,6 +192,13 @@ public:
   Status WaitAsyncWrite(NoFDBAsyncWriteTicket* ticket);
   void ReapAsyncWrite(NoFDBAsyncWriteTicket* ticket);
   uint32_t PollAsyncWrite(uint64_t thread_id, uint32_t budget = 0);
+  Status SubmitQueuedPut(const WriteOptions& options, const Slice& key,
+                         const Slice& value, uint64_t owner_thread_id,
+                         NoFDBQueuedWriteTicket* ticket);
+  Status CheckQueuedWrite(NoFDBQueuedWriteTicket* ticket, bool* ready);
+  Status WaitQueuedWrite(NoFDBQueuedWriteTicket* ticket);
+  void ReapQueuedWrite(NoFDBQueuedWriteTicket* ticket);
+  uint32_t PollQueuedWrite(uint64_t owner_thread_id, uint32_t budget = 0);
 
   using DB::Get;
   Status Get(const ReadOptions& options, const Slice& key,
@@ -413,6 +465,33 @@ public:
     uint8_t stripe = 0;
   };
 
+  struct QueuedForegroundOutstandingBatch {
+    NoFDBWAL* wal = nullptr;
+    NoFDBWALAppendTicket wal_ticket;
+    std::array<NoFDBQueuedWriteTicket*,
+               NoFDBConfig::foreground_queue_batch_max_records>
+        tickets{};
+    uint32_t ticket_count = 0;
+    Status mem_status;
+    Status wal_status;
+    bool wal_ready = false;
+  };
+
+  struct QueuedForegroundWorkerState {
+    using Queue = NoFDBBoundedMPMCQueue<
+        NoFDBQueuedWriteTicket*, NoFDBConfig::foreground_queue_capacity>;
+
+    explicit QueuedForegroundWorkerState(uint64_t owner) : owner_thread_id(owner) {}
+
+    uint64_t owner_thread_id = 0;
+    Queue queue;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> started{false};
+    std::thread worker;
+    std::vector<QueuedForegroundOutstandingBatch> outstanding;
+    Status fatal_status;
+  };
+
   Status Recover();
   Status RemoveObsoleteZonesL0();
   Status RemoveObsoleteZonesLN();
@@ -454,6 +533,21 @@ public:
                                   uint64_t thread_id);
   Status SealActiveMemtableForDirectWrite(uint8_t parallel_number,
                                           uint64_t thread_id);
+  Status EnsureQueuedForegroundWorkers();
+  void StopQueuedForegroundWorkers();
+  void QueuedForegroundWorkerLoop(QueuedForegroundWorkerState* state);
+  bool CompleteQueuedForegroundBatches(QueuedForegroundWorkerState* state);
+  bool DrainQueuedForegroundBatch(QueuedForegroundWorkerState* state,
+                                  std::vector<NoFDBQueuedWriteTicket*>* batch,
+                                  std::vector<NoFDBPutRecord>* records,
+                                  uint64_t* aligned_wal_size);
+  Status SubmitQueuedForegroundBatch(
+      QueuedForegroundWorkerState* state,
+      const std::vector<NoFDBQueuedWriteTicket*>& batch,
+      std::vector<NoFDBPutRecord>* records,
+      uint64_t aligned_wal_size);
+  void CompleteQueuedTicket(NoFDBQueuedWriteTicket* ticket,
+                            const Status& status);
 
   void PrintCompactionStats();
   void PrintSSTableStats();
@@ -529,6 +623,10 @@ public:
   std::vector<std::unique_ptr<AsyncWriteThreadState>> async_write_threads_;
   std::mutex async_read_mu_;
   std::vector<std::unique_ptr<AsyncReadThreadState>> async_read_threads_;
+  std::mutex queued_write_start_mu_;
+  std::atomic<bool> queued_write_workers_started_{false};
+  std::vector<std::unique_ptr<QueuedForegroundWorkerState>>
+      queued_write_workers_;
   std::atomic<uint64_t> async_read_submitted_{0};
   std::atomic<uint64_t> async_read_completed_{0};
   std::atomic<uint64_t> async_read_memtable_completed_{0};

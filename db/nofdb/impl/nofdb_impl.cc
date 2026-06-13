@@ -115,6 +115,7 @@ NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
 NoFDBImpl::~NoFDBImpl() 
 {
   NOFDB_LOG_INFO("INFO: Shutting down NoFDB\n");
+  StopQueuedForegroundWorkers();
   {
     mutex_.Lock();
     if (NoFDBConfig::use_hotpoint_cache && this->_hotpoint_cache != nullptr) {
@@ -249,9 +250,11 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   }
   async_write_threads_.resize(this->_nofdb_thread_num);
   async_read_threads_.resize(this->_nofdb_thread_num);
+  queued_write_workers_.resize(this->_nofdb_thread_num);
   for (uint64_t i = 0; i < this->_nofdb_thread_num; ++i) {
     async_write_threads_[i].reset(new AsyncWriteThreadState());
     async_read_threads_[i].reset(new AsyncReadThreadState(whoami_));
+    queued_write_workers_[i].reset(new QueuedForegroundWorkerState(i));
   }
 
   // Setup info string
@@ -582,6 +585,7 @@ void NoFDBImpl::SetLNCompactionNumberTrue(int number){
 
 Status NoFDBImpl::Close() {
   NOFDB_LOG_INFO("INFO: Closing: waiting for background jobs to finish\n");
+  StopQueuedForegroundWorkers();
   mutex_.Lock();
   while (bg_compaction_l0_scheduled_ || AnyLNCompactionScheduled() ||
          AnyFlushScheduled()) {

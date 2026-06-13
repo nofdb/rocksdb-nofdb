@@ -116,6 +116,11 @@ constexpr static uint32_t wal_direct_pipeline_poll_budget = 0;
 constexpr static uint64_t foreground_sequence_block_size = 1024;
 constexpr static uint64_t foreground_max_immutable_memtable_epochs = 4;
 constexpr static uint64_t foreground_max_wal_epochs_per_memtable = 8;
+constexpr static uint64_t foreground_queue_capacity = 4096;
+constexpr static uint32_t foreground_queue_batch_max_records = 16;
+constexpr static uint64_t foreground_queue_batch_max_bytes = 64 * 1024;
+constexpr static uint32_t foreground_queue_max_outstanding_batches =
+    wal_direct_pipeline_slot_count;
 
 constexpr static bool print_breakdown_recover_time = false;
 
