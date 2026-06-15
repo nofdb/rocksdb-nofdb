@@ -1240,6 +1240,19 @@ else()
   set(ROCKSDB_LIB ${ROCKSDB_STATIC_LIB})
 endif()
 
+if(NOFDB_PLUGIN)
+  add_executable(nofdb_background_module_test
+    db/nofdb/tests/nofdb_background_module_test.cc)
+  target_link_libraries(nofdb_background_module_test PRIVATE
+    ${ROCKSDB_LIB}
+    ${THIRDPARTY_LIBS} ${SYSTEM_LIBS}
+    ${SPDK_LIBRARY_DEPENDENCIES}
+    ${BRPC_LIB}
+    ${BRPC_DYNAMIC_LIB}
+    pthread dl
+  )
+endif()
+
 option(WITH_JNI "build with JNI" OFF)
 # Tests are excluded from Release builds
 CMAKE_DEPENDENT_OPTION(WITH_TESTS "build with tests" ON

@@ -434,6 +434,7 @@ public:
   friend class NoFDBLNCompactionTask;
   friend class NoFDBLNReclaimTask;
   friend class NoFDBWALReclaimTask;
+  friend class NoFDBBackgroundModuleTestHarness;
 
   struct ForegroundReadThreadState {
     explicit ForegroundReadThreadState(node_id_t whoami)
