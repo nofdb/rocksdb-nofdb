@@ -127,21 +127,18 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
 
     bool progress = false;
     progress |= io_->Poll(0) > 0;
-    progress |= AdvanceL0Tasks(service_ok);
-    progress |= AdvanceFlushTasks(service_ok);
-    progress |= AdvanceLNTasks(service_ok);
 
-    uint32_t commit_completed = 0;
-    if (main_worker_ && service_ != nullptr &&
-        service_->RunMetadataCommitBudget(worker_id_, 1, io_.get(),
-                                          &commit_completed)) {
-      progress = true;
-      if (stats_ != nullptr) {
-        for (uint32_t i = 0; i < commit_completed; ++i) {
-          stats_->RecordWorkerTaskStep();
-        }
-      }
-    }
+    // Foreground-visible drain has priority.  Reclaim selection can scan a
+    // growing VersionSet, so starting it while sealed epochs or metadata
+    // commits are pending can starve the flush pipeline under T6F pressure.
+    progress |= AdvanceFlushTasks(service_ok);
+    progress |= AdvanceMetadataCommitTasks(4);
+
+    const bool allow_low_priority_start =
+        service_ok && !HasForegroundDrainWork();
+    progress |= AdvanceL0Tasks(allow_low_priority_start);
+    progress |= AdvanceLNTasks(allow_low_priority_start);
+    progress |= AdvanceMetadataCommitTasks(4);
 
     if (!progress) {
       if (stats_ != nullptr) {
@@ -169,20 +166,6 @@ bool NoFDBBackgroundWorker::AdvanceL0Tasks(bool allow_start) {
     return false;
   }
   bool progress = false;
-  if (l0_reclaim_task_ != nullptr && l0_reclaim_task_->Advance(io_.get())) {
-    progress = true;
-    if (stats_ != nullptr) {
-      stats_->RecordWorkerTaskStep();
-    }
-  }
-  if (l0_reclaim_task_ != nullptr && !l0_reclaim_task_->active() &&
-      allow_start && l0_reclaim_task_->TryStart()) {
-    progress = true;
-    if (stats_ != nullptr) {
-      stats_->RecordWorkerTaskStep();
-    }
-  }
-
   if (l0_compaction_task_ != nullptr &&
       l0_compaction_task_->Advance(io_.get())) {
     progress = true;
@@ -192,6 +175,20 @@ bool NoFDBBackgroundWorker::AdvanceL0Tasks(bool allow_start) {
   }
   if (l0_compaction_task_ != nullptr && !l0_compaction_task_->active() &&
       allow_start && l0_compaction_task_->TryStart(io_.get())) {
+    progress = true;
+    if (stats_ != nullptr) {
+      stats_->RecordWorkerTaskStep();
+    }
+  }
+
+  if (l0_reclaim_task_ != nullptr && l0_reclaim_task_->Advance(io_.get())) {
+    progress = true;
+    if (stats_ != nullptr) {
+      stats_->RecordWorkerTaskStep();
+    }
+  }
+  if (l0_reclaim_task_ != nullptr && !l0_reclaim_task_->active() &&
+      allow_start && l0_reclaim_task_->TryStart()) {
     progress = true;
     if (stats_ != nullptr) {
       stats_->RecordWorkerTaskStep();
@@ -210,20 +207,6 @@ bool NoFDBBackgroundWorker::AdvanceLNTasks(bool allow_start) {
     return false;
   }
   bool progress = false;
-  if (ln_reclaim_task_ != nullptr && ln_reclaim_task_->Advance(io_.get())) {
-    progress = true;
-    if (stats_ != nullptr) {
-      stats_->RecordWorkerTaskStep();
-    }
-  }
-  if (ln_reclaim_task_ != nullptr && !ln_reclaim_task_->active() &&
-      allow_start && ln_reclaim_task_->TryStart()) {
-    progress = true;
-    if (stats_ != nullptr) {
-      stats_->RecordWorkerTaskStep();
-    }
-  }
-
   if (ln_compaction_task_ != nullptr &&
       ln_compaction_task_->Advance(io_.get())) {
     progress = true;
@@ -233,6 +216,20 @@ bool NoFDBBackgroundWorker::AdvanceLNTasks(bool allow_start) {
   }
   if (ln_compaction_task_ != nullptr && !ln_compaction_task_->active() &&
       allow_start && ln_compaction_task_->TryStart(io_.get())) {
+    progress = true;
+    if (stats_ != nullptr) {
+      stats_->RecordWorkerTaskStep();
+    }
+  }
+
+  if (ln_reclaim_task_ != nullptr && ln_reclaim_task_->Advance(io_.get())) {
+    progress = true;
+    if (stats_ != nullptr) {
+      stats_->RecordWorkerTaskStep();
+    }
+  }
+  if (ln_reclaim_task_ != nullptr && !ln_reclaim_task_->active() &&
+      allow_start && ln_reclaim_task_->TryStart()) {
     progress = true;
     if (stats_ != nullptr) {
       stats_->RecordWorkerTaskStep();
@@ -298,6 +295,24 @@ bool NoFDBBackgroundWorker::AdvanceFlushTasks(bool allow_start) {
   return progress;
 }
 
+bool NoFDBBackgroundWorker::AdvanceMetadataCommitTasks(uint32_t budget) {
+  if (!main_worker_ || service_ == nullptr || io_ == nullptr || budget == 0) {
+    return false;
+  }
+
+  uint32_t commit_completed = 0;
+  if (!service_->RunMetadataCommitBudget(worker_id_, budget, io_.get(),
+                                         &commit_completed)) {
+    return false;
+  }
+  if (stats_ != nullptr) {
+    for (uint32_t i = 0; i < commit_completed; ++i) {
+      stats_->RecordWorkerTaskStep();
+    }
+  }
+  return true;
+}
+
 bool NoFDBBackgroundWorker::HasLocalFlushWork() const {
   for (const auto& task : flush_tasks_) {
     if (task != nullptr && task->active()) {
@@ -324,6 +339,14 @@ bool NoFDBBackgroundWorker::HasAssignedSealedEpochs() const {
     }
   }
   return false;
+}
+
+bool NoFDBBackgroundWorker::HasForegroundDrainWork() const {
+  if (HasLocalFlushWork() || HasAssignedSealedEpochs()) {
+    return true;
+  }
+  return main_worker_ && service_ != nullptr &&
+         service_->HasMetadataCommitWork(worker_id_);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

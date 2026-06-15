@@ -47,10 +47,12 @@ class NoFDBBackgroundWorker {
   bool AdvanceL0Tasks(bool allow_start);
   bool AdvanceLNTasks(bool allow_start);
   bool AdvanceFlushTasks(bool allow_start);
+  bool AdvanceMetadataCommitTasks(uint32_t budget);
   bool HasLocalL0Work() const;
   bool HasLocalLNWork() const;
   bool HasLocalFlushWork() const;
   bool HasAssignedSealedEpochs() const;
+  bool HasForegroundDrainWork() const;
 
   const uint32_t worker_id_;
   const int core_id_;
