@@ -66,7 +66,7 @@ namespace NOF_LOG_NAMESPACE{
       _handle.impl = nullptr;
     }
     if (_prepared && _nof_client != nullptr) {
-      _nof_client->cleanup_local_io();
+      _nof_client->finish_local_io_epoch();
       _prepared = false;
     }
   }

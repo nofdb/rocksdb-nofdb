@@ -134,6 +134,7 @@ public:
   void resubmit(NoFSubOp* subop, bool qp_failed);
 
   int prepare_local_io(uint32_t max_outstanding = 0);
+  int finish_local_io_epoch();
   void cleanup_local_io();
   int submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
                                              uint64_t offset, uint32_t len,

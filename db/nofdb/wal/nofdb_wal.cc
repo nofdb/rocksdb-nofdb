@@ -381,7 +381,9 @@ Status NoFDBWAL::ResetForFreshOpenDestructive(uint64_t max_window_bytes) {
     }
   }
 
-  _nof_client->cleanup_local_io();
+  if (_nof_client->finish_local_io_epoch() != 0 && status.ok()) {
+    status = Status::IOError("NoFDB WAL fresh reset local I/O epoch not idle");
+  }
   spdk_dma_free(buffer);
 
 #ifdef NOFDB_ENABLE_DIAGNOSTICS

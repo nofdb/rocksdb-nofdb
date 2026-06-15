@@ -155,7 +155,7 @@ void NoFDBBackgroundIO::Cleanup() {
   AssertOwnerThread();
 
   if (prepared_) {
-    nof_client_.cleanup_local_io();
+    nof_client_.finish_local_io_epoch();
     prepared_ = false;
   }
 

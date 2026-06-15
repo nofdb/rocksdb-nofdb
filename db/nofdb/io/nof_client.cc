@@ -378,6 +378,19 @@ public:
 
   void mark_disconnected() { disconnected_ = true; }
 
+  int finish_epoch() {
+    if (!prepared_) {
+      return 0;
+    }
+    poll(0);
+    for (const auto& item : outstanding_ops_) {
+      if (!item.first->completed()) {
+        return -1;
+      }
+    }
+    return outstanding_ops_.empty() ? 0 : -1;
+  }
+
   void reset() { cleanup(); }
 
   ~NoFLocalIOEngine() { cleanup(); }
@@ -478,6 +491,11 @@ void NoFClient::send_subops_to_initiator(NoFOpBase* nof_op) {
 int NoFClient::prepare_local_io(uint32_t max_outstanding){
   NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
   return local_engine->prepare(max_outstanding);
+}
+
+int NoFClient::finish_local_io_epoch(){
+  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  return local_engine->finish_epoch();
 }
 
 void NoFClient::cleanup_local_io(){
