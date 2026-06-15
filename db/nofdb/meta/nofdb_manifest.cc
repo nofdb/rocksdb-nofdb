@@ -63,6 +63,17 @@ void NoFDBManifest::MarkPointerSlotValid(
   pointer_slot_valid_[normalized_slot] = true;
 }
 
+Status NoFDBManifest::ReadCurrentPointerSlot(
+    NOFLOG::NOFLogRecoveryReader* reader, uint32_t slot, void* buffer) {
+  if (reader == nullptr || buffer == nullptr) {
+    return Status::InvalidArgument("NoFDB current pointer read argument null");
+  }
+  NOFLOG::NOFLOGStatus read_status = reader->Read(
+      CurrentPointerSlotLBA(slot) * _lba_size, buffer, _lba_size,
+      NoFIOEngineSource::Metadata);
+  return FromStatus(read_status);
+}
+
 bool NoFDBManifest::PointerCheckpointRange(
     const nofdb_metadata::NoFDBCurrentPointerRecord& pointer,
     MetadataRingRange* range) const {
@@ -577,9 +588,8 @@ Status NoFDBManifest::RecoverPublishedMetadata(
     return Status::IOError("NoFDB metadata current pointer DMA allocation failed");
   }
   for (uint32_t slot = 0; slot < 2; ++slot) {
-    NOFLOG::NOFLOGStatus read_status = _log.ReadWithRecoveryReader(
-        &reader, CurrentPointerSlotLBA(slot), slot_buffer, _lba_size);
-    if (read_status != NOFLOG::NOFLOGStatus::Success) {
+    Status read_status = ReadCurrentPointerSlot(&reader, slot, slot_buffer);
+    if (!read_status.ok()) {
       continue;
     }
     nofdb_metadata::NoFDBCurrentPointerRecord pointer;
