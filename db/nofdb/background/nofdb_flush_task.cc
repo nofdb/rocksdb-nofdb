@@ -243,9 +243,12 @@ bool NoFDBFlushEpochTask::AdvanceActive(NoFDBBackgroundIO* io) {
     }
 
     case State::kWaitingWALReclaim:
-      if (reclaim_task_.Advance(io)) {
+      if (reclaim_task_.Advance(io) || reclaim_task_.done()) {
         if (!reclaim_task_.status().ok()) {
           Fail(reclaim_task_.status());
+          return true;
+        }
+        if (!reclaim_task_.done()) {
           return true;
         }
         reclaim_task_.Reset();
