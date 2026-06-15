@@ -40,7 +40,9 @@ constexpr static uint64_t flush_threshold = 4000;
 // CloudLab c6525-100g nodes expose logical CPUs 0-63. Keep core 0 for the
 // colocated SPDK target and core 1 for the initiator, then keep foreground and
 // background polling cores disjoint under the default 32-owner profile.
-constexpr static const char* core_id_str = "3 5 7 9 11 13 15 17 19 21 23 25 27 29 31 35 37 39 41 43 45 47 49 51 53 55 57 59 61 63 2 4";
+constexpr static const char* core_id_str =
+    "3 5 7 9 11 13 15 17 19 21 23 25 27 29 31 "
+    "35 37 39 41 43 45 47 49 51 53 55 57 59 61 63 2 4";
 
 /** Initiator CPU */
 // use cpu core_id = 1
@@ -136,7 +138,8 @@ constexpr static uint32_t background_polling_max_worker_count = 8;
 // Ordered core pool for background polling workers. The runtime uses the first
 // background_polling_worker_count entries and validates the list against the
 // hard maximum.
-constexpr static const char* background_polling_worker_core_id_str = "6 8 10 12 14 16 18 20";
+constexpr static const char* background_polling_worker_core_id_str =
+    "6 8 10 12 14 16 18 20";
 constexpr static bool background_polling_require_worker_affinity = true;
 constexpr static uint64_t memtable_target_size_bytes = 64 * 1024 * 1024U;
 constexpr static uint64_t batch_processing_multiplier = 1;
