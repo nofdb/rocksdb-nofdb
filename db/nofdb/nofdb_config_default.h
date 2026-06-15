@@ -133,6 +133,9 @@ constexpr static uint64_t backgroud_thread_num = 2;
 constexpr static uint32_t background_polling_worker_count = 1;
 constexpr static uint32_t background_polling_expected_max_worker_count = 3;
 constexpr static uint32_t background_polling_max_worker_count = 8;
+// Ordered core pool for background polling workers. The runtime uses the first
+// background_polling_worker_count entries and validates the list against the
+// hard maximum.
 constexpr static const char* background_polling_worker_core_id_str = "6 8 10 12 14 16 18 20";
 constexpr static bool background_polling_require_worker_affinity = true;
 constexpr static uint64_t memtable_target_size_bytes = 64 * 1024 * 1024U;

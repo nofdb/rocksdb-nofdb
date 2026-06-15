@@ -107,6 +107,7 @@ Status NoFDBBackgroundConfig::FromNoFDBConfig(
   if (!s.ok()) {
     return s;
   }
+  parsed.worker_core_ids.resize(parsed.worker_count);
 
   *config = std::move(parsed);
   return Status::OK();
@@ -127,9 +128,13 @@ Status NoFDBBackgroundConfig::Validate() const {
     return Status::InvalidArgument(
         "NoFDB background expected worker count exceeds hard maximum");
   }
-  if (worker_core_ids.size() != worker_count) {
+  if (worker_core_ids.size() < worker_count) {
     return Status::InvalidArgument(
-        "NoFDB background worker cores must match worker count");
+        "NoFDB background worker cores must cover worker count");
+  }
+  if (worker_core_ids.size() > max_worker_count) {
+    return Status::InvalidArgument(
+        "NoFDB background worker cores exceed hard maximum");
   }
   if (io_pool_capacity == 0) {
     return Status::InvalidArgument("NoFDB background I/O pool is empty");
