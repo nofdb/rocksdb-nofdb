@@ -1245,10 +1245,6 @@ if(NOFDB_PLUGIN)
     db/nofdb/tests/nofdb_background_module_test.cc)
   target_link_libraries(nofdb_background_module_test PRIVATE
     ${ROCKSDB_LIB}
-    ${THIRDPARTY_LIBS} ${SYSTEM_LIBS}
-    ${SPDK_LIBRARY_DEPENDENCIES}
-    ${BRPC_LIB}
-    ${BRPC_DYNAMIC_LIB}
     pthread dl
   )
 endif()
