@@ -51,6 +51,7 @@ class NoFDBBackgroundWorker {
   bool HasLocalL0Work() const;
   bool HasLocalLNWork() const;
   bool HasLocalFlushWork() const;
+  bool HasFlushTaskWaitingForL0Space() const;
   bool HasAssignedSealedEpochs() const;
   bool HasForegroundDrainWork() const;
 

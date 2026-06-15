@@ -135,8 +135,11 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
     progress |= AdvanceMetadataCommitTasks(4);
 
     const bool foreground_pressure = HasForegroundDrainWork();
-    if (!foreground_pressure) {
+    const bool flush_needs_l0_space = HasFlushTaskWaitingForL0Space();
+    if (!foreground_pressure || flush_needs_l0_space) {
       progress |= AdvanceL0Tasks(service_ok);
+    }
+    if (!foreground_pressure) {
       progress |= AdvanceLNTasks(service_ok);
     }
     progress |= AdvanceMetadataCommitTasks(4);
@@ -317,6 +320,15 @@ bool NoFDBBackgroundWorker::AdvanceMetadataCommitTasks(uint32_t budget) {
 bool NoFDBBackgroundWorker::HasLocalFlushWork() const {
   for (const auto& task : flush_tasks_) {
     if (task != nullptr && task->active()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool NoFDBBackgroundWorker::HasFlushTaskWaitingForL0Space() const {
+  for (const auto& task : flush_tasks_) {
+    if (task != nullptr && task->needs_l0_space_compaction()) {
       return true;
     }
   }

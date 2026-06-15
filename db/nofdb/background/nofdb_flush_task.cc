@@ -57,6 +57,11 @@ uint32_t NoFDBFlushEpochTask::owner_id() const {
                            : owner_->owner_id;
 }
 
+bool NoFDBFlushEpochTask::needs_l0_space_compaction() const {
+  return active() &&
+         (state_ == State::kWaitingL0Space || compaction_requested_for_space_);
+}
+
 bool NoFDBFlushEpochTask::TryStart(uint32_t owner_id, NoFDBBackgroundIO* io) {
   (void)io;
   if (active() || service_ == nullptr) {

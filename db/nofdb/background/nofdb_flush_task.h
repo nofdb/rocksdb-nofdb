@@ -43,6 +43,7 @@ class NoFDBFlushEpochTask {
   bool active() const { return state_ != State::kIdle; }
   bool owns_owner(uint32_t owner_id) const;
   uint32_t owner_id() const;
+  bool needs_l0_space_compaction() const;
   Status status() const { return status_; }
   void Reset();
 
