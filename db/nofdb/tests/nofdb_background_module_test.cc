@@ -476,7 +476,11 @@ class NoFDBBackgroundModuleTestHarness {
         return Status::OK();
       }
       if (NowMicros() - start > options_.timeout_seconds * 1000000ULL) {
-        return Status::TimedOut("waiting for background task completion");
+        std::ostringstream message;
+        message << "waiting for background task completion: kind="
+                << NoFDBBackgroundTaskKindName(kind)
+                << " completed=" << completed << " target=" << target;
+        return Status::TimedOut(message.str());
       }
       port::AsmVolatilePause();
     }
@@ -736,6 +740,17 @@ class NoFDBBackgroundModuleTestHarness {
           port::AsmVolatilePause();
         }
       }
+      const auto after_produce = RuntimeStats();
+      const uint64_t flush_completed =
+          after_produce.task[TaskIndex(NoFDBBackgroundTaskKind::kFlushEpoch)]
+              .completed -
+          before.task[TaskIndex(NoFDBBackgroundTaskKind::kFlushEpoch)]
+              .completed;
+      std::cout << "progress subtest=t6f depth=" << depth
+                << " produced_epochs=" << produced
+                << " flush_completed=" << flush_completed
+                << " producer_blocked_cycles=" << blocked << "\n"
+                << std::flush;
       Status s = WaitForTaskCompletion(NoFDBBackgroundTaskKind::kFlushEpoch,
                                        produced, before);
       if (!s.ok()) {

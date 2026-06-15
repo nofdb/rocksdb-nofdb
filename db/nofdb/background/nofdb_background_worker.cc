@@ -134,10 +134,11 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
     progress |= AdvanceFlushTasks(service_ok);
     progress |= AdvanceMetadataCommitTasks(4);
 
-    const bool allow_low_priority_start =
-        service_ok && !HasForegroundDrainWork();
-    progress |= AdvanceL0Tasks(allow_low_priority_start);
-    progress |= AdvanceLNTasks(allow_low_priority_start);
+    const bool foreground_pressure = HasForegroundDrainWork();
+    if (!foreground_pressure) {
+      progress |= AdvanceL0Tasks(service_ok);
+      progress |= AdvanceLNTasks(service_ok);
+    }
     progress |= AdvanceMetadataCommitTasks(4);
 
     if (!progress) {
