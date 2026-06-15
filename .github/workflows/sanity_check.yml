@@ -1,5 +1,7 @@
 name: Check buck targets and code format
-on: [push, pull_request]
+on:
+  pull_request:
+  workflow_dispatch:
 jobs:
   check:
     name: Check TARGETS file and code format
@@ -9,10 +11,6 @@ jobs:
       uses: actions/checkout@v2
       with:
         fetch-depth: 0
-
-    - name: Fetch from upstream
-      run: |
-        git remote add upstream https://github.com/facebook/rocksdb.git && git fetch upstream
 
     - name: Where am I
       run: |
@@ -35,7 +33,7 @@ jobs:
         args: https://raw.githubusercontent.com/llvm/llvm-project/main/clang/tools/clang-format/clang-format-diff.py
 
     - name: Check format
-      run: VERBOSE_CHECK=1 make check-format
+      run: FORMAT_REMOTE=origin FORMAT_UPSTREAM=origin/main VERBOSE_CHECK=1 make check-format
 
     - name: Compare buckify output
       run: make check-buck-targets
