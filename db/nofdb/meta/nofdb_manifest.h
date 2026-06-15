@@ -117,6 +117,7 @@ class NoFDBManifest : public RefCounter {
 
   uint64_t _metadata_log_min_lba;
   uint64_t _metadata_log_max_lba;
+  NoFClient* _nof_client;
   NOFLOG::NOFCircleLog _log;
   const uint64_t _min_lba;
   const uint64_t _max_lba;

@@ -35,6 +35,7 @@ NoFDBManifest::NoFDBManifest(const NOFLOG::DeviceInfo& info,
                              NoFClient* nof_client)
     : _metadata_log_min_lba(min_lba + 2),
       _metadata_log_max_lba(max_lba),
+      _nof_client(nof_client),
       _log(nof_client, info, min_lba + 2, max_lba),
       _min_lba(min_lba),
       _max_lba(max_lba),
