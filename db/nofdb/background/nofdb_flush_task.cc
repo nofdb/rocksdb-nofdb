@@ -634,7 +634,7 @@ void NoFDBFlushEpochTask::Fail(const Status& status) {
 
 void NoFDBFlushEpochTask::ReleaseIterator() {
   if (iterator_ != nullptr) {
-    delete iterator_;
+    iterator_->~InternalIterator();
     iterator_ = nullptr;
   }
 }
