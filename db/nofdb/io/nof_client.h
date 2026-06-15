@@ -135,20 +135,12 @@ public:
 
   int prepare_local_io(uint32_t max_outstanding = 0);
   void cleanup_local_io();
-  int submit_local_replicated_write(uint64_t offset, uint32_t len, void* buffer,
-                                    NoFIOHandle* handle,
-                                    NoFIOEngineSource source =
-                                        NoFIOEngineSource::Unknown);
   int submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
                                              uint64_t offset, uint32_t len,
                                              void* buffer,
                                              NoFIOHandle* handle,
                                              NoFIOEngineSource source =
                                                  NoFIOEngineSource::Unknown);
-  int submit_local_read(uint64_t offset, uint32_t len, void* buffer,
-                        NoFIOHandle* handle,
-                        NoFIOEngineSource source =
-                            NoFIOEngineSource::Unknown);
   int submit_prepared_local_read(NoFSubmitCheckOp* op, uint64_t offset,
                                  uint32_t len, void* buffer,
                                  NoFIOHandle* handle,
@@ -157,16 +149,7 @@ public:
   uint32_t poll_local_completions(uint32_t max_completions = 0);
   NoFIOCompletionStatus check_local_completion(const NoFIOHandle& handle);
   NoFIOResult wait_local_completion(NoFIOHandle* handle);
-  void reap_local_io(NoFIOHandle* handle);
   void reap_prepared_local_io(NoFIOHandle* handle);
-
-  NoFIOResult write_replicated_blocking(uint64_t offset, uint32_t len,
-                                        void* buffer,
-                                        NoFIOEngineSource source =
-                                            NoFIOEngineSource::Unknown);
-  NoFIOResult read_blocking(uint64_t offset, uint32_t len, void* buffer,
-                            NoFIOEngineSource source =
-                                NoFIOEngineSource::Unknown);
 
   void nof_subop_cb(NoFSubOp* subop, NoFSubOpRetCode rc);
 

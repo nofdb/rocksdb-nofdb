@@ -85,6 +85,7 @@ struct perf_task {
 	uint32_t		iov_offset; /* Offset in current iovec. */
 	struct iovec		md_iov;
 	TAILQ_ENTRY(perf_task)	link;
+	NoFSubmitCheckOp	nof_op;
 	NoFIOHandle		nof_handle;
 	uint64_t		submit_tsc = 0;
 	bool			in_flight = false;
@@ -339,7 +340,6 @@ submit_io(struct nof_client_worker_ctx *nofcli_ctx, int queue_depth)
 
 	struct nof_client_entry		*entry = nofcli_ctx->entry;	
 
-#ifdef NOF_SUBMIT_CHECK_CLIENT_TEST
 	entry->nofcli->poll_local_completions(g_max_completions);
 
 	for(auto task: task_vec) {
@@ -372,7 +372,7 @@ submit_io(struct nof_client_worker_ctx *nofcli_ctx, int queue_depth)
 				spdk_histogram_data_tally(nofcli_ctx->histogram, tsc_diff);
 			}
 		}
-		entry->nofcli->reap_local_io(&task->nof_handle);
+		entry->nofcli->reap_prepared_local_io(&task->nof_handle);
 		task->in_flight = false;
 	}
 
@@ -425,8 +425,9 @@ submit_io(struct nof_client_worker_ctx *nofcli_ctx, int queue_depth)
 		}
 		if (spdk_unlikely(is_read)) {
 			task->submit_tsc = spdk_get_ticks();
-			int rc = entry->nofcli->submit_local_read(
-				lba, g_io_size_bytes, task->iovs[0].iov_base, &task->nof_handle);
+			int rc = entry->nofcli->submit_prepared_local_read(
+				&task->nof_op, lba, g_io_size_bytes, task->iovs[0].iov_base,
+				&task->nof_handle, NoFIOEngineSource::User);
 			nofcli_ctx->stats.io_submitted++;
 			if (spdk_unlikely(rc != 0 && task->nof_handle.impl == nullptr)) {
 				fprintf(stderr, "nof client submit/check read submit failed\n");
@@ -441,8 +442,9 @@ submit_io(struct nof_client_worker_ctx *nofcli_ctx, int queue_depth)
 		}
 
 		task->submit_tsc = spdk_get_ticks();
-		int rc = entry->nofcli->submit_local_replicated_write(
-			lba, g_io_size_bytes, task->iovs[0].iov_base, &task->nof_handle);
+		int rc = entry->nofcli->submit_prepared_local_replicated_write(
+			&task->nof_op, lba, g_io_size_bytes, task->iovs[0].iov_base,
+			&task->nof_handle, NoFIOEngineSource::WAL);
 		nofcli_ctx->stats.io_submitted++;
 		if (spdk_unlikely(rc != 0 && task->nof_handle.impl == nullptr)) {
 			fprintf(stderr, "nof client submit/check write submit failed\n");
@@ -454,71 +456,6 @@ submit_io(struct nof_client_worker_ctx *nofcli_ctx, int queue_depth)
 		}
 		task->in_flight = task->nof_handle.impl != nullptr;
 	}
-#else
-	for(auto task: task_vec) {
-		uint64_t		offset_in_ios;
-		if(spdk_unlikely(nofcli_ctx->is_draining)){
-			break;
-		}
-		// offset is the granularity of io_size.
-		if (entry->zipf) {
-			offset_in_ios = spdk_zipf_generate(entry->zipf);
-		} else if (g_is_random) {
-			offset_in_ios = rand_r(&entry->seed) % entry->size_in_ios;
-		} else {
-			offset_in_ios = nofcli_ctx->offset_in_ios++;
-			if (nofcli_ctx->offset_in_ios == entry->size_in_ios) {
-				nofcli_ctx->offset_in_ios = 0;
-			}
-		}
-		uint64_t lba = offset_in_ios * entry->io_size_blocks * entry->block_size;
-
-		bool is_read = false;
-		if ((g_rw_percentage == 100) ||
-				(g_rw_percentage != 0 && ((rand_r(&entry->seed) % 100) < g_rw_percentage))) {
-			is_read = true;
-		}
-
-		uint64_t submit_tsc = spdk_get_ticks();
-		NoFIOResult ack = is_read ?
-			entry->nofcli->read_blocking(lba, g_io_size_bytes, task->iovs[0].iov_base) :
-			entry->nofcli->write_replicated_blocking(lba, g_io_size_bytes, task->iovs[0].iov_base);
-		uint64_t tsc_diff = spdk_get_ticks() - submit_tsc;
-		nofcli_ctx->stats.io_submitted++;
-
-		if (spdk_unlikely(ack != NoFOpAck::Succeeded)) {
-			fprintf(stderr, "nof client blocking read/write failed\n");
-			if (!g_continue_on_error) {
-				nofcli_ctx->status = 1;
-				nofcli_ctx->is_draining = true;
-				break;
-			}
-		} else {
-			nofcli_ctx->stats.io_completed++;
-			nofcli_ctx->stats.total_tsc += tsc_diff;
-			if (spdk_unlikely(nofcli_ctx->stats.min_tsc > tsc_diff)) {
-				nofcli_ctx->stats.min_tsc = tsc_diff;
-			}
-			if (spdk_unlikely(nofcli_ctx->stats.max_tsc < tsc_diff)) {
-				nofcli_ctx->stats.max_tsc = tsc_diff;
-			}
-			if (spdk_unlikely(g_latency_sw_tracking_level > 0)) {
-				spdk_histogram_data_tally(nofcli_ctx->histogram, tsc_diff);
-			}
-		}
-		if (spdk_unlikely(g_number_ios && nofcli_ctx->stats.io_submitted >= g_number_ios)) {
-			nofcli_ctx->is_draining = true;
-		}
-	}
-	if (spdk_unlikely(nofcli_ctx->is_draining)) {
-		for(auto task: task_vec){
-			spdk_dma_free(task->iovs[0].iov_base);
-			delete[] task->iovs;
-			delete task;
-		}	
-		task_vec.clear();
-	}
-#endif
 }
 
 static int
@@ -526,7 +463,7 @@ init_nof_client_worker_ctx(struct nof_client_worker_ctx *nofcli_ctx)
 {
 	TAILQ_INIT(&nofcli_ctx->queued_tasks);
 	TAILQ_INIT(&nofcli_ctx->completion_tasks);
-	if (nofcli_ctx->entry->nofcli->prepare_local_io() != 0) {
+	if (nofcli_ctx->entry->nofcli->prepare_local_io(g_queue_depth) != 0) {
 		fprintf(stderr, "nof client prepare_local_io failed\n");
 		return -1;
 	}
@@ -541,7 +478,7 @@ cleanup_nof_client_worker_ctx(struct nof_client_worker_ctx *nofcli_ctx)
 	for(auto local_io_task: nofcli_ctx->local_io_tasks){
 		if (local_io_task->in_flight) {
 			nofcli_ctx->entry->nofcli->wait_local_completion(&local_io_task->nof_handle);
-			nofcli_ctx->entry->nofcli->reap_local_io(&local_io_task->nof_handle);
+			nofcli_ctx->entry->nofcli->reap_prepared_local_io(&local_io_task->nof_handle);
 			local_io_task->in_flight = false;
 		}
 		spdk_dma_free(local_io_task->iovs[0].iov_base);

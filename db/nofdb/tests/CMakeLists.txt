@@ -42,23 +42,9 @@ target_link_libraries(nof_client_test PRIVATE
   pthread dl crypto
 )
 
-add_executable(nof_blocking_client_test
-  nof_local_io_client_test.cc
-  ${NOF_SOURCES}
-)
-
-target_link_libraries(nof_blocking_client_test PRIVATE
-  ${SPDK_LIBRARY_DEPENDENCIES}
-  pthread dl crypto
-)
-
 add_executable(nof_submit_check_client_test
   nof_local_io_client_test.cc
   ${NOF_SOURCES}
-)
-
-target_compile_definitions(nof_submit_check_client_test PRIVATE
-  NOF_SUBMIT_CHECK_CLIENT_TEST
 )
 
 target_link_libraries(nof_submit_check_client_test PRIVATE
