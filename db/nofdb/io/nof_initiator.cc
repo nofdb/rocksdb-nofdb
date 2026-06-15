@@ -55,8 +55,8 @@ void NoFInitiator::initiator_thread_process(int core_id)
 {
   prctl(PR_SET_NAME, "nof_initiator_thread", 0, 0, 0); // set thread name for monitor
 
-  // FIXME: 调试时没有这句话，
-  // polling_thread_.native_handle() 会出现段错误
+  // FUP-002: replace this startup guard with an explicit initiator lifecycle
+  // state before optimizing lower I/O thread startup.
   std::this_thread::sleep_for(std::chrono::seconds(1));
 
   // bind core
@@ -71,7 +71,7 @@ void NoFInitiator::initiator_thread_process(int core_id)
 
   uint32_t inflight = 0;
 
-  // uint32_t nof_max_completion_per_qpair = 256; // FIXME: get from config
+  // uint32_t nof_max_completion_per_qpair = 256; // FUP-002: config policy.
   while(running_) {
     // 1. poll cmd; 2. poll manager completion; 3. poll cmd
     poll_cmd_ring();

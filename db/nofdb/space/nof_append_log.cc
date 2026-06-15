@@ -28,7 +28,7 @@ NOFLOGStatus NOFAppendLog::Append(const char* data, const size_t size,
   }
 
   uint64_t write_head_before = _write_head;
-  status = DirectAppend(&_write_head, (void*)data, size, alligned);
+  status = AppendBlocking(&_write_head, (void*)data, size, alligned);
   uint64_t used_blocks = _write_head - write_head_before;
   if(lbas != nullptr){
     *lbas = used_blocks;
@@ -38,7 +38,7 @@ NOFLOGStatus NOFAppendLog::Append(const char* data, const size_t size,
 }
 
 NOFLOGStatus NOFAppendLog::Append(const NOFLogBuffer& buffer, size_t addr,
-                                  size_t size, uint64_t* lbas, bool alligned, bool add_flag) {
+                                  size_t size, uint64_t* lbas, bool alligned) {
   NOFLOGStatus status;
   if(nof_log_unlikely(!SpaceLeft(size, alligned))){
     if(lbas != nullptr){
@@ -75,7 +75,7 @@ NOFLOGStatus NOFAppendLog::AsyncAppend(const char* data, const size_t size,
   uint64_t chosed_asyc_nr = 0;
   if(!can_async){
     status = Sync();
-    status = DirectAppend(&_write_head, (void*)data, size, alligned);
+    status = AppendBlocking(&_write_head, (void*)data, size, alligned);
   }else{
     while(true){
       if(FindFreeAsycNr(chosed_asyc_nr)){

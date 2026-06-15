@@ -2,19 +2,20 @@
 #define NOFDB_VERSION_SET_H
 
 #include <atomic>
+#include <cstdint>
+#include <string>
 
 #include "db/dbformat.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/index/nofdb_version.h"
 #include "db/nofdb/index/nofdb_version_edit.h"
+#include "db/nofdb/meta/nofdb_metadata_record.h"
 #include "db/nofdb/table/nofdb_index_cache.h"
-#include "db/nofdb/table/nofdb_global_index_cache.h"
-#include "db/nofdb/table/nofdb_flatmap_cache.h"
+#include "db/nofdb/table/nofdb_sstable_index_cache.h"
 
 #include "db/nofdb/meta/nofdb_manifest.h"
 #include "db/nofdb/ref_counter.h"
 #include "db/nofdb/table/nofdb_sstable_manager.h"
-#include "db/nofdb/table/nofdb_table_cache.h"
 #include "db/nofdb/meta/nofdb_metadata.h"
 #include "db/nofdb/wal/nofdb_wal_spinlock.h"
 #include "port/port.h"
@@ -22,6 +23,43 @@
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
+class NoFDBBackgroundIO;
+class NoFDBCompactionPlan;
+class NoFDBFlushEpochTask;
+class NoFDBL0CompactionTask;
+class NoFDBL0ReclaimTask;
+class NoFDBLNCompactionTask;
+class NoFDBLNReclaimTask;
+
+enum class NoFDBVersionSetAsyncCommitState : uint8_t {
+  kFree = 0,
+  kWaitMetadataRecord,
+  kWaitCurrentPointer,
+  kDone,
+  kFailed,
+};
+
+enum class NoFDBMetadataCommitRecordKind : uint8_t {
+  kDelta = 0,
+  kCheckpoint,
+};
+
+struct NoFDBVersionSetAsyncCommitContext {
+  NoFDBVersionSetAsyncCommitState state =
+      NoFDBVersionSetAsyncCommitState::kFree;
+  NoFDBMetadataCommitRecordKind record_kind =
+      NoFDBMetadataCommitRecordKind::kDelta;
+  NoFDBVersionEdit* edit = nullptr;
+  SpinLock* version_ref_lock = nullptr;
+  NoFDBVersion* version = nullptr;
+  std::string metadata_record;
+  uint64_t pending_metadata_epoch = 0;
+  NoFDBManifestAsyncCommitContext manifest_io;
+  Status status;
+
+  void Reset();
+};
+
 /**
  * @brief Manages the current index and its information; and allows swapping to
  * a new index.
@@ -32,15 +70,28 @@ class NoFDBVersionSet {
   NoFDBVersionSet(const InternalKeyComparator& icmp,
                 NoFDBSSTableManager* sst_mgr, NoFDBManifest* manifest,
                 const uint64_t lba_size,
-                NoFDBTableCache* table_cache, Env* env, NoFDBIndexCache* index_cache, NoFDBGlobalIndexCache* global_index_cache, NoFDBFlatMapCache* flatmap_cache);
+                NoFDBSSTableIndexCache* sstable_index_cache,
+                NoFDBIndexCache* index_cache);
   NoFDBVersionSet(const NoFDBVersionSet&) = delete;
   NoFDBVersionSet& operator=(const NoFDBVersionSet&) = delete;
   ~NoFDBVersionSet();
 
-  Status WriteSnapshot(std::string* snapshot_dst, NoFDBVersion* version);
-  Status LogAndApply(NoFDBVersionEdit* edit, SpinLock* lock_imm_and_version_ref);
+  Status StartAsyncMetadataCommit(NoFDBVersionEdit* edit,
+                                  SpinLock* lock_imm_and_version_ref,
+                                  NoFDBBackgroundIO* io,
+                                  NoFDBVersionSetAsyncCommitContext* ctx);
+  Status PollAsyncMetadataCommit(NoFDBBackgroundIO* io,
+                                 NoFDBVersionSetAsyncCommitContext* ctx,
+                                 bool* done);
   void RecalculateScore();
   Status RemoveObsoleteZones(NoFDBVersionEdit* edit);
+  Status InitializeFreshMetadata(
+      const NoFDBWALRecoveredState* owner_wal_state = nullptr);
+  Status RecoverReadOnly(
+      const nofdb_metadata::NoFDBMetadataRecoveredState& state);
+  const NoFDBWALRecoveredState& recovered_wal_state() const {
+    return recovered_wal_state_;
+  }
 
   Status RemoveObsoleteZonesBySSNumber(const uint64_t ss_number);
   Status RemoveIndexCacheBySSNumber(const uint64_t ss_number);
@@ -48,8 +99,6 @@ class NoFDBVersionSet {
   void GetLiveZones(const uint8_t level, std::set<uint64_t>& live);
   void GetSaveDeleteRange(const uint8_t level,
                           std::pair<uint64_t, uint64_t>* range);
-  Status ReclaimStaleSSTablesL0(port::Mutex* mutex_, port::CondVar* cond, SpinLock* lock_imm_and_version_ref);
-  Status ReclaimStaleSSTablesLN(port::Mutex* mutex_, port::CondVar* cond, SpinLock* lock_imm_and_version_ref);
 
   inline NoFDBVersion* current() const { return current_; }
   inline uint64_t LastSequence() const {
@@ -122,6 +171,7 @@ class NoFDBVersionSet {
                  InternalKey* smallest, InternalKey* largest);
   void SetupOtherInputs(NoFDBCompaction* c, uint64_t max_lba_c);
   bool OnlyNeedDeletes(uint8_t level);
+  Status PickCompactionPlan(uint8_t level, NoFDBCompactionPlan* plan);
   NoFDBCompaction* PickCompaction(uint8_t level, const std::array<std::vector<SSMetaData*>, 1 + NoFDBConfig::backgroud_thread_num>& meta_compations, int number);
   // ONLY call on startup or recovery, this is not thread safe and drops current
   // data.
@@ -134,11 +184,27 @@ class NoFDBVersionSet {
   friend class NoFDBVersion;
   friend class NoFDBCompaction;
   friend class NoFDBImpl;
+  friend class NoFDBFlushEpochTask;
+  friend class NoFDBL0CompactionTask;
+  friend class NoFDBL0ReclaimTask;
+  friend class NoFDBLNCompactionTask;
+  friend class NoFDBLNReclaimTask;
 
   void AppendVersion(NoFDBVersion* v);
-  Status CommitVersion(NoFDBVersion* v, NoFDBSSTableManager* man);
-  Status DecodeFrom(const Slice& input, NoFDBVersionEdit* edit);
-
+  Status BuildMetadataCheckpointRecord(
+      NoFDBVersion* v, uint64_t metadata_epoch,
+      const NoFDBWALRecoveredState* owner_wal_state, std::string* record);
+  Status BuildMetadataDeltaRecord(NoFDBVersionEdit* edit,
+                                  uint64_t previous_epoch,
+                                  uint64_t metadata_epoch,
+                                  std::string* record);
+  Status DecodeMetadataBodyToEdit(const Slice& body, bool checkpoint_body,
+                                  NoFDBVersionEdit* edit,
+                                  SequenceNumber* last_sequence,
+                                  uint64_t* next_ss_number,
+                                  uint64_t* next_l0_ss_number,
+                                  uint64_t owner_state_epoch,
+                                  NoFDBWALRecoveredState* owner_wal_state);
   NoFDBVersion dummy_versions_;
   NoFDBVersion* current_;
   const InternalKeyComparator icmp_;
@@ -149,11 +215,10 @@ class NoFDBVersionSet {
   std::atomic<uint64_t> ss_number_;
   std::atomic<uint64_t> ss_number_l0_;
   bool logged_;
-  NoFDBTableCache* table_cache_;
+  NoFDBSSTableIndexCache* _sstable_index_cache;
   NoFDBIndexCache* _index_cache;
-  NoFDBGlobalIndexCache* _global_index_cache;
-  NoFDBFlatMapCache* _flatmap_cache;
-  Env* env_;
+  NoFDBWALRecoveredState recovered_wal_state_;
+  uint64_t metadata_delta_count_since_checkpoint_ = 0;
 
   // Per-level key at which the next compaction at that level should start.
   // Either an empty string, or a valid InternalKey.
@@ -189,6 +254,7 @@ class NoFDBVersionSet::Builder {
     std::set<uint64_t> deleted_ss;
     ZoneSet* added_ss;
     std::vector<SSMetaData*> deleted_ss_pers;
+    std::set<uint64_t> removed_deleted_ss;
   };
 
   std::pair<uint64_t, uint64_t> ss_deleted_range_;

@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <string>
 #include <string.h>
-#include <unistd.h>
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/io/nof_op.h"
@@ -22,6 +21,25 @@ namespace ROCKSDB_NAMESPACE {
 
 namespace NOF_LOG_NAMESPACE{
 
+class NOFLogRecoveryReader {
+public:
+  explicit NOFLogRecoveryReader(NoFClient* nof_client);
+  NOFLogRecoveryReader(const NOFLogRecoveryReader&) = delete;
+  NOFLogRecoveryReader& operator=(const NOFLogRecoveryReader&) = delete;
+  ~NOFLogRecoveryReader();
+
+  NOFLOGStatus Prepare(uint32_t max_outstanding = 1);
+  NOFLOGStatus Read(uint64_t byte_offset, void* buffer, uint64_t size,
+                    NoFIOEngineSource source = NoFIOEngineSource::WAL);
+  void Cleanup();
+
+private:
+  NoFClient* _nof_client;
+  NoFSubmitCheckOp _op;
+  NoFIOHandle _handle;
+  bool _prepared;
+};
+
 class NOFLog{
 public:
   NOFLog(NoFClient* nof_client, const DeviceInfo& info, const uint64_t min_lba, 
@@ -35,7 +53,7 @@ public:
   virtual NOFLOGStatus Append(const char *data, const size_t size,
                            uint64_t *lbas = nullptr, bool alligned = true) = 0;
   virtual NOFLOGStatus Append(const NOFLogBuffer& buffer, size_t addr, size_t size,
-                           uint64_t *lbas = nullptr, bool alligned = true, bool add_flag = false) = 0;
+                           uint64_t *lbas = nullptr, bool alligned = true) = 0;
   virtual NOFLOGStatus Read(uint64_t lba, char *data, uint64_t size,
                          bool alligned = true) = 0;
   virtual NOFLOGStatus Read(uint64_t lba, NOFLogBuffer* buffer, size_t addr,
@@ -52,7 +70,7 @@ public:
 
   virtual uint8_t GetNumberOfReaders() const = 0;
   
-  NOFLOGStatus DirectAppend(uint64_t *lba, void* buffer,
+  NOFLOGStatus AppendBlocking(uint64_t *lba, void* buffer,
                                    const uint64_t size, bool alligned);
   NOFLOGStatus WriteToSPDKDirect(uint64_t *lba, void *buffer, uint64_t size, bool is_sync = true);
   
@@ -65,8 +83,10 @@ public:
 
   NOFLOGStatus FlushBuffer(uint64_t* lba, const NOFLogBuffer& buffer, uint64_t addr, uint64_t size, bool alligned, bool is_sync = true);
 
+  NOFLOGStatus ReadWithRecoveryReader(NOFLogRecoveryReader* reader,
+                                      uint64_t lba, void* buffer,
+                                      uint64_t size);
   NOFLOGStatus DirectRead(const uint64_t lba, void* buffer, const uint64_t size, bool alligned);
-  NOFLOGStatus ReadFromSPDKDirect(uint64_t lba, void* buffer, uint64_t size);
   NOFLOGStatus ReadToBuffer(uint64_t lba, NOFLogBuffer* buffer, uint64_t addr, uint64_t size, bool alligned);
 
   size_t AllignSize(const size_t size, bool alligned = false){

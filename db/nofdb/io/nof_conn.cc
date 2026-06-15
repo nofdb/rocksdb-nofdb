@@ -376,7 +376,7 @@ void NoFConnManager::shutdown()
       connection_set_failed(conn);
     } else if (conn->is_connecting()) {
       std::cerr << "shutdown when connecting node " << static_cast<unsigned int>(conn->node_id_) << std::endl;
-      // FIXME: The connection in the process of being established needs to be released
+      // FUP-002: define lower I/O connection cleanup for in-progress connects.
     }
     delete conn;
   }

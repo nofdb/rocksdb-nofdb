@@ -1,8 +1,6 @@
 #include "db/nofdb/table/nofdb_sstable_reader.h"
 
-#include "db/nofdb/table/nofdb_sstable.h"
-#include "db/nofdb/table/nofdb_l0_sstable.h"
-#include "db/nofdb/table/nofdb_ln_sstable.h"
+#include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace NoFDBEncoding {
@@ -26,16 +24,6 @@ const char* DecodeEncodedEntry(const char* p, const char* limit,
     return nullptr;
   }
   return p;
-}
-
-void ParseNextNonEncoded(char** src, Slice* key, Slice* value) {
-  uint32_t keysize, valuesize;
-  *src = (char*)GetVarint32Ptr(*src, *src + 5, &keysize);
-  *src = (char*)GetVarint32Ptr(*src, *src + 5, &valuesize);
-  *key = Slice(*src, keysize);
-  *src += keysize;
-  *value = Slice(*src, valuesize);
-  *src += valuesize;
 }
 
 }  // namespace NoFDBEncoding

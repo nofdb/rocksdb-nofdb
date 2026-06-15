@@ -8,12 +8,6 @@ class NoFSubOp;
 
 #define NOF_OP_QUEUE_SIZE 8192
 
-struct NoFIORequest{
-  uint64_t offset;
-  uint32_t len;
-  void* buffer;
-  NoFIOEngineSource source = NoFIOEngineSource::Unknown;
-};
 using NoFIOResult = NoFOpAck;
 
 enum class NoFIOCompletionStatus {
@@ -103,7 +97,7 @@ public:
                                                      source);
     nof_subop_vec nof_subops;
     for (node_id_t node_id: node_ids_) {
-#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+#ifdef NOFDB_LOCAL_PROCESS_PROFILE
       nof_subops.emplace_back(this, node_id, nof_op, false,
                               NoFSubOpRetryPolicy::NoRetry);
 #else
@@ -125,11 +119,11 @@ public:
                                                      std::forward<callback_t>(cb_fn), std::forward<ctx_t>(cb_ctx),
                                                      source);
     nof_subop_vec nof_subops;
-#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+#ifdef NOFDB_LOCAL_PROCESS_PROFILE
     nof_subops.emplace_back(this, whoami_, nof_op, false,
-                            NoFSubOpRetryPolicy::NoRetry); // TODO: Load Balance
+                            NoFSubOpRetryPolicy::NoRetry); // FUP-001: target selection.
 #else
-    nof_subops.emplace_back(this, whoami_, nof_op); // TODO: Load Balance
+    nof_subops.emplace_back(this, whoami_, nof_op); // FUP-001: target selection.
 #endif
     nof_op->set_subops(std::move(nof_subops));
     NoFIOEngineRecordSubmit(source, NoFOpCode::Read, len);
@@ -139,11 +133,7 @@ public:
 
   void resubmit(NoFSubOp* subop, bool qp_failed);
 
-  int submit_local_replicated_write_batch(const std::vector<NoFIORequest>& batch_ios);
-  int submit_local_read_batch(const std::vector<NoFIORequest>& batch_ios);
-  int wait_local_batch();
-
-  int prepare_local_io();
+  int prepare_local_io(uint32_t max_outstanding = 0);
   void cleanup_local_io();
   int submit_local_replicated_write(uint64_t offset, uint32_t len, void* buffer,
                                     NoFIOHandle* handle,

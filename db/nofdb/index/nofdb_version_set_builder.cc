@@ -42,7 +42,7 @@ NoFDBVersionSet::Builder::~Builder() {
 
 // Apply all of the edits in *edit to the current state.
 void NoFDBVersionSet::Builder::Apply(const NoFDBVersionEdit* edit) {
-  // TODO: Update compaction pointers more cleanly
+  // S16-D02: compaction pointer handling belongs in the planner cleanup.
   for (size_t i = 0; i < edit->compact_pointers_.size(); i++) {
     const uint8_t level = edit->compact_pointers_[i].first;
     vset_->compact_pointer_[level] =
@@ -59,6 +59,13 @@ void NoFDBVersionSet::Builder::Apply(const NoFDBVersionEdit* edit) {
   // Deleted range
   if (edit->has_deleted_range_) {
     ss_deleted_range_ = edit->deleted_range_;
+  }
+
+  // Remove stale deleted zone records after physical reclaim.
+  for (const auto& removed_deleted : edit->removed_deleted_ss_) {
+    const uint8_t level = removed_deleted.first;
+    const uint64_t number = removed_deleted.second;
+    levels_[level].removed_deleted_ss.insert(number);
   }
 
   // Add deleted zone regions
@@ -132,10 +139,12 @@ void NoFDBVersionSet::Builder::SaveTo(NoFDBVersion* v) {
     //   }
     // }
 
-    // TODO: improve, this is not clean and a design smell
+    // S16-D02: deleted-zone persistence remains part of planner cleanup.
     // Add deleted files to level
     for (auto d : base_->ss_d_[level]) {
-      v->ss_d_[level].push_back(d);
+      if (levels_[level].removed_deleted_ss.count(d->version_no) == 0) {
+        v->ss_d_[level].push_back(d);
+      }
     }
     for (auto d : levels_[level].deleted_ss_pers) {
       v->ss_d_[level].push_back(d);

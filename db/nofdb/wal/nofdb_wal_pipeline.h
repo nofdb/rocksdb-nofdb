@@ -28,19 +28,10 @@ public:
   NoFDBWALPipelineState(const NoFDBWALPipelineState&) = delete;
   NoFDBWALPipelineState& operator=(const NoFDBWALPipelineState&) = delete;
 
-  Status Submit(NoFDBWAL* wal, const Slice& data, uint64_t thread_id,
-                uint64_t sequence_nr, uint32_t wal_version,
-                NoFDBWALAppendTicket* public_ticket);
-  Status SubmitPut(NoFDBWAL* wal, const Slice& key, const Slice& value,
-                   uint64_t thread_id, uint64_t sequence_nr,
-                   uint32_t wal_version,
-                   NoFDBWALAppendTicket* public_ticket);
-  Status SubmitPutBatch(NoFDBWAL* wal, const NoFDBPutRecord* records,
-                        uint32_t record_count, uint64_t thread_id,
-                        uint32_t wal_version,
-                        NoFDBWALAppendTicket* public_ticket);
+  Status SubmitOpBatch(NoFDBWAL* wal, const NoFDBPutRecord* records,
+                       uint32_t record_count, uint64_t thread_id,
+                       NoFDBWALAppendTicket* public_ticket);
   Status Check(NoFDBWALAppendTicket* public_ticket, bool* durable);
-  Status Wait(NoFDBWALAppendTicket* public_ticket);
   void Reap(NoFDBWALAppendTicket* public_ticket);
   uint32_t Poll(uint64_t thread_id, uint32_t budget);
 
@@ -76,6 +67,8 @@ private:
     uint32_t pool_index = 0;
     uint64_t thread_id = 0;
     uint64_t sequence_nr = 0;
+    uint64_t wal_generation = 0;
+    uint64_t record_index = 0;
     uint64_t reserved_offset = 0;
     uint64_t logical_len = 0;
     uint64_t aligned_len = 0;
@@ -109,17 +102,13 @@ private:
   Status ValidateThreadOwner(ThreadState* state);
   Slot* AcquireSlot(ThreadState* state);
   Ticket* AcquireTicket(ThreadState* state);
-  Status SubmitRecord(NoFDBWAL* wal, const Slice* data, const Slice* key,
-                      const Slice* value, const NoFDBPutRecord* records,
+  Status SubmitRecord(NoFDBWAL* wal, const NoFDBPutRecord* records,
                       uint32_t record_count, uint64_t thread_id,
-                      uint64_t sequence_nr, uint32_t wal_version,
+                      uint64_t sequence_nr,
                       NoFDBWALAppendTicket* public_ticket);
-  Status EncodeRecord(Slot* slot, const Slice& data, uint64_t sequence_nr,
-                      uint32_t wal_version);
-  Status EncodePutRecord(Slot* slot, const Slice& key, const Slice& value,
-                         uint64_t sequence_nr, uint32_t wal_version);
-  Status EncodePutBatchRecord(Slot* slot, const NoFDBPutRecord* records,
-                              uint32_t record_count, uint32_t wal_version);
+  Status EncodeOpBatchRecord(Slot* slot, const NoFDBPutRecord* records,
+                             uint32_t record_count, uint64_t wal_generation,
+                             uint64_t record_index);
   uint64_t Align(uint64_t size) const;
   bool IsReadyToAck(const Ticket* ticket) const;
   void ReleaseTicket(Ticket* ticket);

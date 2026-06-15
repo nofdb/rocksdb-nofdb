@@ -20,8 +20,10 @@ class NoFDBVersionEdit;
 class NoFDBVersion;
 class NoFDBVersionSet;
 class NoFDBCompaction;
-
-enum class NoFDBCommitTag : uint32_t { kEdit = 1, kSSManager = 2, kClosing = 3 };
+class NoFDBL0CompactionTask;
+class NoFDBL0ReclaimTask;
+class NoFDBLNCompactionTask;
+class NoFDBLNReclaimTask;
 
 enum class NoFDBVersionTag : uint32_t {
   kComparator = 1,
@@ -43,29 +45,25 @@ enum class NoFDBVersionTag : uint32_t {
 class NoFDBVersion : public RefCounter {
  public:
   void Clear();
-  Status Get(const ReadOptions& options, const LookupKey& key,
-             std::string* value);
   Status BuildPointReadPlan(const ReadOptions& options, const LookupKey& key,
                             NoFDBReadPlan* plan);
+  bool IsSSTableLive(uint8_t level, uint64_t ss_number) const;
   void GetOverlappingInputs(uint8_t level, const InternalKey* begin,
                             const InternalKey* end,
                             std::vector<SSMetaData*>* inputs);
-  static Iterator* GetLNIterator(void* arg, const Slice& file_value,
-                                 const Comparator* cmp);
-  void GetIterator(const ReadOptions& options, std::vector<Iterator*>& sst_iters, const LookupKey& lkey);
   inline uint8_t CompactionLevel() const { return compaction_level_; }
 
  private:
   friend class NoFDBVersionSet;
-  friend class NoFDBCompaction;
+  friend class NoFDBL0CompactionTask;
+  friend class NoFDBL0ReclaimTask;
+  friend class NoFDBLNCompactionTask;
+  friend class NoFDBLNReclaimTask;
 
   // Managed by friend classes (NoFDBVersionSet)
   NoFDBVersion();
   explicit NoFDBVersion(NoFDBVersionSet* vset);
   ~NoFDBVersion();
-
-  // FIXME: Do not use this function! It is broken and will not be maintained
-  // void AddIterators(const ReadOptions& options, std::vector<Iterator*>* iters);
 
   // Version specific
   std::array<std::vector<SSMetaData*>, NoFDBConfig::level_count> ss_;

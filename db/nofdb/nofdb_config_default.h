@@ -45,11 +45,13 @@ constexpr static int initiator_core_id = 1;
 constexpr static uint8_t aux_initiator_num = 0;
 constexpr static uint8_t aux_initiator_core_ids[aux_initiator_num]{};
 
-// Kept for compatibility; the initiator foreground path currently busy-polls.
+// The initiator foreground path currently busy-polls.
 constexpr static bool initiator_polling_sleep = false;
 
 constexpr static const int shm_id = 100; // 用于 spdk 多进程, 这里需要和本地 nvmf_tgt 配置同一个 id
-constexpr static int spdk_env_mem_size_mb = 1024;
+// SPDK/DPDK hugepage memory budget in MiB. This is the memory pool used by
+// SPDK DMA allocations such as spdk_dma_zmalloc(), not the process heap.
+constexpr static int spdk_env_mem_size_mb = 32768;
 constexpr static uint32_t nof_nvme_io_queue_size = 1024;
 constexpr static uint32_t nof_nvme_io_queue_requests = 1024;
 
@@ -68,51 +70,46 @@ constexpr static const char* rpc_server_addrs = "0,trtype:rdma adrfam:IPv4 tradd
 // constexpr static const char* server_addrs = "2,trtype:rdma adrfam:IPv4 traddr:10.10.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
 
 constexpr static const uint64_t node_num = 3;
+constexpr static uint64_t wal_block_size = 4096;
 
-/** Amount of zones to reserve for metadata */
-constexpr static size_t manifest_blocks = 2048; 
+/** Disk space reserved for NoFDB metadata current pointers and ring log. */
+constexpr static uint64_t metadata_reserved_bytes =
+    2ULL * 1024 * 1024 * 1024;
+constexpr static uint64_t metadata_reserved_blocks =
+    metadata_reserved_bytes / wal_block_size;
+/** Maximum size of one encoded metadata checkpoint/delta I/O buffer. */
+constexpr static uint64_t metadata_record_dma_buffer_size =
+    16ULL * 1024 * 1024;
+constexpr static uint64_t metadata_checkpoint_delta_interval = 256;
+constexpr static uint64_t metadata_max_delta_record_budget_bytes =
+    1ULL * 1024 * 1024;
 
 // WAL options
 /** Amount of blocks for each WAL */
-#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+#ifdef NOFDB_LOCAL_PROCESS_PROFILE
 constexpr static size_t blocks_foreach_wal = 1048576U;
 #else
 constexpr static size_t blocks_foreach_wal = 196608U;
 #endif
 /** Amount of WALs on one zone region */
-#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+#ifdef NOFDB_LOCAL_PROCESS_PROFILE
 constexpr static size_t wal_count = 11;
 #else
 constexpr static size_t wal_count = 3;
 #endif
 /** Amount of blocks of each concurrency */
 constexpr static size_t  wal_manager_count = wal_count;
-/** If writes are allowed to be buffered when written to the WAL.
-    Increases performance at the cost of persistence. */
-#ifdef NOFDB_DIRECT_SINGLE_PROCESS
-constexpr static bool wal_allow_buffering = false;
-#else
-constexpr static bool wal_allow_buffering = true; 
-#endif
-/** Amount of pages that can be buffered. 
-    Increasing this will make the system less reliable. */
-#ifdef NOFDB_DIRECT_SINGLE_PROCESS
-constexpr static uint64_t wal_buffered_pages = 0;
-#else
-constexpr static uint64_t wal_buffered_pages = 4; //deprecated
-#endif
-constexpr static uint64_t wal_buffers_log_num = 100;
 /** Outstanding queue depth for each WAL. */
 constexpr static uint8_t wal_iodepth = 4;
-/** Direct foreground WAL pipeline profile for single-process NoFDB. */
-#ifdef NOFDB_DIRECT_SINGLE_PROCESS
-constexpr static bool wal_direct_foreground_batch = true;
+/** Foreground WAL pipeline profile for local-process NoFDB evaluation. */
+#ifdef NOFDB_LOCAL_PROCESS_PROFILE
+constexpr static bool wal_foreground_pipeline_enabled = true;
 #else
-constexpr static bool wal_direct_foreground_batch = false;
+constexpr static bool wal_foreground_pipeline_enabled = false;
 #endif
-constexpr static uint32_t wal_direct_pipeline_slot_count = 8;
-constexpr static uint64_t wal_direct_pipeline_slot_size = 128 * 1024;
-constexpr static uint32_t wal_direct_pipeline_poll_budget = 0;
+constexpr static uint32_t wal_foreground_pipeline_slot_count = 8;
+constexpr static uint64_t wal_foreground_pipeline_slot_size = 128 * 1024;
+constexpr static uint32_t wal_foreground_pipeline_poll_budget = 0;
 constexpr static uint64_t foreground_sequence_block_size = 1024;
 constexpr static uint64_t foreground_max_immutable_memtable_epochs = 4;
 constexpr static uint64_t foreground_max_wal_epochs_per_memtable = 8;
@@ -120,7 +117,7 @@ constexpr static uint64_t foreground_queue_capacity = 4096;
 constexpr static uint32_t foreground_queue_batch_max_records = 16;
 constexpr static uint64_t foreground_queue_batch_max_bytes = 64 * 1024;
 constexpr static uint32_t foreground_queue_max_outstanding_batches =
-    wal_direct_pipeline_slot_count;
+    wal_foreground_pipeline_slot_count;
 
 constexpr static bool print_breakdown_recover_time = false;
 
@@ -130,28 +127,27 @@ constexpr static bool wal_preserve_dma = true;
 constexpr static uint64_t nofdb_thread_num = 32;//max_thread_num
 constexpr static uint64_t multiplier_for_single_transmission_data_size = 2048;
 constexpr static uint64_t backgroud_thread_num = 2;
-constexpr static uint64_t max_write_buffer_size = 64 * 1024 * 1024U;
+constexpr static uint32_t background_polling_worker_count = 1;
+constexpr static uint32_t background_polling_expected_max_worker_count = 3;
+constexpr static uint32_t background_polling_max_worker_count = 8;
+constexpr static const char* background_polling_worker_core_id_str = "71";
+constexpr static bool background_polling_require_worker_affinity = true;
+constexpr static uint64_t memtable_target_size_bytes = 64 * 1024 * 1024U;
 constexpr static uint64_t batch_processing_multiplier = 1;
 constexpr static uint64_t cache_weight = 1024;
-constexpr static uint64_t wal_block_size = 4096;
-constexpr static bool use_index_cache = true;
-constexpr static uint64_t index_cache_weight = 20480;
-constexpr static bool insert_cache_while_create_new_sstable = true;
-constexpr static bool use_global_index_cache = false;
-constexpr static uint64_t init_global_index_cache_size = 150000000;
-constexpr static uint64_t use_flatmap_cache = true;
-constexpr static uint64_t flatmap_num = 16;
-constexpr static uint64_t init_flatmap_l1_cache_size = 10000000;
-constexpr static uint64_t init_flatmap_l2_cache_size = 10;
+constexpr static uint64_t sstable_index_cache_weight = 20480;
+// Global key -> value-location cache is disabled by default. It only skips
+// in-memory SSTable candidate traversal, while adding high maintenance cost
+// during flush/compaction/reclaim. Keep it as an explicit experimental knob.
+constexpr static bool enable_global_index_cache = false;
+constexpr static uint64_t index_cache_shard_count = 16;
+constexpr static uint64_t index_cache_l1_capacity = 10000000;
+constexpr static uint64_t index_cache_l2_capacity = 10;
 #ifdef NOFDB_CALCULATE_WRITE_AMPLIFICATION
 constexpr static bool calculate_write_amplification = true;
 #else
 constexpr static bool calculate_write_amplification = false;
 #endif
-constexpr static bool use_hotpoint_cache = false;
-constexpr static uint64_t hotpoint_cache_l1_size = 1000;
-constexpr static uint64_t hotpoint_cache_l2_size = 100;
-
 /** SSTable Configs */
 // config with annotation 'modify' needs customization when doing experiments
 /** modify: LBA Space for SSTables */
@@ -160,7 +156,7 @@ constexpr static uint64_t lba_space_end = 1470000000U;
 constexpr static uint64_t lba_capacity = 490000000U;
 // constexpr static uint64_t lba_capacity = 838860800U;
 // Foreground Memtable striping is intentionally not tied to
-// NOFDB_DIRECT_SINGLE_PROCESS. By default all foreground writers use one stripe.
+// NOFDB_LOCAL_PROCESS_PROFILE. By default all foreground writers use one stripe.
 // Defining NOFDB_FOREGROUND_STRIPES_MATCH_THREADS expands the fixed stripe
 // layout to one stripe per configured NoFDB foreground thread.
 #ifdef NOFDB_FOREGROUND_STRIPES_MATCH_THREADS
@@ -171,7 +167,9 @@ constexpr static uint8_t lower_concurrency =
 #else
 constexpr static uint8_t lower_concurrency = 1;
 #endif
-constexpr static uint64_t lba_space_start = manifest_blocks + (blocks_foreach_wal * wal_count) * lower_concurrency;
+constexpr static uint64_t lba_space_start =
+    metadata_reserved_blocks +
+    (blocks_foreach_wal * wal_count) * lower_concurrency;
 /** modify: Amount of concurrent L0 SSTable. Increases parallelism */
 /** modify: Amount of LSM-tree levels L0 up to LN */
 constexpr static uint8_t level_count = 4; 
@@ -232,18 +230,43 @@ constexpr static double ss_compact_modifier[level_count]{
     LN tables reserve entire zones, 
     therefore, set to a multitude of approximately n zones */
 constexpr static uint64_t max_bytes_sstable_ln = level_sstable_max_size_in_bytes[level_count - 1];
+constexpr static uint32_t background_total_io_qd = 64;
+constexpr static uint32_t background_flush_io_qd = 16;
+constexpr static uint32_t background_compaction_read_io_qd = 16;
+constexpr static uint32_t background_compaction_write_io_qd = 16;
+constexpr static uint32_t background_metadata_io_qd = 2;
+constexpr static uint32_t background_flush_task_concurrency_per_worker = 2;
+constexpr static uint32_t background_compaction_task_concurrency_per_worker = 3;
+constexpr static uint32_t background_flush_dma_buffers_per_task = 1;
+constexpr static uint32_t background_compaction_read_dma_buffers_per_task = 2;
+constexpr static uint32_t background_compaction_write_dma_buffers_per_task = 1;
+constexpr static uint64_t background_compaction_stream_window_bytes =
+    2 * 1024 * 1024;
+constexpr static uint64_t background_wal_reset_window_bytes =
+    background_compaction_stream_window_bytes;
+constexpr static uint32_t background_compaction_stream_buffers_per_input = 2;
+constexpr static uint64_t background_compaction_stream_spill_bytes =
+    2 * 1024 * 1024;
+constexpr static uint64_t background_metadata_dma_buffer_size =
+    metadata_record_dma_buffer_size;
+constexpr static uint64_t background_dma_pool_min_bytes_per_worker =
+    2ULL * 1024 * 1024 * 1024;
+constexpr static uint32_t background_io_pool_capacity = background_total_io_qd;
+constexpr static uint64_t background_read_window_dma_buffer_size =
+    background_compaction_stream_window_bytes >
+            background_metadata_dma_buffer_size
+        ? background_compaction_stream_window_bytes
+        : background_metadata_dma_buffer_size;
+constexpr static uint64_t background_output_sstable_dma_buffer_size =
+    max_bytes_sstable_ln;
+constexpr static uint32_t background_read_window_dma_buffer_count = 128;
+constexpr static uint32_t background_output_sstable_dma_buffer_count = 16;
+constexpr static uint64_t background_io_dma_buffer_alignment = wal_block_size;
+constexpr static uint32_t background_task_pool_capacity = 128;
+// Per-worker metadata commit inbox capacity into background worker 0.
+constexpr static uint32_t background_commit_queue_capacity = 32;
 /** modify: Maximum amount of LBAS that can be considered for L0 to LN compaction. Prevents OOM. */
 constexpr static uint64_t max_lbas_compaction_l0 = level_sstable_max_size_in_bytes[0] * level_sstable_max_count[0]; 
-
-// Flushes
- /** Allows deferring SSTable writes during flushes to a separate thread. 
-     This can allow flushing to continue without waiting on writes to finish.*/
-// MODIFIED: true -> false, for testing
-constexpr static bool flushes_allow_deferring_writes = false;
-/** How many SSTables can be deferred at most. 
-    Setting this too high can cause OOM. */
-// MODIFIED: 4 -> 0
-constexpr static uint8_t flushing_maximum_deferred_writes = 0;
 
 // Compaction
 /** If LN tables can be prefetched during compaction. 
@@ -252,14 +275,6 @@ constexpr static bool compaction_allow_prefetching = true;
 /** How many SSTables can be prefetched at most.
     Setting this too high can cause OOM. */
 constexpr static uint8_t compaction_maximum_prefetches = 100;
-/** Allows deferring SSTable writes during compaction to a separate thread. 
-    This can allow compaction to continue without waiting on writes to finish. */
-// MODIFIED: true -> false
-constexpr static bool compaction_allow_deferring_writes = false;
-/** How many SSTables can be deferred at most.
-    Setting this too high can cause OOM. */
-// MODIFIED: 6 -> 0
-constexpr static uint8_t compaction_maximum_deferred_writes = 0; 
 /** Maximum number of tables that are allowed to overlap with grandparent */
 constexpr static uint64_t compaction_max_grandparents_overlapping_tables = 10;
 
@@ -268,9 +283,7 @@ constexpr static NoFDBLogLevel default_log_level = NoFDBLogLevel::NOFDB_PERF_LEV
 /** Maximum amount of channels that can be live. 
     Used to ensure that there is no channel leak. */
 constexpr static size_t max_channels = 0x100; 
-/** If RLE should be used for SSTables. */
-constexpr static bool use_sstable_encoding = true; 
-/** RLE max size. */
+/** Restart interval for canonical compressed SSTables. */
 constexpr static uint32_t max_sstable_encoding = 16;
 /** Used for placeholder strings. */
 constexpr static const char* deadbeef = "\xaf\xeb\xad\xde"; 
@@ -281,10 +294,21 @@ static_assert(level_count > 1 &&
               level_count <
                   std::numeric_limits<uint8_t>::max() -
                       1);  
+static_assert(metadata_reserved_bytes % wal_block_size == 0);
+static_assert(metadata_reserved_blocks > 2);
+static_assert(metadata_record_dma_buffer_size > 0);
+static_assert(metadata_record_dma_buffer_size % wal_block_size == 0);
+static_assert(metadata_record_dma_buffer_size <=
+              std::numeric_limits<uint32_t>::max());
+static_assert(metadata_checkpoint_delta_interval > 0);
+static_assert(metadata_max_delta_record_budget_bytes > 0);
+static_assert(metadata_max_delta_record_budget_bytes % wal_block_size == 0);
+static_assert(metadata_reserved_bytes >=
+              4 * (metadata_record_dma_buffer_size +
+                   metadata_checkpoint_delta_interval *
+                       metadata_max_delta_record_budget_bytes));
 static_assert(lba_space_end > lba_space_start);
 static_assert(blocks_foreach_wal > 128);
-static_assert((wal_allow_buffering && wal_buffered_pages > 0) || 
-    (!wal_allow_buffering && wal_buffered_pages==0));
 static_assert(wal_count > 2);
 static_assert(L0_slow_down > 0);
 static_assert(number_of_concurrent_L0_readers > 0);
@@ -295,24 +319,67 @@ static_assert(sizeof(ss_compact_treshold_force) ==
 static_assert(sizeof(ss_compact_modifier) == level_count * sizeof(double));
 static_assert(max_bytes_sstable_ln > 0);
 static_assert(max_lbas_compaction_l0 > 0);
-static_assert((!flushes_allow_deferring_writes &&
-               flushing_maximum_deferred_writes == 0) ||
-              (flushes_allow_deferring_writes &&
-               flushing_maximum_deferred_writes > 0));
 static_assert(
     (!compaction_allow_prefetching && compaction_maximum_prefetches == 0) ||
     (compaction_allow_prefetching && compaction_maximum_prefetches > 0));
-static_assert((!compaction_allow_deferring_writes &&
-               compaction_maximum_deferred_writes == 0) ||
-              (compaction_allow_deferring_writes &&
-               compaction_maximum_deferred_writes > 0));
 static_assert(max_channels > 0);
-static_assert(!use_sstable_encoding || max_sstable_encoding > 0);
-static_assert((!insert_cache_while_create_new_sstable) || (insert_cache_while_create_new_sstable && (use_index_cache || use_global_index_cache)),
-              "while insert_cache_while_create_new_sstable is true, use_index_cache or use_global_index_cache should be true");
-static_assert(!use_global_index_cache || (use_global_index_cache && insert_cache_while_create_new_sstable),
-              "while use_global_index_cache is true, insert_cache_while_create_new_sstable should be true");
-static_assert((!use_flatmap_cache && !use_global_index_cache) || (use_flatmap_cache && !use_global_index_cache) || (!use_flatmap_cache && use_global_index_cache));
+static_assert(background_polling_worker_count > 0);
+static_assert(background_polling_max_worker_count > 0);
+static_assert(background_polling_worker_count <=
+              background_polling_max_worker_count);
+static_assert(background_polling_expected_max_worker_count <=
+              background_polling_max_worker_count);
+static_assert(background_polling_max_worker_count <= 8);
+static_assert(background_total_io_qd >=
+              background_flush_io_qd + background_compaction_read_io_qd +
+                  background_compaction_write_io_qd +
+                  background_metadata_io_qd);
+static_assert(background_io_pool_capacity > 0);
+static_assert(background_io_pool_capacity >= background_total_io_qd);
+static_assert(background_read_window_dma_buffer_count > 0);
+static_assert(background_output_sstable_dma_buffer_count > 0);
+static_assert(background_read_window_dma_buffer_size > 0);
+static_assert(background_output_sstable_dma_buffer_size > 0);
+static_assert(background_read_window_dma_buffer_size >= wal_block_size);
+static_assert(background_read_window_dma_buffer_size >=
+              background_compaction_stream_window_bytes);
+static_assert(background_read_window_dma_buffer_size >=
+              background_metadata_dma_buffer_size);
+static_assert(background_output_sstable_dma_buffer_size >=
+              max_bytes_sstable_ln);
+static_assert(background_io_dma_buffer_alignment > 0);
+static_assert(background_read_window_dma_buffer_size %
+                  background_io_dma_buffer_alignment ==
+              0);
+static_assert(background_output_sstable_dma_buffer_size %
+                  background_io_dma_buffer_alignment ==
+              0);
+static_assert(background_read_window_dma_buffer_count *
+                      background_read_window_dma_buffer_size +
+                  background_output_sstable_dma_buffer_count *
+                      background_output_sstable_dma_buffer_size >=
+              background_dma_pool_min_bytes_per_worker);
+static_assert(background_task_pool_capacity > 0);
+static_assert(background_commit_queue_capacity > 0);
+static_assert(background_compaction_stream_window_bytes > 0);
+static_assert(background_compaction_stream_window_bytes % wal_block_size == 0);
+static_assert(background_wal_reset_window_bytes > 0);
+static_assert(background_wal_reset_window_bytes % wal_block_size == 0);
+static_assert(background_wal_reset_window_bytes <=
+              background_read_window_dma_buffer_size);
+static_assert(background_wal_reset_window_bytes <=
+              std::numeric_limits<uint32_t>::max());
+static_assert(background_metadata_dma_buffer_size > 0);
+static_assert(background_metadata_dma_buffer_size % wal_block_size == 0);
+static_assert(background_compaction_stream_buffers_per_input >= 1);
+static_assert(background_compaction_stream_buffers_per_input <=
+              background_compaction_read_dma_buffers_per_task);
+static_assert(background_compaction_stream_spill_bytes > 0);
+static_assert(max_sstable_encoding > 0);
+static_assert(sstable_index_cache_weight > 0);
+static_assert(index_cache_shard_count > 0);
+static_assert(index_cache_l1_capacity > 0);
+static_assert(index_cache_l2_capacity > 0);
 #ifndef TROPICAL_DEBUG
 static_assert(default_log_level > NoFDBLogLevel::NOFDB_DEBUG_LEVEL,
               "Debug level can not be set to debug when debug is disabled");

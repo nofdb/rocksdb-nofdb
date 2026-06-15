@@ -1,88 +1,68 @@
 #include "db/nofdb/wal/nofdb_wal.h"
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 #include <iostream>
 
 #include "db/nofdb/memtable/nofdb_memtable.h"
-#include "db/nofdb/wal/nofdb_committer.h"
 #include "db/nofdb/wal/nofdb_wal_pipeline.h"
 #include "db/nofdb/wal/nofdb_wal_record.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_logger.h"
-#include "db/write_batch_internal.h"
 
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/types.h"
-#include "rocksdb/write_batch.h"
 #include "util/coding.h"
-#include "util/crc32c.h"
 #include "nofdb_wal.h"
-
-//#define WITHOUT_DERFER
-#define SYNC_OPTIMISATION
 
 namespace ROCKSDB_NAMESPACE {
 
+namespace {
+
+Status EnsureDMARecordBuffer(uint64_t size, uint64_t alignment,
+                             void** buffer, uint64_t* capacity) {
+  if (buffer == nullptr || capacity == nullptr || size == 0) {
+    return Status::InvalidArgument("invalid NoFDB WAL recovery buffer");
+  }
+  if (*buffer != nullptr && *capacity >= size) {
+    return Status::OK();
+  }
+  if (*buffer != nullptr) {
+    spdk_dma_free(*buffer);
+    *buffer = nullptr;
+    *capacity = 0;
+  }
+  *buffer = spdk_dma_zmalloc(size, alignment, nullptr);
+  if (*buffer == nullptr) {
+    return Status::IOError("NoFDB WAL recovery DMA allocation failed");
+  }
+  *capacity = size;
+  return Status::OK();
+}
+
+}  // namespace
+
 NoFDBWAL::NoFDBWAL(const NOFLOG::DeviceInfo& info, const uint64_t min_lba,
-                   const uint64_t max_lba, const bool use_buffer,
-                   NoFClient* nof_client, uint64_t thread_num, uint32_t version,
-                   NOFLOG::NOFLogBuffer* buffers, uint64_t wal_id, uint64_t wal_buffer_size, NOFRdmaControlBlock* rdma_block)
+                   const uint64_t max_lba, NoFClient* nof_client,
+                   uint64_t thread_num, uint32_t version,
+                   uint64_t wal_id, uint64_t wal_buffer_size)
     : _log(nof_client, info, min_lba, max_lba),
-      _committer(&_log, info, false),
       _lba_size(info.lba_size),
-      _buffered(use_buffer),
+      _min_lba(min_lba),
       _buffsize(wal_buffer_size),
-      _buffers(nullptr),
-      _buff_pos(nullptr),
-      _clock(SystemClock::Default().get()),
       _thread_num(thread_num),
-      _buffer_completions(nullptr),
-      _version(version),
+      _generation(version),
       _wal_id(wal_id),
       _lock(nullptr),
       _nof_client(nof_client),
-      _min_lba(min_lba),
-      _rdma_block(rdma_block),
       _client_write_bytes(nullptr),
-      _wal_write_bytes(nullptr)
+      _wal_write_bytes(nullptr),
+      _clock(SystemClock::Default().get())
 {
-  if(_buffered) {
-    _buffers = buffers;
-    if(nof_log_unlikely(_buffers == nullptr)){
-      NOFDB_LOG_ERROR("NoFDBWAL: Failed to allocate memory for WAL buffers");
-    }
-    _buff_pos = (size_t*)malloc(_thread_num * sizeof(size_t));
-    if(nof_log_unlikely(_buff_pos == nullptr)){
-      NOFDB_LOG_ERROR("NoFDBWAL: Failed to allocate memory for WAL buffer positions");
-    }
-    _buff_choose = (uint64_t*)malloc(_thread_num * sizeof(uint64_t));
-    if(nof_log_unlikely(_buff_choose == nullptr)){
-      NOFDB_LOG_ERROR("NoFDBWAL: Failed to allocate memory for WAL buffer choose");
-    }
-    _buffer_completions = (WalOperationCompletion***)malloc(sizeof(WalOperationCompletion**) * _thread_num);
-    if(nof_log_unlikely(_buffer_completions == nullptr)){
-      NOFDB_LOG_ERROR("NoFDBWAL: Failed to allocate memory for WAL buffer completions");
-    }
-    for(uint64_t i = 0; i < _thread_num; i++){
-      _buffer_completions[i] = (WalOperationCompletion**)malloc(sizeof(WalOperationCompletion*) * NoFDBConfig::wal_buffers_log_num);
-      if(nof_log_unlikely(_buffer_completions[i] == nullptr)){
-        NOFDB_LOG_ERROR("NoFDBWAL: Failed to allocate memory for WAL buffer completions %d", i);
-      }
-      for(uint64_t j = 0; j < NoFDBConfig::wal_buffers_log_num; j++){
-        _buffer_completions[i][j] = new WalOperationCompletion;
-        _buffer_completions[i][j]->status = 0;
-        _buffer_completions[i][j]->rdma_block = this->_rdma_block;
-        uint64_t offset_base = this->GetBufferAddr(i, j, 0, &_buffer_completions[i][j]->buffer_addr);
-        _buffer_completions[i][j]->error_code = 0;
-        _buffer_completions[i][j]->offset_base = offset_base;
-      }
-      _buff_pos[i] = KHeaderWAL;
-      _buff_choose[i] = 0;
-    }
-  }
   if(NoFDBConfig::calculate_write_amplification){
     _client_write_bytes = (uint64_t*)malloc(_thread_num * sizeof(uint64_t));
     for(uint64_t i = 0; i < _thread_num; i++){
@@ -100,272 +80,15 @@ NoFDBWAL::NoFDBWAL(const NOFLOG::DeviceInfo& info, const uint64_t min_lba,
     }
   }
   _lock = new SpinLock;
-  _end_flag = spdk_dma_zmalloc(this->_buffsize, this->_buffsize, nullptr);
 }
 
-NoFDBWAL::~NoFDBWAL() 
+NoFDBWAL::~NoFDBWAL() noexcept
 {
-  if (_buffered) {
-    for(uint64_t i = 0; i < _thread_num; i++){
-      for(uint64_t j = 0; j < NoFDBConfig::wal_buffers_log_num; j++){
-        delete _buffer_completions[i][j];
-      }
-      free(_buffer_completions[i]);
-    }
-    free(_buffer_completions);
-    free(_buff_choose);
-    free(_buff_pos);
-  }
   if(NoFDBConfig::calculate_write_amplification){
     free(_client_write_bytes);
     free(_wal_write_bytes);
   }
   delete _lock;
-  free(_end_flag);
-}
-
-Status NoFDBWAL::EncodeAppend(uint64_t thread_id) 
-{
-  Status status = Status::OK();
-  void* buffer_addr = nullptr;
-  uint64_t offset_base = this->GetBufferAddr(thread_id, _buff_choose[thread_id], 0, &buffer_addr);
-  uint64_t space_needed = _buffsize;
-  this->SetAsync(thread_id, _buff_choose[thread_id]);
-  EncodeFixed32((char*)buffer_addr + 2, this->_version);
-  EncodeFixed64((char*)buffer_addr + 2 + 4 + 4, _buff_pos[thread_id] - KHeaderWAL);
-  uint32_t crc = crc32c::Value((char*)buffer_addr + KHeaderWAL, _buff_pos[thread_id] - KHeaderWAL);
-  crc = crc32c::Mask(crc);
-  EncodeFixed32((char*)buffer_addr + 2 + 4, crc);
-  this->_rdma_block->SendBuffer(buffer_addr, this->_buffsize, offset_base, thread_id);
-  this->_buffer_completions[thread_id][this->_buff_choose[thread_id]]->status = 1;
-  if(NoFDBConfig::calculate_write_amplification){
-    this->_wal_write_bytes[thread_id] = this->_wal_write_bytes[thread_id] + space_needed;
-  }
-  status = SubmitAppend(Slice((char*)buffer_addr, space_needed), true, this->_buffer_completions[thread_id][this->_buff_choose[thread_id]]);
-  return status;
-}
-
-Status NoFDBWAL::DirectAppend(const Slice& data, bool alligned) 
-{
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t before = _clock->NowMicros();
-#endif
-#ifdef SYNC_OPTIMISATION
-  _lock->lock();
-  NOFLOG::LogOperationCompletion* completion = new NOFLOG::LogOperationCompletion;
-  completion->finished = false;
-  completion->error_code = 0;
-  Status status = FromStatus(_log.WALAsyncAppend(data.data(), data.size(), nullptr, alligned, NOFLOG::LogCompleteFunction, (void*)completion));
-  _lock->unlock();
-  if (!status.ok()) {
-    delete completion;
-    return status;
-  }
-  while(!completion->finished.load(std::memory_order_acquire)){
-  }
-  delete completion;
-#else
-  _lock->lock();
-  Status status = FromStatus(_log.Append(data.data(), data.size(), nullptr, alligned));
-  _lock->unlock();
-#endif
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t elapsed = _clock->NowMicros() - before;
-  submit_sync_append_perf_counter_.AddTiming(elapsed);
-  NoFDBDiagnosticsRecordStage("wal_submit_sync_us", elapsed);
-#endif
-  return status;
-}
-
-Status NoFDBWAL::SubmitAppend(const Slice& data, bool alligned, WalOperationCompletion* ctx) 
-{
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t before = _clock->NowMicros();
-#endif
-  _lock->lock();
-  Status status = FromStatus(_log.WALAsyncAppend(data.data(), data.size(), nullptr, alligned, WalCompletionFunction, (void*)ctx));
-  _lock->unlock();
-  if (!status.ok()) {
-    ctx->status = 2;
-    return status;
-  }
-#ifdef WITHOUT_DERFER
-  while(ctx->status != 2){
-    continue;
-  }
-#endif
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t elapsed = _clock->NowMicros() - before;
-  submit_async_append_perf_counter_.AddTiming(elapsed);
-  NoFDBDiagnosticsRecordStage("wal_submit_async_us", elapsed);
-#endif
-  return status;
-}
-
-Status NoFDBWAL::BufferedFlush(uint64_t thread_id) 
-{
-  Status status = Status::OK();
-  status = EncodeAppend(thread_id);
-  return status;
-}
-
-Status NoFDBWAL::DataSync(uint64_t thread_id) 
-{
-  Status status = Status::OK();
-  if (_buffered && _buff_pos[thread_id] > KHeaderWAL) {
-    status = BufferedFlush(thread_id);
-  }
-  return status;
-}
-
-Status NoFDBWAL::Sync() {
-  Status status = Status::OK();
-  if (!_buffered) {
-    return status;
-  }
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t before = _clock->NowMicros();
-#endif
-  for(uint64_t i = 0; i < _thread_num; i++){
-    if(!_is_inactive){
-      status = DataSync(i);
-      if (!status.ok()) {
-        return status;
-      }
-    }
-    for(uint64_t j = 0; j < NoFDBConfig::wal_buffers_log_num; j++){
-      if(this->_buffer_completions[i][j]->status == 1){
-        usleep(1000);
-        j--;
-      }
-    }
-  }
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  sync_perf_counter_.AddTiming(_clock->NowMicros() - before);
-#endif
-  return status;
-}
-
-Status NoFDBWAL::BufferedAppend(const Slice& data, uint64_t thread_id, uint64_t sequence_nr) 
-{
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t before = _clock->NowMicros();
-#endif
-  Status status = Status::OK();
-  size_t sizeleft = _buffsize - _buff_pos[thread_id];
-  void* buffer_addr;
-  uint64_t offset_base = this->GetBufferAddr(thread_id, _buff_choose[thread_id], _buff_pos[thread_id], &buffer_addr);
-
-  size_t sizeneeded = data.size() + KHeaderEntry;
-
-  if (sizeneeded < sizeleft) {
-    EncodeFixed64((char*)buffer_addr, data.size());
-    EncodeFixed64((char*)buffer_addr + 8, sequence_nr);
-    memcpy((char*)buffer_addr + KHeaderEntry, data.data(), data.size());
-    _buff_pos[thread_id] += KHeaderEntry + data.size();
-    offset_base = this->GetBufferAddr(thread_id, _buff_choose[thread_id], 0, &buffer_addr);
-    EncodeFixed64((char*)buffer_addr + 2 + 4 + 4, _buff_pos[thread_id] - KHeaderWAL);
-    this->_rdma_block->SendBuffer(buffer_addr, this->_buffsize, offset_base, thread_id);
-  } else {
-    if (_buff_pos[thread_id] > KHeaderWAL) {
-      status = DataSync(thread_id);
-      if (!status.ok()) {
-        return status;
-      }
-      while(!FindeBuffer(thread_id)){
-        continue;
-      }
-      sizeleft = _buffsize - _buff_pos[thread_id];
-      offset_base = this->GetBufferAddr(thread_id, _buff_choose[thread_id], _buff_pos[thread_id], &buffer_addr);
-    }
-    if (sizeneeded < sizeleft) {
-      EncodeFixed64((char*)buffer_addr, data.size());
-      EncodeFixed64((char*)buffer_addr + 8, sequence_nr);
-      memcpy((char*)buffer_addr + KHeaderEntry, data.data(), data.size());
-      _buff_pos[thread_id] += KHeaderEntry + data.size();
-      offset_base = this->GetBufferAddr(thread_id, _buff_choose[thread_id], 0, &buffer_addr);
-      EncodeFixed64((char*)buffer_addr + 2 + 4 + 4, _buff_pos[thread_id] - KHeaderWAL);
-      this->_rdma_block->SendBuffer(buffer_addr, this->_buffsize, offset_base, thread_id);
-    } else {
-      size_t space_needed;
-      char* commit_to_char_array_buffer;
-      space_needed = KHeaderWAL + KHeaderEntry + data.size();
-      commit_to_char_array_buffer = (char*)spdk_dma_zmalloc(space_needed, this->_buffsize, nullptr);
-      EncodeFixed16(commit_to_char_array_buffer, 0xff);
-      EncodeFixed32(commit_to_char_array_buffer + 2, this->_version);
-      EncodeFixed64(commit_to_char_array_buffer + 2 + 4 + 4, data.size() + KHeaderEntry);
-      EncodeFixed64(commit_to_char_array_buffer + KHeaderWAL, data.size());
-      EncodeFixed64(commit_to_char_array_buffer + KHeaderWAL + 8, sequence_nr);
-      memcpy(commit_to_char_array_buffer + KHeaderWAL + KHeaderEntry, data.data(), data.size());
-      uint32_t crc = crc32c::Value(commit_to_char_array_buffer + KHeaderWAL, data.size() + KHeaderEntry);
-      crc = crc32c::Mask(crc);
-      EncodeFixed32(commit_to_char_array_buffer + 2 + 4, crc);
-      space_needed = ((space_needed / this->_buffsize) * this->_buffsize + !!(space_needed % this->_buffsize) * this->_buffsize);
-      if(NoFDBConfig::calculate_write_amplification){
-        this->_wal_write_bytes[thread_id] = this->_wal_write_bytes[thread_id] + space_needed;
-      }
-      status = DirectAppend(Slice(commit_to_char_array_buffer, space_needed), true);
-      spdk_dma_free(commit_to_char_array_buffer);
-    }
-  }
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t elapsed = _clock->NowMicros() - before;
-  submit_buffered_append_perf_counter_.AddTiming(elapsed);
-  NoFDBDiagnosticsRecordStage("wal_submit_buffered_us", elapsed);
-#endif
-  return status;
-}
-
-Status NoFDBWAL::Append(const Slice& data, uint64_t thread_id, uint64_t sequence_nr, bool sync) 
-{
-  assert(thread_id < _thread_num);
-  Status status = Status::OK();
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t before = _clock->NowMicros();
-#endif
-  size_t space_needed;
-  char* commit_to_char_array_buffer;
-  if(NoFDBConfig::calculate_write_amplification){
-    this->_client_write_bytes[thread_id] = this->_client_write_bytes[thread_id] + data.size();
-  }
-  
-  if (sync || !_buffered) {
-    space_needed = KHeaderWAL + KHeaderEntry + data.size();
-    commit_to_char_array_buffer = (char*)spdk_dma_zmalloc(space_needed, this->_buffsize, nullptr);
-    EncodeFixed16(commit_to_char_array_buffer, 0xff);
-    EncodeFixed32(commit_to_char_array_buffer + 2, this->_version);
-    EncodeFixed64(commit_to_char_array_buffer + 2 + 4 + 4, data.size() + KHeaderEntry);
-    EncodeFixed64(commit_to_char_array_buffer + KHeaderWAL, data.size());
-    EncodeFixed64(commit_to_char_array_buffer + KHeaderWAL + 8, sequence_nr);
-    memcpy(commit_to_char_array_buffer + KHeaderWAL + KHeaderEntry, data.data(), data.size());
-    uint32_t crc = crc32c::Value(commit_to_char_array_buffer + KHeaderWAL, data.size() + KHeaderEntry);
-    crc = crc32c::Mask(crc);
-    EncodeFixed32(commit_to_char_array_buffer + 2 + 4, crc);
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-    uint64_t prepare_elapsed = _clock->NowMicros() - before;
-    prepare_append_perf_counter_.AddTiming(prepare_elapsed);
-    NoFDBDiagnosticsRecordStage("wal_prepare_append_us", prepare_elapsed);
-#endif
-    space_needed = ((space_needed / this->_buffsize) * this->_buffsize + !!(space_needed % this->_buffsize) * this->_buffsize);
-    if(NoFDBConfig::calculate_write_amplification){
-      this->_wal_write_bytes[thread_id] = this->_wal_write_bytes[thread_id] + space_needed;
-    }
-    status = DirectAppend(Slice(commit_to_char_array_buffer, space_needed), true);
-    spdk_dma_free(commit_to_char_array_buffer);
-  } else if (_buffered) {
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-    uint64_t prepare_elapsed = _clock->NowMicros() - before;
-    prepare_append_perf_counter_.AddTiming(prepare_elapsed);
-    NoFDBDiagnosticsRecordStage("wal_prepare_append_us", prepare_elapsed);
-#endif
-    status = BufferedAppend(data, thread_id, sequence_nr);
-  }
-#ifdef NOFDB_ENABLE_DIAGNOSTICS
-  uint64_t total_elapsed = _clock->NowMicros() - before;
-  total_append_perf_counter_.AddTiming(total_elapsed);
-  NoFDBDiagnosticsRecordStage("wal_append_total_us", total_elapsed);
-#endif
-  return status;
 }
 
 Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq) 
@@ -377,101 +100,111 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
     return status;
   }
   WriteOptions wo;
-  Slice record;
 
-  NofCommitReaderString reader;
   struct ReplayEntry {
     uint64_t sequence = 0;
-    bool compact_put = false;
+    NoFDBForegroundOpType op_type = NoFDBForegroundOpType::kPut;
     std::string key;
     std::string value;
-    std::string batch;
   };
   std::vector<ReplayEntry> entries;
 
-  std::string commit_string;
-  status = FromStatus(_log.ReadAll(commit_string));
+  const uint64_t block_size = NoFDBConfig::wal_block_size;
+  NOFLOG::NOFLogRecoveryReader reader(_nof_client);
+  status = FromStatus(reader.Prepare(1));
+  if (!status.ok()) {
+    return status;
+  }
+  void* record_buffer = nullptr;
+  uint64_t record_buffer_capacity = 0;
+  status = EnsureDMARecordBuffer(block_size, _lba_size, &record_buffer,
+                                 &record_buffer_capacity);
   if (!status.ok()) {
     return status;
   }
 
-  _committer.GetCommitReaderString(&commit_string, &reader);
-  uint64_t entries_found = 0;
-  while (_committer.WALSeekCommitReaderString(reader, &record, this->_version, this->_buffsize)) {
-    if (nofdb_wal_record::LooksLikeCompactPut(record)) {
-      nofdb_wal_record::CompactPutView view;
-      status = nofdb_wal_record::DecodeCompactPut(record, &view);
-      if (!status.ok()) {
-        break;
-      }
-      ReplayEntry entry;
-      entry.sequence = view.sequence;
-      entry.compact_put = true;
-      entry.key.assign(view.key.data(), view.key.size());
-      entry.value.assign(view.value.data(), view.value.size());
-      entries.push_back(std::move(entry));
-      entries_found++;
-      continue;
-    }
-    if (nofdb_wal_record::LooksLikeCompactPutBatch(record)) {
-      uint32_t record_count = 0;
-      status = nofdb_wal_record::DecodeCompactPutBatchCount(record,
-                                                            &record_count);
-      if (!status.ok()) {
-        break;
-      }
-      uint64_t batch_offset = nofdb_wal_record::kCompactPutBatchHeaderSize;
-      for (uint32_t i = 0; i < record_count; ++i) {
-        nofdb_wal_record::CompactPutView view;
-        status = nofdb_wal_record::DecodeCompactPutBatchNext(
-            record, &batch_offset, &view);
-        if (!status.ok()) {
-          break;
-        }
-        ReplayEntry entry;
-        entry.sequence = view.sequence;
-        entry.compact_put = true;
-        entry.key.assign(view.key.data(), view.key.size());
-        entry.value.assign(view.value.data(), view.value.size());
-        entries.push_back(std::move(entry));
-        entries_found++;
-      }
-      if (!status.ok()) {
-        break;
-      }
-      if (batch_offset != record.size()) {
-        status = Status::Corruption("compact WAL put batch trailing bytes");
-        break;
-      }
-      continue;
-    }
-
-    size_t data_point = 0;
-    while (data_point < record.size()) {
-      if (record.size() - data_point < 2 * sizeof(uint64_t)) {
-        status = Status::Corruption();
-        break;
-      }
-      uint64_t data_size = DecodeFixed64(record.data() + data_point);
-      uint64_t seq_nr =
-          DecodeFixed64(record.data() + data_point + sizeof(uint64_t));
-      if (data_size > record.size() - 2 * sizeof(uint64_t) - data_point) {
-        status = Status::Corruption();
-        break;
-      }
-      ReplayEntry entry;
-      entry.sequence = seq_nr;
-      entry.batch.assign(record.data() + data_point + 2 * sizeof(uint64_t),
-                         data_size);
-      entries.push_back(std::move(entry));
-      entries_found++;
-      data_point += data_size + 2 * sizeof(uint64_t);
-    }
+  for (uint64_t offset = 0;
+       offset + nofdb_wal_record::kPointBatchRecordHeaderSize <= _buffsize;) {
+    status = FromStatus(_log.ReadWithRecoveryReader(
+        &reader, _log.GetLbaMin() + offset / _lba_size, record_buffer,
+        block_size));
     if (!status.ok()) {
       break;
     }
+    nofdb_wal_record::PointBatchHeader header;
+    status = nofdb_wal_record::DecodePointBatchHeaderPrefix(
+        static_cast<const char*>(record_buffer), block_size,
+        block_size, &header);
+    if (!status.ok()) {
+      offset += block_size;
+      status = Status::OK();
+      continue;
+    }
+    const uint64_t record_aligned_bytes =
+        static_cast<uint64_t>(header.record_lba_count) * block_size;
+    if (record_aligned_bytes == 0 ||
+        record_aligned_bytes > _buffsize - offset) {
+      offset += block_size;
+      continue;
+    }
+    if (header.wal_generation != _generation) {
+      offset += record_aligned_bytes;
+      continue;
+    }
+
+    status = EnsureDMARecordBuffer(record_aligned_bytes, _lba_size,
+                                   &record_buffer, &record_buffer_capacity);
+    if (!status.ok()) {
+      break;
+    }
+    status = FromStatus(_log.ReadWithRecoveryReader(
+        &reader, _log.GetLbaMin() + offset / _lba_size, record_buffer,
+        record_aligned_bytes));
+    if (!status.ok()) {
+      break;
+    }
+    status = nofdb_wal_record::DecodePointBatchHeader(
+        static_cast<const char*>(record_buffer), record_aligned_bytes,
+        block_size, &header);
+    if (!status.ok()) {
+      offset += block_size;
+      status = Status::OK();
+      continue;
+    }
+
+    Slice record(static_cast<const char*>(record_buffer), header.record_bytes);
+    uint64_t batch_offset = nofdb_wal_record::kPointBatchRecordHeaderSize;
+    for (uint32_t i = 0; i < header.op_count; ++i) {
+      nofdb_wal_record::PointOpView view;
+      status =
+          nofdb_wal_record::DecodePointBatchNext(record, &batch_offset, &view);
+      if (!status.ok()) {
+        if (record_buffer != nullptr) {
+          spdk_dma_free(record_buffer);
+          record_buffer = nullptr;
+        }
+        return status;
+      }
+      ReplayEntry entry;
+      entry.sequence = view.sequence;
+      entry.op_type = view.type;
+      entry.key.assign(view.key.data(), view.key.size());
+      entry.value.assign(view.value.data(), view.value.size());
+      entries.push_back(std::move(entry));
+    }
+    if (batch_offset != header.record_bytes) {
+      if (record_buffer != nullptr) {
+        spdk_dma_free(record_buffer);
+        record_buffer = nullptr;
+      }
+      return Status::Corruption("point WAL batch trailing bytes");
+    }
+    offset += record_aligned_bytes;
   }
-  _committer.CloseCommitString(reader);
+  if (record_buffer != nullptr) {
+    spdk_dma_free(record_buffer);
+    record_buffer = nullptr;
+  }
   if (!status.ok()) {
     return status;
   }
@@ -481,168 +214,267 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
         return a.sequence < b.sequence;
       });
 
+  const size_t max_batch_records =
+      std::max<uint64_t>(1, NoFDBConfig::foreground_queue_batch_max_records);
+  std::vector<NoFDBPutRecord> apply_batch;
+  apply_batch.reserve(std::min(max_batch_records, entries.size()));
+
+  auto apply_pending = [&]() {
+    if (apply_batch.empty()) {
+      return Status::OK();
+    }
+    Status batch_status = mem->ApplyBatch(wo, apply_batch.data(),
+                                          apply_batch.size());
+    if (batch_status.ok()) {
+      for (const auto& record : apply_batch) {
+        if (record.sequence > *seq) {
+          *seq = record.sequence;
+        }
+      }
+    }
+    apply_batch.clear();
+    return batch_status;
+  };
+
   for (const auto& entry : entries) {
-    if (entry.compact_put) {
-      status = mem->Put(wo, Slice(entry.key.data(), entry.key.size()),
-                        Slice(entry.value.data(), entry.value.size()),
-                        entry.sequence);
+    NoFDBPutRecord record;
+    record.key = Slice(entry.key.data(), entry.key.size());
+    record.value =
+        entry.op_type == NoFDBForegroundOpType::kDelete
+            ? Slice()
+            : Slice(entry.value.data(), entry.value.size());
+    record.sequence = entry.sequence;
+    record.type = entry.op_type;
+    apply_batch.push_back(record);
+    if (apply_batch.size() >= max_batch_records) {
+      status = apply_pending();
       if (!status.ok()) {
         break;
       }
-      if (entry.sequence > *seq) {
-        *seq = entry.sequence;
-      }
-      continue;
     }
-    WriteBatch batch;
-    status = WriteBatchInternal::SetContents(
-        &batch, Slice(entry.batch.data(), entry.batch.size()));
-    if (!status.ok()) {
-      break;
-    }
-    status = mem->Write(wo, &batch);
-    if (!status.ok()) {
-      break;
-    }
-    const SequenceNumber last_seq = WriteBatchInternal::Sequence(&batch) +
-                                    WriteBatchInternal::Count(&batch) - 1;
-    if (last_seq > *seq) {
-      *seq = last_seq;
-    }
+  }
+  if (status.ok()) {
+    status = apply_pending();
   }
   NOFDB_LOG_INFO("INFO: WAL: <NOT-EMPTY> Replayed unordered WAL\n");
   return status;
 }
 
-uint64_t NoFDBWAL::GetBufferAddr(uint64_t thread_id, uint64_t buffer_id, uint64_t offset, void** buffer_addr) {
-  void* buffers = nullptr;
-  uint64_t offset_base = 0;
-  this->_buffers->WALGetBuffer(&buffers, _wal_id, _buffsize * _thread_num * NoFDBConfig::wal_buffers_log_num, offset_base);
-  buffers = (void*)((char*)buffers + thread_id * _buffsize * NoFDBConfig::wal_buffers_log_num + _buffsize * buffer_id + offset);
-  *buffer_addr = buffers;
-  return (offset_base + (thread_id * _buffsize * NoFDBConfig::wal_buffers_log_num + _buffsize * buffer_id + offset));
+Status NoFDBWAL::BeginLocalReuse() {
+  this->MarkInactive();
+  return FromStatus(_log.ResetAll());
 }
 
-Status NoFDBWAL::SetSync(uint64_t thread_id, uint64_t buffer_id) {
-  Status status = Status::OK();
-  void* buffer_addr = nullptr;
-  this->GetBufferAddr(thread_id, buffer_id, 0, &buffer_addr);
-  EncodeFixed16((char*)buffer_addr, 0x11);
-  return status;
-}
-
-Status NoFDBWAL::SetAsync(uint64_t thread_id, uint64_t buffer_id) {
-  Status status = Status::OK();
-  void* buffer_addr = nullptr;
-  this->GetBufferAddr(thread_id, buffer_id, 0, &buffer_addr);
-  EncodeFixed16((char*)buffer_addr, 0xff);
-  return status;
-}
-
-Status NoFDBWAL::SetInit(uint64_t thread_id, uint64_t buffer_id) {
-  Status status = Status::OK();
-  void* buffer_addr = nullptr;
-  this->GetBufferAddr(thread_id, buffer_id, 0, &buffer_addr);
-  EncodeFixed16((char*)buffer_addr, 0x0);
-  return status;
-}
-
-Status NoFDBWAL::SetNow(uint64_t thread_id, uint64_t buffer_id) {
-  Status status = Status::OK();
-  void* buffer_addr = nullptr;
-  this->GetBufferAddr(thread_id, buffer_id, 0, &buffer_addr);
-  EncodeFixed16((char*)buffer_addr, 0xcc);
-  return status;
-}
-
-bool NoFDBWAL::FindeBuffer(uint64_t thread_id) {
-  void* buffer_addr = nullptr;
-  for(uint64_t i = 0; i < NoFDBConfig::wal_buffers_log_num; i++){
-    if(_buffer_completions[thread_id][i]->status == 0 || _buffer_completions[thread_id][i]->status == 2){
-      _buffer_completions[thread_id][i]->status = 0;
-      _buffer_completions[thread_id][i]->error_code = 0;
-      _buff_choose[thread_id] = i;
-      _buff_pos[thread_id] = KHeaderWAL;
-      this->SetNow(thread_id, i);
-      uint64_t offset_base = this->GetBufferAddr(thread_id, i, 0, &buffer_addr);
-      EncodeFixed32((char*)buffer_addr + 2, this->_version);
-      EncodeFixed32((char*)buffer_addr + 2 + 4, 0);
-      EncodeFixed64((char*)buffer_addr + 2 + 4 + 4, 0);
-      this->_rdma_block->SendBuffer(buffer_addr, 18, offset_base, thread_id);
-      return true;
-    }
+Status NoFDBWAL::PrepareFreshResetWriteWindow(uint64_t progress_bytes,
+                                              uint64_t max_window_bytes,
+                                              void* buffer,
+                                              uint64_t buffer_capacity,
+                                              uint64_t* offset, uint32_t* len,
+                                              bool* done_after_window) {
+  if (buffer == nullptr || offset == nullptr || len == nullptr ||
+      done_after_window == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB WAL reset buffer");
   }
-  return false;
+  if (_buffsize == 0 || max_window_bytes == 0 || buffer_capacity == 0) {
+    return Status::InvalidArgument("NoFDB WAL reset window is empty");
+  }
+  if (progress_bytes > _buffsize ||
+      progress_bytes % NoFDBConfig::wal_block_size != 0) {
+    return Status::InvalidArgument("invalid NoFDB WAL reset progress");
+  }
+  if (progress_bytes == _buffsize) {
+    *offset = _min_lba * _lba_size + progress_bytes;
+    *len = 0;
+    *done_after_window = true;
+    return Status::OK();
+  }
+
+  const uint64_t remaining = _buffsize - progress_bytes;
+  uint64_t window_len =
+      std::min(remaining, std::min(max_window_bytes, buffer_capacity));
+  window_len = std::min(
+      window_len, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()));
+  window_len -= window_len % NoFDBConfig::wal_block_size;
+  if (window_len == 0) {
+    return Status::InvalidArgument("NoFDB WAL reset window is too small");
+  }
+
+  std::memset(buffer, 0, window_len);
+  *offset = _min_lba * _lba_size + progress_bytes;
+  *len = static_cast<uint32_t>(window_len);
+  *done_after_window = progress_bytes + window_len == _buffsize;
+  return Status::OK();
 }
 
-Status NoFDBWAL::Reset() {
-  NOFDB_LOG_DEBUG("DEBUG: WAL: Resetting WAL\n");
+Status NoFDBWAL::ResetForFreshOpenDestructive(uint64_t max_window_bytes) {
+  if (_nof_client == nullptr) {
+    return Status::InvalidArgument("NoFDB WAL reset client is null");
+  }
+  if (max_window_bytes == 0 ||
+      max_window_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+      max_window_bytes % NoFDBConfig::wal_block_size != 0) {
+    return Status::InvalidArgument("invalid NoFDB WAL fresh reset window");
+  }
+
+  NOFDB_LOG_DEBUG("DEBUG: WAL: fresh-open reset start\n");
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
 #endif
-  this->MarkInactive();
-  Status status = FromStatus(_log.ResetAll());
-  memset(this->_end_flag, 0, this->_buffsize);
-  NOFLOG::LogOperationCompletion completion;
-  completion.finished = false;
-  completion.error_code = 0;
-  completion.buffer = nullptr;
-  this->_nof_client
-      ->submit_background_replicated_write<NOFLOG::complete_function,
-                                           NOFLOG::LogOperationCompletion*>(
-          (this->_min_lba) * this->_lba_size, this->_buffsize,
-          this->_end_flag, NOFLOG::LogCompleteFunction, &completion,
-          NoFIOEngineSource::WAL);
-  while (!completion.finished.load(std::memory_order_acquire)) {
+
+  Status status = BeginLocalReuse();
+  if (!status.ok()) {
+    return status;
   }
+
+  void* buffer = spdk_dma_zmalloc(max_window_bytes,
+                                  NoFDBConfig::wal_block_size, nullptr);
+  if (buffer == nullptr) {
+    return Status::IOError("NoFDB WAL fresh reset DMA allocation failed");
+  }
+
+  if (_nof_client->prepare_local_io(1) != 0) {
+    spdk_dma_free(buffer);
+    return Status::IOError("NoFDB WAL fresh reset prepare_local_io failed");
+  }
+
+  NoFSubmitCheckOp op;
+  NoFIOHandle handle;
+  uint64_t progress = 0;
+  while (progress < _buffsize) {
+    uint64_t offset = 0;
+    uint32_t len = 0;
+    bool done_after_window = false;
+    status = PrepareFreshResetWriteWindow(progress, max_window_bytes, buffer,
+                                          max_window_bytes, &offset, &len,
+                                          &done_after_window);
+    if (!status.ok()) {
+      break;
+    }
+    if (len == 0) {
+      status = Status::Corruption("NoFDB WAL fresh reset made no progress");
+      break;
+    }
+
+    handle.impl = nullptr;
+    const int rc = _nof_client->submit_prepared_local_replicated_write(
+        &op, offset, len, buffer, &handle, NoFIOEngineSource::WAL);
+    if (rc != 0) {
+      status = Status::IOError("NoFDB WAL fresh reset submit failed");
+      break;
+    }
+    while (_nof_client->check_local_completion(handle) ==
+           NoFIOCompletionStatus::InProgress) {
+      _nof_client->poll_local_completions(0);
+    }
+    NoFIOCompletionStatus completion =
+        _nof_client->check_local_completion(handle);
+    _nof_client->reap_prepared_local_io(&handle);
+    if (completion != NoFIOCompletionStatus::Succeeded) {
+      status = Status::IOError("NoFDB WAL fresh reset I/O failed");
+      break;
+    }
+
+    progress += len;
+    if (done_after_window && progress != _buffsize) {
+      status = Status::Corruption("NoFDB WAL fresh reset progress mismatch");
+      break;
+    }
+  }
+
+  _nof_client->cleanup_local_io();
+  spdk_dma_free(buffer);
+
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   reset_perf_counter_.AddTiming(_clock->NowMicros() - before);
 #endif
   return status;
 }
 
-Status NoFDBWAL::Recover(bool is_degraded_service) 
-{
+Status NoFDBWAL::RecoverGeneration(uint64_t generation) {
   Status status = Status::OK();
-  NOFDB_LOG_DEBUG("DEBUG: WAL: Recovering WAL log pointers\n");
+  _generation = generation;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
 #endif
-  Slice record;
-  NofCommitReaderString reader;
-  
-  std::string commit_string;
-  status = FromStatus(_log.ReadAllForce(commit_string));
+  const uint64_t block_size = NoFDBConfig::wal_block_size;
+  NOFLOG::NOFLogRecoveryReader reader(_nof_client);
+  status = FromStatus(reader.Prepare(1));
   if (!status.ok()) {
     return status;
   }
-  bool* is_recovery = new bool;
-  *is_recovery = true;
-  _committer.GetCommitReaderString(&commit_string, &reader);
-  while (_committer.WALSeekCommitReaderString(reader, &record, this->_version, this->_buffsize, is_recovery));
-  printf("recover: before head %lu\n", _log.GetWriteHead());
-  status = FromStatus(_log.RecoverPointers(reader.commit_ptr / _lba_size  + _log.GetLbaMin()));
-  printf("recover: after_head %lu\n", _log.GetWriteHead());
-  _committer.CloseCommitString(reader);
+  void* record_buffer = nullptr;
+  uint64_t record_buffer_capacity = 0;
+  status = EnsureDMARecordBuffer(block_size, _lba_size, &record_buffer,
+                                 &record_buffer_capacity);
+  if (!status.ok()) {
+    return status;
+  }
+
+  uint64_t max_valid_end = 0;
+  for (uint64_t offset = 0;
+       offset + nofdb_wal_record::kPointBatchRecordHeaderSize <=
+       _buffsize;) {
+    status = FromStatus(_log.ReadWithRecoveryReader(
+        &reader, _log.GetLbaMin() + offset / _lba_size, record_buffer,
+        block_size));
+    if (!status.ok()) {
+      break;
+    }
+    nofdb_wal_record::PointBatchHeader header;
+    Status decode_status = nofdb_wal_record::DecodePointBatchHeader(
+        static_cast<const char*>(record_buffer), block_size,
+        block_size, &header);
+    if (!decode_status.ok()) {
+      decode_status = nofdb_wal_record::DecodePointBatchHeaderPrefix(
+          static_cast<const char*>(record_buffer), block_size, block_size,
+          &header);
+    }
+    if (!decode_status.ok()) {
+      offset += block_size;
+      continue;
+    }
+    const uint64_t aligned_bytes =
+        static_cast<uint64_t>(header.record_lba_count) * block_size;
+    if (aligned_bytes == 0 || aligned_bytes > _buffsize - offset) {
+      offset += block_size;
+      continue;
+    }
+    if (header.wal_generation == generation) {
+      status = EnsureDMARecordBuffer(aligned_bytes, _lba_size, &record_buffer,
+                                     &record_buffer_capacity);
+      if (!status.ok()) {
+        break;
+      }
+      status = FromStatus(_log.ReadWithRecoveryReader(
+          &reader, _log.GetLbaMin() + offset / _lba_size, record_buffer,
+          aligned_bytes));
+      if (!status.ok()) {
+        break;
+      }
+      decode_status = nofdb_wal_record::DecodePointBatchHeader(
+          static_cast<const char*>(record_buffer), aligned_bytes, block_size,
+          &header);
+      if (decode_status.ok()) {
+        max_valid_end = std::max(max_valid_end, offset + aligned_bytes);
+        _next_record_index = std::max<uint64_t>(_next_record_index,
+                                                header.record_index + 1);
+      }
+    }
+    offset += aligned_bytes;
+  }
+  if (record_buffer != nullptr) {
+    spdk_dma_free(record_buffer);
+    record_buffer = nullptr;
+  }
+  if (!status.ok()) {
+    return status;
+  }
+
+  status = FromStatus(
+      _log.RecoverPointers(_log.GetLbaMin() + max_valid_end / _lba_size));
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   recovery_perf_counter_.AddTiming(_clock->NowMicros() - before);
 #endif
-  delete is_recovery;
-  if(is_degraded_service){
-    for(uint64_t i = 0; i < this->_thread_num; i++){
-      for(uint64_t j = 0; j < NoFDBConfig::wal_buffers_log_num; j++){
-        void* buffer;
-        this->GetBufferAddr(i, j, 0, &buffer);
-        uint16_t async_flag = DecodeFixed16((char*)buffer);
-        if(async_flag == 0xcc || async_flag == 0xff){
-          this->_buff_choose[i] = j;
-          uint64_t offset = DecodeFixed64((char*)buffer + 2 + 4 + 4) + KHeaderWAL;
-          this->_buff_pos[i] = offset;
-          break;
-        }
-      }
-    }
-  }
   return status;
 }
 
@@ -664,15 +496,8 @@ Status NoFDBWAL::Replay(NoFDBMemtable* mem, SequenceNumber* seq)
 
 Status NoFDBWAL::Close(uint64_t thread_id) 
 {
-  Status status = DataSync(thread_id);
-  return status;
-}
-
-void WalCompletionFunction(void* ctx, NoFOpAck ack){
-  WalOperationCompletion* completion = (WalOperationCompletion*)ctx;
-  completion->status = 2;
-  EncodeFixed16((char*)completion->buffer_addr, 0x11);
-  //completion->rdma_block->SendBuffer(completion->buffer_addr, 2, completion->offset_base);
+  (void)thread_id;
+  return Status::OK();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -1,8 +1,76 @@
 #include "nof_log.h"
 
+#include <limits>
+
+#include "port/port.h"
+
 namespace ROCKSDB_NAMESPACE {
 
 namespace NOF_LOG_NAMESPACE{
+  NOFLogRecoveryReader::NOFLogRecoveryReader(NoFClient* nof_client)
+      : _nof_client(nof_client), _handle(), _prepared(false) {}
+
+  NOFLogRecoveryReader::~NOFLogRecoveryReader() { Cleanup(); }
+
+  NOFLOGStatus NOFLogRecoveryReader::Prepare(uint32_t max_outstanding) {
+    if (_nof_client == nullptr) {
+      return NOFLOGStatus::InvalidArguments;
+    }
+    if (_prepared) {
+      return NOFLOGStatus::Success;
+    }
+    if (_nof_client->prepare_local_io(max_outstanding) != 0) {
+      return NOFLOGStatus::IOError;
+    }
+    _prepared = true;
+    return NOFLOGStatus::Success;
+  }
+
+  NOFLOGStatus NOFLogRecoveryReader::Read(uint64_t byte_offset, void* buffer,
+                                          uint64_t size,
+                                          NoFIOEngineSource source) {
+    if (_nof_client == nullptr || buffer == nullptr || size == 0 ||
+        size > std::numeric_limits<uint32_t>::max()) {
+      return NOFLOGStatus::InvalidArguments;
+    }
+    NOFLOGStatus status = Prepare(1);
+    if (status != NOFLOGStatus::Success) {
+      return status;
+    }
+    _handle.impl = nullptr;
+    if (_nof_client->submit_prepared_local_read(
+            &_op, byte_offset, static_cast<uint32_t>(size), buffer, &_handle,
+            source) != 0) {
+      return NOFLOGStatus::IOError;
+    }
+    for (;;) {
+      _nof_client->poll_local_completions(0);
+      NoFIOCompletionStatus completion =
+          _nof_client->check_local_completion(_handle);
+      if (completion == NoFIOCompletionStatus::InProgress) {
+        port::AsmVolatilePause();
+        continue;
+      }
+      _nof_client->reap_prepared_local_io(&_handle);
+      _handle.impl = nullptr;
+      if (completion == NoFIOCompletionStatus::Succeeded) {
+        return NOFLOGStatus::Success;
+      }
+      return NOFLOGStatus::IOError;
+    }
+  }
+
+  void NOFLogRecoveryReader::Cleanup() {
+    if (_handle.impl != nullptr && _nof_client != nullptr) {
+      _nof_client->reap_prepared_local_io(&_handle);
+      _handle.impl = nullptr;
+    }
+    if (_prepared && _nof_client != nullptr) {
+      _nof_client->cleanup_local_io();
+      _prepared = false;
+    }
+  }
+
   NOFLog::NOFLog(NoFClient* nof_client, const DeviceInfo& info, const uint64_t min_lba, 
                     const uint64_t max_lba)
   : _nof_client(nof_client),
@@ -34,7 +102,7 @@ namespace NOF_LOG_NAMESPACE{
 
   NOFLog::~NOFLog() {
     if(_outstanding_requests){
-      NOFDB_LOG_ERROR("NOFLog: destory the log that still have async request to write\n");
+      NOFDB_LOG_ERROR("NOFLog: destroying log with outstanding async write requests\n");
     }
 
     if(_keep_async_buffer && _async_buffer != nullptr){
@@ -251,6 +319,21 @@ namespace NOF_LOG_NAMESPACE{
     return status;
   }
 
+  NOFLOGStatus NOFLog::ReadWithRecoveryReader(NOFLogRecoveryReader* reader,
+                                              uint64_t lba, void* buffer,
+                                              uint64_t size) {
+    if (reader == nullptr || buffer == nullptr || size == 0 ||
+        size % _lba_size != 0) {
+      return NOFLOGStatus::InvalidArguments;
+    }
+    if(nof_log_unlikely(lba < _min_lba ||
+                        lba + (size / _lba_size) > _max_lba)){
+      NOFDB_LOG_ERROR("NOFLog: recovery read out of log range\n");
+      return NOFLOGStatus::InvalidArguments;
+    }
+    return reader->Read(lba * _lba_size, buffer, size, NoFIOEngineSource::WAL);
+  }
+
   NOFLOGStatus NOFLog::DirectRead(const uint64_t lba, void* buffer,
                                   const uint64_t size, bool alligned) {
     NOFLOGStatus status = NOFLOGStatus::Success;
@@ -270,6 +353,13 @@ namespace NOF_LOG_NAMESPACE{
       return NOFLOGStatus::MemoryError;
     }
 
+    NOFLogRecoveryReader reader(_nof_client);
+    status = reader.Prepare(1);
+    if(nof_log_unlikely(status != NOFLOGStatus::Success)){
+      spdk_dma_free(dma_buffer);
+      return status;
+    }
+
     uint64_t start = 0;
     uint64_t step;
     uint64_t write_to_buffer_size;
@@ -282,7 +372,7 @@ namespace NOF_LOG_NAMESPACE{
         write_to_buffer_size = start + dma_buffer_size > size ? size - start : dma_buffer_size;
       }
 
-      status = ReadFromSPDKDirect(begin_lba, dma_buffer, step);
+      status = ReadWithRecoveryReader(&reader, begin_lba, dma_buffer, step);
       if(nof_log_unlikely(status != NOFLOGStatus::Success)){
         NOFDB_LOG_ERROR("NOFLog: DirectRead fails\n");
         break;
@@ -294,21 +384,6 @@ namespace NOF_LOG_NAMESPACE{
     }
     spdk_dma_free(dma_buffer);
     return status;
-  }
-
-  NOFLOGStatus NOFLog::ReadFromSPDKDirect(uint64_t lba, void* buffer,
-                                          uint64_t size) {
-    uint64_t offset = lba * _lba_size;
-    LogOperationCompletion completion;
-    completion.finished = false;
-    completion.error_code = 0;
-    _nof_client->submit_background_read<complete_function, LogOperationCompletion*>(
-        offset, size, buffer, LogCompleteFunction, &completion,
-        NoFIOEngineSource::WAL);
-    while(!completion.finished){
-      usleep(100);
-    }
-    return NOFLOGStatus::Success;
   }
 
   NOFLOGStatus NOFLog::ReadToBuffer(uint64_t lba, NOFLogBuffer* buffer,
@@ -332,6 +407,12 @@ namespace NOF_LOG_NAMESPACE{
       return status;
     }
 
+    NOFLogRecoveryReader reader(_nof_client);
+    status = reader.Prepare(1);
+    if(nof_log_unlikely(status != NOFLOGStatus::Success)){
+      return status;
+    }
+
     if(alligned_size != size){
       if(nof_log_unlikely(_memory_spill == nullptr)){
         NOFDB_LOG_ERROR("NOFLog: memory_spill is nullptr, can't flush buffer\n");
@@ -340,19 +421,26 @@ namespace NOF_LOG_NAMESPACE{
       uint64_t spill_size = _lba_size - (alligned_size - size);
       uint64_t full_blocks_size = alligned_size - _lba_size;
       if(full_blocks_size > 0){
-        status = ReadFromSPDKDirect(begin_lba, (char*)buffer_ptr + addr, full_blocks_size);
+        status = ReadWithRecoveryReader(&reader, begin_lba,
+                                        (char*)buffer_ptr + addr,
+                                        full_blocks_size);
       }
-      status = ReadFromSPDKDirect(begin_lba + full_blocks_size / _lba_size, _memory_spill, _lba_size);
+      if(status == NOFLOGStatus::Success){
+        status = ReadWithRecoveryReader(
+            &reader, begin_lba + full_blocks_size / _lba_size, _memory_spill,
+            _lba_size);
+      }
       if(status == NOFLOGStatus::Success){
         memcpy((char*)buffer_ptr + addr + full_blocks_size, _memory_spill, spill_size);
       }
     }else{
-      status = ReadFromSPDKDirect(begin_lba, (char*)buffer_ptr + addr, alligned_size);
+      status = ReadWithRecoveryReader(&reader, begin_lba,
+                                      (char*)buffer_ptr + addr, alligned_size);
     }
     return status;
   }
 
-  NOFLOGStatus NOFLog::DirectAppend(uint64_t* lba, void* buffer,
+  NOFLOGStatus NOFLog::AppendBlocking(uint64_t* lba, void* buffer,
                                     const uint64_t size, bool alligned) {
     NOFLOGStatus status = NOFLOGStatus::Success;
     uint64_t alligned_size = AllignSize(size, alligned);

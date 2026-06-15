@@ -97,8 +97,8 @@ endif()
 option(NOFDB_PLUGIN "allow the NOFDB plugin" ON)
 option(NOFDB_ENABLE_DIAGNOSTICS
   "Enable NoFDB internal diagnostics and request tracing instrumentation" OFF)
-option(NOFDB_DIRECT_SINGLE_PROCESS
-  "Build NoFDB for single-process direct YCSB diagnostics without WAL peer RDMA buffering" OFF)
+option(NOFDB_LOCAL_PROCESS_PROFILE
+  "Build NoFDB local-process performance profile without WAL peer RDMA buffering" OFF)
 option(NOFDB_CALCULATE_WRITE_AMPLIFICATION
   "Enable low-overhead NoFDB WAL/flush/compaction write byte counters" OFF)
 option(NOFDB_IO_ENGINE_BREAKDOWN_STATS
@@ -118,8 +118,8 @@ if(NOFDB_PLUGIN)
   if(NOFDB_ENABLE_DIAGNOSTICS)
     add_definitions(-DNOFDB_ENABLE_DIAGNOSTICS)
   endif()
-  if(NOFDB_DIRECT_SINGLE_PROCESS)
-    add_definitions(-DNOFDB_DIRECT_SINGLE_PROCESS)
+  if(NOFDB_LOCAL_PROCESS_PROFILE)
+    add_definitions(-DNOFDB_LOCAL_PROCESS_PROFILE)
   endif()
   if(NOFDB_CALCULATE_WRITE_AMPLIFICATION)
     add_definitions(-DNOFDB_CALCULATE_WRITE_AMPLIFICATION)
@@ -1098,6 +1098,25 @@ else()
 endif()
 
 set(NOFDB_SOURCES
+  db/nofdb/background/nofdb_background_config.cc
+  db/nofdb/background/nofdb_background_commit.cc
+  db/nofdb/background/nofdb_compaction_output.cc
+  db/nofdb/background/nofdb_compaction_plan.cc
+  db/nofdb/background/nofdb_compaction_reservation.cc
+  db/nofdb/background/nofdb_compaction_stream_input.cc
+  db/nofdb/background/nofdb_compaction_stream_merge.cc
+  db/nofdb/background/nofdb_background_core_affinity.cc
+  db/nofdb/background/nofdb_background_io.cc
+  db/nofdb/background/nofdb_flush_task.cc
+  db/nofdb/background/nofdb_l0_compaction_task.cc
+  db/nofdb/background/nofdb_ln_compaction_task.cc
+  db/nofdb/background/nofdb_reclaim_task.cc
+  db/nofdb/background/nofdb_background_task.cc
+  db/nofdb/background/nofdb_background_service.cc
+  db/nofdb/background/nofdb_background_stats.cc
+  db/nofdb/background/nofdb_background_worker.cc
+  db/nofdb/foreground/nofdb_foreground_owner.cc
+  db/nofdb/foreground/nofdb_foreground_routing.cc
   db/nofdb/io/nof_client.cc
   db/nofdb/io/nof_io_engine_stats.cc
   db/nofdb/io/nof_initiator.cc
@@ -1110,7 +1129,9 @@ set(NOFDB_SOURCES
   db/nofdb/space/nof_log_common.cc
   db/nofdb/space/nof_log_buffer.cc
   db/nofdb/space/nof_circle_log.cc
+  db/nofdb/meta/nofdb_current_pointer.cc
   db/nofdb/meta/nofdb_manifest.cc
+  db/nofdb/meta/nofdb_metadata_codec.cc
   db/nofdb/index/nofdb_version_set.cc
   db/nofdb/index/nofdb_version_edit.cc
   db/nofdb/index/nofdb_version.cc
@@ -1118,42 +1139,33 @@ set(NOFDB_SOURCES
   db/nofdb/index/nofdb_version_set_builder.cc
   db/nofdb/impl/nofdb_impl.cc
   db/nofdb/impl/nofdb_client_impl.cc
-  db/nofdb/impl/nofdb_direct_foreground_impl.cc
+  db/nofdb/impl/nofdb_owner_foreground_impl.cc
   db/nofdb/impl/nofdb_queued_foreground_impl.cc
   db/nofdb/impl/nofdb_impl_not_supported.cc
   db/nofdb/impl/nofdb_impl_diagnostics.cc
-  db/nofdb/impl/nofdb_impl_background.cc
-  db/nofdb/read/nofdb_async_read.cc
+  db/nofdb/read/nofdb_owner_read.cc
+  db/nofdb/read/nofdb_foreground_read.cc
   db/nofdb/read/nofdb_read_value_io.cc
   db/nofdb/memtable/nofdb_memtable.cc
   db/nofdb/table/nofdb_ln_sstable.cc
-  db/nofdb/table/nofdb_sstable_builder.cc
-  db/nofdb/table/nofdb_table_cache.cc
-  db/nofdb/table/iterators/db_iter.cc
-  db/nofdb/table/iterators/sstable_iterator_compressed.cc
-  db/nofdb/table/iterators/merging_iterator.cc
-  db/nofdb/table/iterators/sstable_ln_iterator.cc
-  db/nofdb/table/iterators/sstable_iterator.cc
+  db/nofdb/table/nofdb_sstable_async_io.cc
+  db/nofdb/table/nofdb_sstable_build_context.cc
+  db/nofdb/table/nofdb_sstable_footer.cc
+  db/nofdb/table/nofdb_sstable_format.cc
+  db/nofdb/table/nofdb_sstable_stream_decoder.cc
   db/nofdb/table/nofdb_sstable_manager.cc
   db/nofdb/table/nofdb_sstable_reader.cc
   db/nofdb/table/nofdb_l0_sstable.cc
   db/nofdb/table/nofdb_sstable.cc
-  db/nofdb/wal/rdma/rdma_node.cc
-  db/nofdb/wal/rdma/rdma_common.cc
-	  db/nofdb/wal/rdma/rdma_control_block.cc
 	  db/nofdb/wal/nofdb_wal.cc
 	  db/nofdb/wal/nofdb_wal_pipeline.cc
-	  db/nofdb/wal/nofdb_committer.cc
+	  db/nofdb/wal/nofdb_wal_record.cc
   db/nofdb/utils/nofdb_diagnostics.cc
   db/nofdb/utils/nofdb_logger.cc
   db/impl_change/impl_change.cc
-  db/nofdb/table/iterators/table_cache_iterator.cc
-  db/nofdb/table/iterators/scan_iterator.cc
-  db/nofdb/table/iterators/memtable_user_key_iterator.cc
   db/nofdb/table/nofdb_index_cache.cc
+  db/nofdb/table/nofdb_sstable_index_cache.cc
   db/nofdb/table/nofdb_index_compressed.cc
-  db/nofdb/table/nofdb_global_index_cache.cc
-  db/nofdb/table/nofdb_flatmap_cache.cc
 )
 
 ##### brpc ######

@@ -8,11 +8,10 @@
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/memtable/nofdb_memtable.h"
 #include "db/nofdb/space/nof_append_log.h"
-#include "db/nofdb/wal/nofdb_committer.h"
+#include "db/nofdb/wal/nofdb_wal_state.h"
 #include "db/nofdb/wal/nofdb_wal.h"
 #include "db/nofdb/wal/nofdb_wal_spinlock.h"
 #include "db/nofdb/ref_counter.h"
-#include "db/nofdb/wal/rdma/rdma_control_block.h"
 #include "port/port.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
@@ -36,9 +35,15 @@ class NoFDBWALManager : public RefCounter {
   Status NewWAL(NoFDBWAL* before_wal, NoFDBWAL** wal, uint64_t thread_id, uint64_t version);
   Status NewThreadWAL(NoFDBWAL* before_wal, NoFDBWAL** wal,
                       uint64_t thread_id, uint64_t version);
-  Status ResetOldWALs();
-  Status ResetAllForFreshOpen();
-  Status Recover(NoFDBMemtable* mem, SequenceNumber* seq);
+  Status TryStartWALReclaim(NoFDBWAL** wal);
+  Status CompleteWALReclaim(NoFDBWAL* wal);
+  void AbortWALReclaim(NoFDBWAL* wal);
+  Status ResetAllForFreshOpenDestructive();
+  Status RecoverFromMetadataState(const NoFDBOwnerWALStateEntry& state,
+                                  NoFDBMemtable* mem, SequenceNumber* seq);
+  Status ExportOwnerWALState(uint32_t owner_id,
+                             NoFDBOwnerWALStateEntry* state);
+  uint64_t NextGeneration() const { return next_generation_; }
 
   std::vector<std::pair<std::string, const TimingCounter>> GetAdditionalWALStatistics();
 
@@ -57,12 +62,6 @@ class NoFDBWALManager : public RefCounter {
     AddClientBytes(wal->GetClientBytes());
     AddWalWriteBytes(wal->GetWalWriteBytes());
   }
-  NOFRdmaControlBlock* GetRdmaBlock() {
-    return _rdma_block;
-  }
-  NOFLOG::NOFLogBuffer* GetBuffers() {
-    return _buffers;
-  }
 
  private:
   void AddClientBytes(uint64_t size){
@@ -75,13 +74,13 @@ class NoFDBWALManager : public RefCounter {
   size_t wal_head_;
   size_t wal_tail_;
   NoFDBWAL* current_wal_;
-  NOFLOG::NOFLogBuffer* _buffers;
+  NoFDBWAL* reset_in_progress_;
   uint8_t _whoami;
-  NOFRdmaControlBlock* _rdma_block;
   uint64_t _is_degraded_service;
   uint64_t _whoami_of_current_process;
   uint64_t _client_write_bytes;
   uint64_t _wal_write_bytes;
+  uint64_t next_generation_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

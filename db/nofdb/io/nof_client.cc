@@ -270,8 +270,11 @@ class NoFLocalIOEngine {
 public:
   explicit NoFLocalIOEngine(NoFInitiator* initiator) : initiator_(initiator) {}
 
-  int prepare() {
+  int prepare(uint32_t max_outstanding) {
     if (prepared_) {
+      if (max_outstanding > outstanding_ops_.capacity()) {
+        outstanding_ops_.reserve(max_outstanding);
+      }
       return 0;
     }
     static std::mutex prepare_mutex;
@@ -284,6 +287,9 @@ public:
       std::cerr << "NoF local I/O engine failed to create poll group"
                 << std::endl;
       return -1;
+    }
+    if (max_outstanding > 0) {
+      outstanding_ops_.reserve(max_outstanding);
     }
 
     for (node_id_t node_id : initiator_->get_node_ids()) {
@@ -567,72 +573,9 @@ void NoFClient::send_subops_to_initiator(NoFOpBase* nof_op) {
   }
 }
 
-int NoFClient::submit_local_replicated_write_batch(
-    const std::vector<NoFIORequest>& batch_ios){
-  if(!is_flush_compaction_) return -1; // not support
-
-  LocalConnManager* local_conn_manager = get_local_conn_mananger(initiator_);
-
-  std::vector<NoFSubOp*> submit_subops; // vector 为临时变量, 本次任务完成后释放, subop 的生命周期由 OP 管理
-  for(auto single_io : batch_ios){
-    NoFOpBase* nof_op = new NoFOp<decltype(&local_cb_fn), local_cb_ctx*>(NoFOpCode::Write, 
-                                                                         single_io.offset, single_io.len, single_io.buffer,
-                                                                         local_cb_fn, local_conn_manager->GetCtx(),
-                                                                         single_io.source);
-    // construct replication
-    nof_subop_vec nof_subops;
-    for (node_id_t node_id: node_ids_) {
-      nof_subops.emplace_back(this, node_id, nof_op, true,
-                              NoFSubOpRetryPolicy::NoRetry);
-    }
-    local_conn_manager->GetCtx()->num_running++;
-    nof_op->set_subops(std::move(nof_subops));
-    NoFIOEngineRecordSubmit(single_io.source, NoFOpCode::Write,
-                            single_io.len);
-    // add to submit_subops
-    uint64_t subop_num = nof_op->get_subop_num();
-    for(unsigned i = 0; i < subop_num; ++i) {
-      submit_subops.emplace_back(nof_op->get_subop(i));
-    }
-  }
-  return local_conn_manager->submit(submit_subops);
-}
-
-int NoFClient::submit_local_read_batch(
-    const std::vector<NoFIORequest>& batch_ios){
-  if(!is_flush_compaction_) return -1; // not support
-
-  LocalConnManager* local_conn_manager = get_local_conn_mananger(initiator_);
-
-  std::vector<NoFSubOp*> submit_subops; // vector 为临时变量, 本次任务完成后释放, subop 的生命周期由 OP 管理
-  for(auto single_io : batch_ios){
-    NoFOpBase* nof_op = new NoFOp<decltype(&local_cb_fn), local_cb_ctx*>(NoFOpCode::Read,
-                                                                         single_io.offset, single_io.len, single_io.buffer,
-                                                                         local_cb_fn, local_conn_manager->GetCtx(),
-                                                                         single_io.source);
-    // construct replication
-    nof_subop_vec nof_subops;
-    nof_subops.emplace_back(this, whoami_, nof_op, true,
-                            NoFSubOpRetryPolicy::NoRetry); // TODO: Load Balance
-    nof_op->set_subops(std::move(nof_subops));
-    NoFIOEngineRecordSubmit(single_io.source, NoFOpCode::Read,
-                            single_io.len);
-    // add to submit_subops
-    submit_subops.emplace_back(nof_op->get_subop(0));
-    local_conn_manager->GetCtx()->num_running++;
-  }
-  return local_conn_manager->submit(submit_subops);
-}
-
-int NoFClient::wait_local_batch(){
-  if(!is_flush_compaction_) return -1; // not support
-  LocalConnManager* local_conn_manager = get_local_conn_mananger(initiator_);
-  return local_conn_manager->poll_completion();
-}
-
-int NoFClient::prepare_local_io(){
+int NoFClient::prepare_local_io(uint32_t max_outstanding){
   NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
-  return local_engine->prepare();
+  return local_engine->prepare(max_outstanding);
 }
 
 void NoFClient::cleanup_local_io(){
@@ -838,8 +781,8 @@ void NoFClient::nof_subop_cb(NoFSubOp* subop, NoFSubOpRetCode rc)
   if (rc == NoFSubOpRetCode::IOError) {
     nof_op->set_canceled();
   }
-  double rd_timeout = 5;  // FIXME : set by config
-  double wt_timeout = 60; // FIXME : set by config
+  double rd_timeout = 5;  // FUP-002: move lower I/O timeout policy to config.
+  double wt_timeout = 60; // FUP-002: move lower I/O timeout policy to config.
   double timeout = (nof_op->get_op_code() == NoFOpCode::Read)? rd_timeout : wt_timeout;
   auto duration = std::chrono::steady_clock::now() - nof_op->get_create_time();
   double duration_s = std::chrono::duration<double>(duration).count();

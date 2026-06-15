@@ -5,26 +5,15 @@
 
 #include <spdk/env.h>
 
-#include "db/nofdb/wal/nofdb_committer.h"
 #include "db/nofdb/wal/nofdb_wal.h"
 #include "db/nofdb/wal/nofdb_wal_record.h"
-#include "util/coding.h"
-#include "util/crc32c.h"
 
 namespace ROCKSDB_NAMESPACE {
 
 namespace {
 
-uint64_t ClientPayloadBytes(const Slice* data, const Slice* key,
-                            const Slice* value,
-                            const NoFDBPutRecord* records,
+uint64_t ClientPayloadBytes(const NoFDBPutRecord* records,
                             uint32_t record_count) {
-  if (data != nullptr) {
-    return data->size();
-  }
-  if (key != nullptr && value != nullptr) {
-    return key->size() + value->size();
-  }
   uint64_t bytes = 0;
   if (records != nullptr) {
     for (uint32_t i = 0; i < record_count; ++i) {
@@ -64,36 +53,18 @@ NoFDBWALPipelineState::~NoFDBWALPipelineState() {
   }
 }
 
-Status NoFDBWALPipelineState::Submit(
-    NoFDBWAL* wal, const Slice& data, uint64_t thread_id,
-    uint64_t sequence_nr, uint32_t wal_version,
-    NoFDBWALAppendTicket* public_ticket) {
-  return SubmitRecord(wal, &data, nullptr, nullptr, nullptr, 0, thread_id,
-                      sequence_nr, wal_version, public_ticket);
-}
-
-Status NoFDBWALPipelineState::SubmitPut(
-    NoFDBWAL* wal, const Slice& key, const Slice& value, uint64_t thread_id,
-    uint64_t sequence_nr, uint32_t wal_version,
-    NoFDBWALAppendTicket* public_ticket) {
-  return SubmitRecord(wal, nullptr, &key, &value, nullptr, 0, thread_id,
-                      sequence_nr, wal_version, public_ticket);
-}
-
-Status NoFDBWALPipelineState::SubmitPutBatch(
+Status NoFDBWALPipelineState::SubmitOpBatch(
     NoFDBWAL* wal, const NoFDBPutRecord* records, uint32_t record_count,
-    uint64_t thread_id, uint32_t wal_version,
-    NoFDBWALAppendTicket* public_ticket) {
+    uint64_t thread_id, NoFDBWALAppendTicket* public_ticket) {
   const uint64_t first_sequence =
       record_count == 0 || records == nullptr ? 0 : records[0].sequence;
-  return SubmitRecord(wal, nullptr, nullptr, nullptr, records, record_count,
-                      thread_id, first_sequence, wal_version, public_ticket);
+  return SubmitRecord(wal, records, record_count, thread_id, first_sequence,
+                      public_ticket);
 }
 
 Status NoFDBWALPipelineState::SubmitRecord(
-    NoFDBWAL* wal, const Slice* data, const Slice* key, const Slice* value,
-    const NoFDBPutRecord* records, uint32_t record_count, uint64_t thread_id,
-    uint64_t sequence_nr, uint32_t wal_version,
+    NoFDBWAL* wal, const NoFDBPutRecord* records, uint32_t record_count,
+    uint64_t thread_id, uint64_t sequence_nr,
     NoFDBWALAppendTicket* public_ticket) {
   if (wal == nullptr || public_ticket == nullptr || public_ticket->impl_ != nullptr) {
     return Status::InvalidArgument("invalid WAL append ticket");
@@ -112,43 +83,34 @@ Status NoFDBWALPipelineState::SubmitRecord(
   }
   if (thread_state->frontier_poisoned) {
     return thread_state->frontier_status.ok()
-               ? Status::IOError("WAL direct frontier is poisoned")
+               ? Status::IOError("WAL foreground frontier is poisoned")
                : thread_state->frontier_status;
   }
 
   uint64_t logical_len = 0;
   uint64_t aligned_len = 0;
-  if (data != nullptr) {
-    logical_len = KHeaderWAL + KHeaderEntry + data->size();
-    aligned_len = Align(logical_len);
-  } else if (key != nullptr && value != nullptr) {
-    status = nofdb_wal_record::CompactPutWALSize(
-        *key, *value, wal_block_size_, &logical_len, &aligned_len);
-    if (!status.ok()) {
-      return status;
-    }
-  } else if (records != nullptr && record_count > 0) {
-    status = nofdb_wal_record::CompactPutBatchWALSize(
-        records, record_count, wal_block_size_, &logical_len, &aligned_len);
-    if (!status.ok()) {
-      return status;
-    }
-  } else {
-    return Status::InvalidArgument("invalid WAL direct record input");
+  if (records == nullptr || record_count == 0) {
+    return Status::InvalidArgument("invalid WAL foreground op batch input");
+  }
+  status = nofdb_wal_record::PointBatchWALSize(
+      records, record_count, wal_block_size_, &logical_len, &aligned_len);
+  if (!status.ok()) {
+    return status;
   }
   if (aligned_len > slot_size_) {
-    return Status::InvalidArgument("WAL direct record exceeds slot capacity");
+    return Status::InvalidArgument(
+        "WAL foreground op batch exceeds slot capacity");
   }
 
   Poll(thread_id, poll_budget_);
   Slot* slot = AcquireSlot(thread_state);
   if (slot == nullptr) {
-    return Status::Busy("no free WAL direct pipeline slot");
+    return Status::Busy("no free WAL foreground pipeline slot");
   }
   Ticket* ticket = AcquireTicket(thread_state);
   if (ticket == nullptr) {
     thread_state->free_slots.push_back(slot->pool_index);
-    return Status::Busy("no free WAL direct pipeline slot");
+    return Status::Busy("no free WAL foreground pipeline slot");
   }
 
   slot->state = SlotState::Encoding;
@@ -162,20 +124,20 @@ Status NoFDBWALPipelineState::SubmitRecord(
   ticket->aligned_len = aligned_len;
 
   uint64_t reserved_offset = 0;
-  status = wal->ReserveDirectRange(aligned_len, &reserved_offset);
+  uint64_t wal_generation = 0;
+  uint64_t record_index = 0;
+  status = wal->ReserveForegroundRecord(aligned_len, &reserved_offset,
+                                        &wal_generation, &record_index);
   if (!status.ok()) {
     ReleaseTicket(ticket);
     return status;
   }
   ticket->reserved_offset = reserved_offset;
+  ticket->wal_generation = wal_generation;
+  ticket->record_index = record_index;
 
-  if (data != nullptr) {
-    status = EncodeRecord(slot, *data, sequence_nr, wal_version);
-  } else if (key != nullptr && value != nullptr) {
-    status = EncodePutRecord(slot, *key, *value, sequence_nr, wal_version);
-  } else if (records != nullptr && record_count > 0) {
-    status = EncodePutBatchRecord(slot, records, record_count, wal_version);
-  }
+  status = EncodeOpBatchRecord(slot, records, record_count, wal_generation,
+                               record_index);
   if (!status.ok()) {
     ReleaseTicket(ticket);
     return status;
@@ -196,8 +158,8 @@ Status NoFDBWALPipelineState::SubmitRecord(
     return ticket->status;
   }
   if (NoFDBConfig::calculate_write_amplification) {
-    wal->_client_write_bytes[thread_id] += ClientPayloadBytes(
-        data, key, value, records, record_count);
+    wal->_client_write_bytes[thread_id] +=
+        ClientPayloadBytes(records, record_count);
     wal->_wal_write_bytes[thread_id] += slot->aligned_len;
   }
 
@@ -231,7 +193,7 @@ Status NoFDBWALPipelineState::Check(NoFDBWALAppendTicket* public_ticket,
       ticket->state == TicketState::Persisted) {
     ticket->state = TicketState::Failed;
     ticket->status = thread_state->frontier_status.ok()
-                         ? Status::IOError("WAL direct frontier is poisoned")
+                         ? Status::IOError("WAL foreground frontier is poisoned")
                          : thread_state->frontier_status;
   }
   if (IsReadyToAck(ticket)) {
@@ -239,31 +201,6 @@ Status NoFDBWALPipelineState::Check(NoFDBWALAppendTicket* public_ticket,
     return ticket->status;
   }
   return Status::OK();
-}
-
-Status NoFDBWALPipelineState::Wait(NoFDBWALAppendTicket* public_ticket) {
-  if (public_ticket == nullptr || public_ticket->impl_ == nullptr) {
-    return Status::InvalidArgument("invalid WAL append ticket wait");
-  }
-  auto* ticket = reinterpret_cast<Ticket*>(public_ticket->impl_);
-  ThreadState* thread_state = GetThreadState(ticket->thread_id);
-  Status status = ValidateThreadOwner(thread_state);
-  if (!status.ok()) {
-    return status;
-  }
-
-  while (!IsReadyToAck(ticket)) {
-    Poll(ticket->thread_id, poll_budget_);
-    if (thread_state != nullptr && thread_state->frontier_poisoned &&
-        ticket->state == TicketState::Persisted) {
-      ticket->state = TicketState::Failed;
-      ticket->status = thread_state->frontier_status.ok()
-                           ? Status::IOError("WAL direct frontier is poisoned")
-                           : thread_state->frontier_status;
-      break;
-    }
-  }
-  return ticket->status;
 }
 
 void NoFDBWALPipelineState::Reap(NoFDBWALAppendTicket* public_ticket) {
@@ -360,7 +297,7 @@ Status NoFDBWALPipelineState::InitThreadState(ThreadState* state) {
     slot.capacity = slot_size_;
     slot.buffer = spdk_dma_zmalloc(slot.capacity, wal_block_size_, nullptr);
     if (slot.buffer == nullptr) {
-      return Status::MemoryLimit("allocate WAL direct DMA slot failed");
+      return Status::MemoryLimit("allocate WAL foreground DMA slot failed");
     }
     std::memset(slot.buffer, 0, slot.capacity);
     state->free_slots.push_back(i);
@@ -383,7 +320,7 @@ Status NoFDBWALPipelineState::ValidateThreadOwner(ThreadState* state) {
   }
   if (state->owner_thread != current_thread) {
     return Status::InvalidArgument(
-        "WAL direct pipeline handle used from a different OS thread");
+        "WAL foreground pipeline handle used from a different OS thread");
   }
   return Status::OK();
 }
@@ -408,60 +345,16 @@ NoFDBWALPipelineState::Ticket* NoFDBWALPipelineState::AcquireTicket(
   return &state->tickets[index];
 }
 
-Status NoFDBWALPipelineState::EncodeRecord(Slot* slot, const Slice& data,
-                                           uint64_t sequence_nr,
-                                           uint32_t wal_version) {
-  if (slot == nullptr || slot->buffer == nullptr) {
-    return Status::InvalidArgument("invalid WAL direct slot");
-  }
-  const uint64_t logical_len = KHeaderWAL + KHeaderEntry + data.size();
-  const uint64_t aligned_len = Align(logical_len);
-  if (aligned_len > slot->capacity) {
-    return Status::InvalidArgument("WAL direct record exceeds slot capacity");
-  }
-
-  std::memset(slot->buffer, 0, aligned_len);
-  auto* out = reinterpret_cast<char*>(slot->buffer);
-  EncodeFixed16(out, 0xff);
-  EncodeFixed32(out + 2, wal_version);
-  EncodeFixed64(out + 2 + 4 + 4, data.size() + KHeaderEntry);
-  EncodeFixed64(out + KHeaderWAL, data.size());
-  EncodeFixed64(out + KHeaderWAL + 8, sequence_nr);
-  std::memcpy(out + KHeaderWAL + KHeaderEntry, data.data(), data.size());
-  uint32_t crc =
-      crc32c::Value(out + KHeaderWAL, data.size() + KHeaderEntry);
-  crc = crc32c::Mask(crc);
-  EncodeFixed32(out + 2 + 4, crc);
-
-  slot->logical_len = logical_len;
-  slot->aligned_len = aligned_len;
-  return Status::OK();
-}
-
-Status NoFDBWALPipelineState::EncodePutRecord(Slot* slot, const Slice& key,
-                                              const Slice& value,
-                                              uint64_t sequence_nr,
-                                              uint32_t wal_version) {
-  if (slot == nullptr || slot->buffer == nullptr) {
-    return Status::InvalidArgument("invalid WAL direct slot");
-  }
-  char* out = reinterpret_cast<char*>(slot->buffer);
-  Status status = nofdb_wal_record::EncodeCompactPutWALRecord(
-      out, slot->capacity, wal_block_size_, wal_version, sequence_nr, key,
-      value, &slot->logical_len, &slot->aligned_len);
-  return status;
-}
-
-Status NoFDBWALPipelineState::EncodePutBatchRecord(
+Status NoFDBWALPipelineState::EncodeOpBatchRecord(
     Slot* slot, const NoFDBPutRecord* records, uint32_t record_count,
-    uint32_t wal_version) {
+    uint64_t wal_generation, uint64_t record_index) {
   if (slot == nullptr || slot->buffer == nullptr) {
-    return Status::InvalidArgument("invalid WAL direct slot");
+    return Status::InvalidArgument("invalid WAL foreground slot");
   }
   char* out = reinterpret_cast<char*>(slot->buffer);
-  Status status = nofdb_wal_record::EncodeCompactPutBatchWALRecord(
-      out, slot->capacity, wal_block_size_, wal_version, records, record_count,
-      &slot->logical_len, &slot->aligned_len);
+  Status status = nofdb_wal_record::EncodePointBatchWALRecord(
+      out, slot->capacity, wal_block_size_, wal_generation, record_index,
+      records, record_count, &slot->logical_len, &slot->aligned_len);
   return status;
 }
 
@@ -502,6 +395,8 @@ void NoFDBWALPipelineState::ReleaseTicket(Ticket* ticket) {
   ticket->pool_index = ticket_pool_index;
   ticket->thread_id = 0;
   ticket->sequence_nr = 0;
+  ticket->wal_generation = 0;
+  ticket->record_index = 0;
   ticket->reserved_offset = 0;
   ticket->logical_len = 0;
   ticket->aligned_len = 0;
@@ -525,15 +420,17 @@ void NoFDBWALPipelineState::MarkCompleted(
       break;
     case NoFIOCompletionStatus::Failed:
       ticket->state = TicketState::Failed;
-      ticket->status = Status::IOError("WAL direct NoF completion failed");
+      ticket->status = Status::IOError("WAL foreground NoF completion failed");
       break;
     case NoFIOCompletionStatus::Canceled:
       ticket->state = TicketState::Failed;
-      ticket->status = Status::Incomplete("WAL direct NoF completion canceled");
+      ticket->status =
+          Status::Incomplete("WAL foreground NoF completion canceled");
       break;
     case NoFIOCompletionStatus::Invalid:
       ticket->state = TicketState::Failed;
-      ticket->status = Status::InvalidArgument("invalid WAL direct NoF handle");
+      ticket->status =
+          Status::InvalidArgument("invalid WAL foreground NoF handle");
       break;
     case NoFIOCompletionStatus::InProgress:
     default:
@@ -545,10 +442,12 @@ void NoFDBWALPipelineState::AdvanceDurableFrontier(ThreadState* state) {
   if (state == nullptr || state->frontier_poisoned) {
     return;
   }
-  while (!state->frontier_queue.empty()) {
+  const size_t frontier_count = state->frontier_queue.size();
+  for (size_t i = 0; i < frontier_count && !state->frontier_queue.empty();
+       ++i) {
     Ticket* ticket = state->frontier_queue.front();
+    state->frontier_queue.pop_front();
     if (ticket == nullptr) {
-      state->frontier_queue.pop_front();
       continue;
     }
     if (ticket->state == TicketState::Persisted) {
@@ -556,16 +455,16 @@ void NoFDBWALPipelineState::AdvanceDurableFrontier(ThreadState* state) {
       ticket->in_frontier_queue = false;
       state->durable_ticket_id = ticket->ticket_id;
       state->durable_head_offset = ticket->reserved_offset + ticket->aligned_len;
-      state->frontier_queue.pop_front();
       continue;
     }
     if (ticket->state == TicketState::Failed) {
-      state->frontier_poisoned = true;
       state->frontier_status =
-          ticket->status.ok() ? Status::IOError("WAL direct append failed")
+          ticket->status.ok() ? Status::IOError("WAL foreground append failed")
                               : ticket->status;
+      ticket->in_frontier_queue = false;
+      continue;
     }
-    break;
+    state->frontier_queue.push_back(ticket);
   }
 }
 
@@ -585,96 +484,73 @@ void NoFDBWALPipelineState::RemoveFromFrontierQueue(ThreadState* state,
   ticket->in_frontier_queue = false;
 }
 
-Status NoFDBWAL::SubmitDirectForegroundAppend(
-    const Slice& data, uint64_t thread_id, uint64_t sequence_nr,
-    NoFDBWALAppendTicket* ticket) {
-  if (_direct_pipeline == nullptr) {
-    std::lock_guard<std::mutex> guard(_direct_pipeline_mu);
-    if (_direct_pipeline == nullptr) {
-      _direct_pipeline.reset(new NoFDBWALPipelineState(
-          _thread_num, _buffsize, NoFDBConfig::wal_direct_pipeline_slot_size,
-          NoFDBConfig::wal_direct_pipeline_slot_count,
-          NoFDBConfig::wal_direct_pipeline_poll_budget, _nof_client));
-    }
-  }
-  return _direct_pipeline->Submit(this, data, thread_id, sequence_nr, _version,
-                                  ticket);
-}
-
-Status NoFDBWAL::SubmitDirectForegroundPut(
-    const Slice& key, const Slice& value, uint64_t thread_id,
-    uint64_t sequence_nr, NoFDBWALAppendTicket* ticket) {
-  if (_direct_pipeline == nullptr) {
-    std::lock_guard<std::mutex> guard(_direct_pipeline_mu);
-    if (_direct_pipeline == nullptr) {
-      _direct_pipeline.reset(new NoFDBWALPipelineState(
-          _thread_num, _buffsize, NoFDBConfig::wal_direct_pipeline_slot_size,
-          NoFDBConfig::wal_direct_pipeline_slot_count,
-          NoFDBConfig::wal_direct_pipeline_poll_budget, _nof_client));
-    }
-  }
-  return _direct_pipeline->SubmitPut(this, key, value, thread_id, sequence_nr,
-                                     _version, ticket);
-}
-
-Status NoFDBWAL::SubmitDirectForegroundPutBatch(
+Status NoFDBWAL::SubmitForegroundOpBatch(
     const NoFDBPutRecord* records, uint32_t record_count, uint64_t thread_id,
     NoFDBWALAppendTicket* ticket) {
-  if (_direct_pipeline == nullptr) {
-    std::lock_guard<std::mutex> guard(_direct_pipeline_mu);
-    if (_direct_pipeline == nullptr) {
-      _direct_pipeline.reset(new NoFDBWALPipelineState(
-          _thread_num, _buffsize, NoFDBConfig::wal_direct_pipeline_slot_size,
-          NoFDBConfig::wal_direct_pipeline_slot_count,
-          NoFDBConfig::wal_direct_pipeline_poll_budget, _nof_client));
+  if (_foreground_pipeline == nullptr) {
+    std::lock_guard<std::mutex> guard(_foreground_pipeline_mu);
+    if (_foreground_pipeline == nullptr) {
+      _foreground_pipeline.reset(new NoFDBWALPipelineState(
+          _thread_num, _buffsize, NoFDBConfig::wal_foreground_pipeline_slot_size,
+          NoFDBConfig::wal_foreground_pipeline_slot_count,
+          NoFDBConfig::wal_foreground_pipeline_poll_budget, _nof_client));
     }
   }
-  return _direct_pipeline->SubmitPutBatch(this, records, record_count,
-                                          thread_id, _version, ticket);
+  return _foreground_pipeline->SubmitOpBatch(this, records, record_count,
+                                             thread_id, ticket);
 }
 
-Status NoFDBWAL::WaitDirectForegroundAppend(NoFDBWALAppendTicket* ticket) {
-  if (_direct_pipeline == nullptr) {
-    return Status::InvalidArgument("WAL direct pipeline is not initialized");
-  }
-  return _direct_pipeline->Wait(ticket);
-}
-
-Status NoFDBWAL::CheckDirectForegroundAppend(NoFDBWALAppendTicket* ticket,
+Status NoFDBWAL::CheckForegroundAppend(NoFDBWALAppendTicket* ticket,
                                              bool* durable) {
-  if (_direct_pipeline == nullptr) {
-    return Status::InvalidArgument("WAL direct pipeline is not initialized");
+  if (_foreground_pipeline == nullptr) {
+    return Status::InvalidArgument("WAL foreground pipeline is not initialized");
   }
-  return _direct_pipeline->Check(ticket, durable);
+  return _foreground_pipeline->Check(ticket, durable);
 }
 
-void NoFDBWAL::ReapDirectForegroundAppend(NoFDBWALAppendTicket* ticket) {
-  if (_direct_pipeline == nullptr) {
+void NoFDBWAL::ReapForegroundAppend(NoFDBWALAppendTicket* ticket) {
+  if (_foreground_pipeline == nullptr) {
     return;
   }
-  _direct_pipeline->Reap(ticket);
+  _foreground_pipeline->Reap(ticket);
 }
 
-uint32_t NoFDBWAL::PollDirectForegroundAppend(uint64_t thread_id,
+uint32_t NoFDBWAL::PollForegroundAppend(uint64_t thread_id,
                                               uint32_t budget) {
-  if (_direct_pipeline == nullptr) {
+  if (_foreground_pipeline == nullptr) {
     return 0;
   }
-  return _direct_pipeline->Poll(thread_id, budget);
+  return _foreground_pipeline->Poll(thread_id, budget);
 }
 
-Status NoFDBWAL::ReserveDirectRange(uint64_t aligned_len,
-                                    uint64_t* byte_offset) {
+Status NoFDBWAL::ReserveForegroundRecord(uint64_t aligned_len,
+                                         uint64_t* byte_offset,
+                                         uint64_t* wal_generation,
+                                         uint64_t* record_index) {
   _lock->lock();
   if (!_log.SpaceLeft(aligned_len, true)) {
     if (byte_offset != nullptr) {
       *byte_offset = 0;
     }
+    if (wal_generation != nullptr) {
+      *wal_generation = 0;
+    }
+    if (record_index != nullptr) {
+      *record_index = 0;
+    }
     _lock->unlock();
-    return Status::Busy("NoFDB WAL direct append range is full");
+    return Status::Busy("NoFDB WAL foreground append range is full");
   }
   Status status = FromStatus(_log.ReserveAppendRange(aligned_len, byte_offset,
                                                      nullptr, true));
+  if (status.ok()) {
+    if (wal_generation != nullptr) {
+      *wal_generation = _generation;
+    }
+    if (record_index != nullptr) {
+      *record_index = _next_record_index++;
+    }
+  }
   _lock->unlock();
   return status;
 }

@@ -1,6 +1,10 @@
 #ifndef NOFDB_VERSION_EDIT_H
 #define NOFDB_VERSION_EDIT_H
 
+#include <set>
+#include <utility>
+#include <vector>
+
 #include "db/dbformat.h"
 #include "db/nofdb/index/nofdb_version.h"
 
@@ -8,6 +12,7 @@
 #include "db/nofdb/ref_counter.h"
 #include "db/nofdb/table/nofdb_sstable_manager.h"
 #include "db/nofdb/meta/nofdb_metadata.h"
+#include "db/nofdb/wal/nofdb_wal_state.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "util/coding_lean.h"
@@ -65,10 +70,15 @@ class NoFDBVersionEdit {
   void AddDeletedSSTable(uint8_t level, const SSMetaData& meta) {
     deleted_ss_pers_.push_back(std::make_pair(level, meta));
   }
+  void RemoveDeletedSSTable(uint8_t level, const SSMetaData& meta);
+  void SetOwnerWALState(const NoFDBWALRecoveredState& state);
 
  private:
   friend class NoFDBVersionSet;
-  friend class NoFDBCompaction;
+  friend class NoFDBL0CompactionTask;
+  friend class NoFDBL0ReclaimTask;
+  friend class NoFDBLNCompactionTask;
+  friend class NoFDBLNReclaimTask;
 
   std::vector<std::pair<uint8_t, SSMetaData>> new_ss_;
   DeletedZoneSet deleted_ss_;
@@ -77,6 +87,7 @@ class NoFDBVersionEdit {
   DeletedZoneRange deleted_range_;
   bool has_deleted_range_;
   std::vector<std::pair<uint8_t, SSMetaData>> deleted_ss_pers_;
+  DeletedZoneSet removed_deleted_ss_;
 
   std::vector<std::pair<uint8_t, InternalKey>> compact_pointers_;
 
@@ -86,6 +97,8 @@ class NoFDBVersionEdit {
   bool has_comparator_;
   uint64_t ss_number;
   bool has_next_ss_number;
+  NoFDBWALRecoveredState owner_wal_state_;
+  bool has_owner_wal_state_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -13,13 +13,13 @@ namespace ROCKSDB_NAMESPACE {
 
 NoFDBMemtable::NoFDBMemtable(const DBOptions& db_options,
                              const InternalKeyComparator& ikc,
-                             const size_t buffer_size)
+                             const size_t target_size_bytes)
     : _options(db_options, ColumnFamilyOptions()),
       _ioptions(_options),
-      _write_buffer_size(buffer_size),
-      _wb(buffer_size),
+      _target_size_bytes(target_size_bytes),
+      _wb(target_size_bytes),
       _arena(){
-  _options.write_buffer_size = _write_buffer_size;
+  _options.write_buffer_size = _target_size_bytes;
   MutableCFOptions cfopts = MutableCFOptions(_options);
   // reuse the memtable implementation of rocksdb
   _mem = new ColumnFamilyMemTablesDefault(
@@ -31,11 +31,6 @@ NoFDBMemtable::~NoFDBMemtable() {
   _mem->GetMemTable()->Unref();
   delete _mem->GetMemTable();
   delete _mem;
-}
-
-Status NoFDBMemtable::Write(const WriteOptions& options, WriteBatch* updates) 
-{
-  return WriteBatchInternal::InsertInto(updates, this->_mem, nullptr, nullptr, false, 0, nullptr, true);
 }
 
 Status NoFDBMemtable::Put(const WriteOptions& options, const Slice& key,
@@ -50,18 +45,37 @@ Status NoFDBMemtable::Put(const WriteOptions& options, const Slice& key,
   return status;
 }
 
-Status NoFDBMemtable::PutBatch(const WriteOptions& options,
-                               const NoFDBPutRecord* records,
-                               size_t record_count) {
+Status NoFDBMemtable::Delete(const WriteOptions& options, const Slice& key,
+                             SequenceNumber sequence) {
+  (void)options;
+  MemTablePostProcessInfo post_process_info;
+  Status status = _mem->GetMemTable()->Add(
+      sequence, kTypeDeletion, key, Slice(), nullptr, true,
+      &post_process_info);
+  if (status.ok()) {
+    _mem->GetMemTable()->BatchPostProcess(post_process_info);
+  }
+  return status;
+}
+
+Status NoFDBMemtable::ApplyBatch(const WriteOptions& options,
+                                 const NoFDBPutRecord* records,
+                                 size_t record_count) {
   (void)options;
   if (records == nullptr || record_count == 0) {
-    return Status::InvalidArgument("invalid NoFDB memtable put batch");
+    return Status::InvalidArgument("invalid NoFDB memtable op batch");
   }
   MemTablePostProcessInfo post_process_info;
   for (size_t i = 0; i < record_count; ++i) {
+    const auto value_type =
+        records[i].type == NoFDBForegroundOpType::kDelete ? kTypeDeletion
+                                                          : kTypeValue;
+    const Slice value =
+        records[i].type == NoFDBForegroundOpType::kDelete ? Slice()
+                                                          : records[i].value;
     Status status = _mem->GetMemTable()->Add(
-        records[i].sequence, kTypeValue, records[i].key, records[i].value,
-        nullptr, true, &post_process_info);
+        records[i].sequence, value_type, records[i].key, value, nullptr, true,
+        &post_process_info);
     if (!status.ok()) {
       if (post_process_info.num_entries != 0 ||
           post_process_info.data_size != 0 ||
@@ -91,7 +105,7 @@ bool NoFDBMemtable::ShouldScheduleFlush() {
   // ApproximateMemoryUsage() includes arena/rep allocation and can be larger
   // than an empty NoFDB memtable's write budget.
   size_t current_size = _mem->GetMemTable()->get_data_size() * 1.2;
-  size_t allowed_size = _write_buffer_size;
+  size_t allowed_size = _target_size_bytes;
   return current_size > allowed_size;
 }
 

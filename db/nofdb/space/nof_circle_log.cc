@@ -13,7 +13,7 @@ NOFCircleLog::NOFCircleLog(NoFClient* nof_client, const DeviceInfo& info, const 
 NOFCircleLog::~NOFCircleLog() {}
 
 NOFLOGStatus NOFCircleLog::Append(const NOFLogBuffer& buffer, size_t addr,
-                                  size_t size, uint64_t* lbas, bool alligned, bool add_flag) {
+                                  size_t size, uint64_t* lbas, bool alligned) {
     NOFLOGStatus status;
     if(nof_log_unlikely(!SpaceLeft(size, alligned))){
         if(lbas != nullptr){
@@ -46,20 +46,13 @@ NOFLOGStatus NOFCircleLog::Append(const NOFLogBuffer& buffer, size_t addr,
             return status;
         }
     }
+    if (_write_head == _max_lba) {
+        _write_head = _min_lba;
+    }
     if(lbas != nullptr){
         *lbas = write_lbas;;
     }
     _space_left = _space_left - write_lbas * _lba_size;
-    if(add_flag){
-        void* tag_buffer = spdk_dma_zmalloc(_lba_size, _lba_size, nullptr);
-        EncodeFixed64((char*)tag_buffer, 0xffffaaaa);
-        if(_write_head >= _max_lba && _write_tail > _min_lba){
-            _write_head = _min_lba;
-        }
-        status = WriteToSPDKDirect(&_write_head, tag_buffer, _lba_size, true);
-        _write_head = _write_head - 1;
-        spdk_dma_free(tag_buffer);
-    }
     return status;
 }
 
@@ -169,6 +162,76 @@ NOFLOGStatus NOFCircleLog::ConsumeTail(uint64_t begin_lba, uint64_t end_lba){
         _write_tail = end_lba;
     }
     RecalculateSpaceLeft();
+    return NOFLOGStatus::Success;
+}
+
+NOFLOGStatus NOFCircleLog::SetWriteTailForOverwrite(
+    uint64_t protected_tail_lba) {
+  if (nof_log_unlikely(protected_tail_lba < _min_lba ||
+                       protected_tail_lba >= _max_lba)) {
+    return NOFLOGStatus::InvalidArguments;
+  }
+  _write_tail = protected_tail_lba;
+  RecalculateSpaceLeft();
+  return NOFLOGStatus::Success;
+}
+
+NOFLOGStatus NOFCircleLog::PrepareAsyncAppendPlan(
+    uint64_t encoded_size, bool alligned, NOFCircleLogAsyncAppendPlan* plan) {
+    if(plan == nullptr){
+        return NOFLOGStatus::InvalidArguments;
+    }
+    plan->Reset();
+    if(nof_log_unlikely(encoded_size == 0 || !SpaceLeft(encoded_size, alligned))){
+        NOFDB_LOG_ERROR("NOFAppendLog: No space to store async data\n");
+        return NOFLOGStatus::IOError;
+    }
+
+    uint64_t alligned_size = AllignSize(encoded_size, alligned);
+    if(nof_log_unlikely(alligned_size != encoded_size)){
+        NOFDB_LOG_ERROR("NOFAppendLog: async append expects aligned input\n");
+        return NOFLOGStatus::InvalidArguments;
+    }
+    uint64_t write_lbas = alligned_size / _lba_size;
+    uint64_t write_head_before = _write_head;
+    uint64_t buffer_offset = 0;
+
+    plan->encoded_size = encoded_size;
+    plan->data_lbas = write_lbas;
+
+    if(write_head_before + write_lbas > _max_lba && _write_tail > _min_lba){
+        uint64_t first_phase_size = (_max_lba - write_head_before) * _lba_size;
+        if(first_phase_size > 0){
+            plan->segments[plan->segment_count++] =
+                {write_head_before, buffer_offset, first_phase_size};
+            buffer_offset += first_phase_size;
+        }
+        uint64_t second_phase_size = encoded_size - first_phase_size;
+        if(second_phase_size > 0){
+            plan->segments[plan->segment_count++] =
+                {_min_lba, buffer_offset, second_phase_size};
+        }
+        write_head_before = _min_lba + second_phase_size / _lba_size;
+    }else{
+        plan->segments[plan->segment_count++] =
+            {write_head_before, 0, encoded_size};
+        write_head_before += write_lbas;
+    }
+    if (write_head_before == _max_lba) {
+        write_head_before = _min_lba;
+    }
+
+    plan->final_write_head = write_head_before;
+    return NOFLOGStatus::Success;
+}
+
+NOFLOGStatus NOFCircleLog::CompleteAsyncAppend(
+    const NOFCircleLogAsyncAppendPlan& plan) {
+    if(nof_log_unlikely(plan.segment_count == 0 || plan.data_lbas == 0)){
+        return NOFLOGStatus::InvalidArguments;
+    }
+    _write_head = plan.final_write_head;
+    _space_left = _space_left - plan.data_lbas * _lba_size;
     return NOFLOGStatus::Success;
 }
 

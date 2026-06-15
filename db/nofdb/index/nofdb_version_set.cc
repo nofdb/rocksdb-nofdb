@@ -1,10 +1,15 @@
 #include "db/nofdb/index/nofdb_version_set.h"
 
+#include <memory>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+#include "db/nofdb/background/nofdb_compaction_plan.h"
 #include "db/nofdb/index/nofdb_compaction.h"
 #include "db/nofdb/index/nofdb_version.h"
 #include "db/nofdb/index/nofdb_version_edit.h"
-#include "db/nofdb/table/iterators/merging_iterator.h"
-#include "db/nofdb/table/iterators/sstable_ln_iterator.h"
+#include "db/nofdb/meta/nofdb_metadata_codec.h"
 #include "db/nofdb/table/nofdb_sstable.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_logger.h"
@@ -13,11 +18,247 @@
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
+void NoFDBVersionSetAsyncCommitContext::Reset() {
+  state = NoFDBVersionSetAsyncCommitState::kFree;
+  record_kind = NoFDBMetadataCommitRecordKind::kDelta;
+  edit = nullptr;
+  version_ref_lock = nullptr;
+  version = nullptr;
+  metadata_record.clear();
+  pending_metadata_epoch = 0;
+  manifest_io.Reset();
+  status = Status::OK();
+}
+
+namespace {
+
+constexpr uint64_t kVersionStateSectionBytes = 8 + 8 + 8;
+
+void EncodeVersionStatePayload(uint64_t last_sequence,
+                               uint64_t next_ss_number,
+                               uint64_t next_l0_ss_number,
+                               std::string* payload) {
+  payload->assign(kVersionStateSectionBytes, '\0');
+  EncodeFixed64(&(*payload)[0], last_sequence);
+  EncodeFixed64(&(*payload)[8], next_ss_number);
+  EncodeFixed64(&(*payload)[16], next_l0_ss_number);
+}
+
+Status DecodeVersionStatePayload(const Slice& payload,
+                                 SequenceNumber* last_sequence,
+                                 uint64_t* next_ss_number,
+                                 uint64_t* next_l0_ss_number) {
+  if (payload.size() < 16) {
+    return Status::Corruption("NoFDB metadata version state truncated");
+  }
+  if (last_sequence != nullptr) {
+    *last_sequence = DecodeFixed64(payload.data());
+  }
+  if (next_ss_number != nullptr) {
+    *next_ss_number = DecodeFixed64(payload.data() + 8);
+  }
+  if (next_l0_ss_number != nullptr) {
+    *next_l0_ss_number =
+        payload.size() >= kVersionStateSectionBytes
+            ? DecodeFixed64(payload.data() + 16)
+            : 0;
+  }
+  return Status::OK();
+}
+
+Status AppendMetadataSection(nofdb_metadata::NoFDBMetadataSectionType type,
+                             const std::string& payload,
+                             std::string* body) {
+  nofdb_metadata::NoFDBMetadataSectionHeader section;
+  section.section_type = type;
+  section.section_length = payload.size();
+  char header[nofdb_metadata::kSectionHeaderSize];
+  uint64_t encoded_len = 0;
+  Status s = nofdb_metadata::EncodeSectionHeader(
+      section, header, sizeof(header), &encoded_len);
+  if (!s.ok()) {
+    return s;
+  }
+  body->append(header, encoded_len);
+  body->append(payload);
+  return Status::OK();
+}
+
+nofdb_metadata::NoFDBSSTableMetadataEntryView MakeSSTableMetadataEntry(
+    const SSMetaData& meta, nofdb_metadata::NoFDBSSTablePersistentState state) {
+  nofdb_metadata::NoFDBSSTableMetadataEntryView entry;
+  entry.sstable_id = meta.version_no;
+  entry.state = state;
+  entry.level = meta.level;
+  entry.l0_stream = meta.L0.parallel_no;
+  entry.l0_epoch = meta.L0.version_no;
+  entry.lba_start = meta.LBAInfo.lba_start_;
+  entry.lba_blocks = meta.LBAInfo.lba_count_;
+  entry.used_blocks = meta.LBAInfo.lba_offset_;
+  entry.smallest = meta.smallest.Encode();
+  entry.largest = meta.largest.Encode();
+  return entry;
+}
+
+Status AppendSSTableMetadataEntry(
+    const nofdb_metadata::NoFDBSSTableMetadataEntryView& entry,
+    std::string* payload) {
+  const uint64_t entry_size = nofdb_metadata::SSTableMetadataEntrySize(entry);
+  const size_t old_size = payload->size();
+  payload->resize(old_size + entry_size);
+  uint64_t encoded_len = 0;
+  Status s = nofdb_metadata::EncodeSSTableMetadataEntry(
+      entry, &(*payload)[old_size], entry_size, &encoded_len);
+  if (!s.ok()) {
+    payload->resize(old_size);
+    return s;
+  }
+  payload->resize(old_size + encoded_len);
+  return Status::OK();
+}
+
+void FillSSMetaFromEntry(
+    const nofdb_metadata::NoFDBSSTableMetadataEntryView& entry,
+    SSMetaData* meta) {
+  *meta = SSMetaData();
+  meta->version_no = entry.sstable_id;
+  meta->level = entry.level;
+  meta->L0.parallel_no = entry.l0_stream;
+  meta->L0.version_no = entry.l0_epoch;
+  meta->LBAInfo.lba_start_ = entry.lba_start;
+  meta->LBAInfo.lba_count_ = entry.lba_blocks;
+  meta->LBAInfo.lba_end_ = entry.lba_start + entry.lba_blocks;
+  meta->LBAInfo.lba_offset_ = entry.used_blocks;
+  if (!entry.smallest.empty()) {
+    meta->smallest.DecodeFrom(entry.smallest);
+  }
+  if (!entry.largest.empty()) {
+    meta->largest.DecodeFrom(entry.largest);
+  }
+}
+
+nofdb_metadata::NoFDBOwnerWALStateFixedEntry MakeOwnerWALStateFixedEntry(
+    const NoFDBOwnerWALStateEntry& entry) {
+  nofdb_metadata::NoFDBOwnerWALStateFixedEntry fixed;
+  fixed.owner_id = entry.owner_id;
+  fixed.active_segment_id = entry.active_segment_id;
+  fixed.active_generation = entry.active_generation;
+  fixed.append_lba_offset = entry.append_lba_offset;
+  fixed.next_record_index = entry.next_record_index;
+  fixed.replay_start_segment_id = entry.replay_start_segment_id;
+  fixed.replay_start_generation = entry.replay_start_generation;
+  fixed.reclaim_segment_id = entry.reclaim_segment_id;
+  fixed.reclaim_generation = entry.reclaim_generation;
+  fixed.sealed_epoch_count =
+      static_cast<uint32_t>(entry.sealed_epochs.size());
+  return fixed;
+}
+
+nofdb_metadata::NoFDBOwnerWALEpochStateEntry MakeOwnerWALEpochStateEntry(
+    const NoFDBOwnerWALEpochState& epoch) {
+  nofdb_metadata::NoFDBOwnerWALEpochStateEntry out;
+  out.memtable_epoch = epoch.memtable_epoch;
+  out.wal_generation = epoch.wal_generation;
+  out.first_record_index = epoch.first_record_index;
+  out.last_record_index = epoch.last_record_index;
+  out.start_lba_offset = epoch.start_lba_offset;
+  out.end_lba_offset = epoch.end_lba_offset;
+  return out;
+}
+
+Status AppendOwnerWALStatePayload(const NoFDBWALRecoveredState& state,
+                                  std::string* payload) {
+  if (payload == nullptr) {
+    return Status::InvalidArgument("NoFDB owner WAL payload null");
+  }
+  payload->clear();
+  for (const NoFDBOwnerWALStateEntry& owner : state.owners) {
+    const size_t fixed_offset = payload->size();
+    payload->resize(fixed_offset +
+                    nofdb_metadata::kOwnerWALStateFixedSize);
+    uint64_t encoded_len = 0;
+    Status s = nofdb_metadata::EncodeOwnerWALStateFixedEntry(
+        MakeOwnerWALStateFixedEntry(owner), &(*payload)[fixed_offset],
+        nofdb_metadata::kOwnerWALStateFixedSize, &encoded_len);
+    if (!s.ok()) {
+      payload->resize(fixed_offset);
+      return s;
+    }
+    payload->resize(fixed_offset + encoded_len);
+    for (const NoFDBOwnerWALEpochState& epoch : owner.sealed_epochs) {
+      const size_t epoch_offset = payload->size();
+      payload->resize(epoch_offset +
+                      nofdb_metadata::kOwnerWALEpochStateSize);
+      s = nofdb_metadata::EncodeOwnerWALEpochStateEntry(
+          MakeOwnerWALEpochStateEntry(epoch), &(*payload)[epoch_offset],
+          nofdb_metadata::kOwnerWALEpochStateSize, &encoded_len);
+      if (!s.ok()) {
+        payload->resize(fixed_offset);
+        return s;
+      }
+      payload->resize(epoch_offset + encoded_len);
+    }
+  }
+  return Status::OK();
+}
+
+Status DecodeOwnerWALStatePayload(const Slice& payload,
+                                  uint64_t owner_state_epoch,
+                                  NoFDBWALRecoveredState* state) {
+  if (state == nullptr) {
+    return Status::InvalidArgument("NoFDB owner WAL state output null");
+  }
+  NoFDBWALRecoveredState decoded;
+  decoded.owner_state_epoch = owner_state_epoch;
+  uint64_t offset = 0;
+  while (offset < payload.size()) {
+    nofdb_metadata::NoFDBOwnerWALStateFixedEntry fixed;
+    Status s = nofdb_metadata::DecodeOwnerWALStateFixedEntry(
+        payload, &offset, &fixed);
+    if (!s.ok()) {
+      return s;
+    }
+    NoFDBOwnerWALStateEntry owner;
+    owner.owner_id = fixed.owner_id;
+    owner.active_segment_id = fixed.active_segment_id;
+    owner.active_generation = fixed.active_generation;
+    owner.append_lba_offset = fixed.append_lba_offset;
+    owner.next_record_index = fixed.next_record_index;
+    owner.replay_start_segment_id = fixed.replay_start_segment_id;
+    owner.replay_start_generation = fixed.replay_start_generation;
+    owner.reclaim_segment_id = fixed.reclaim_segment_id;
+    owner.reclaim_generation = fixed.reclaim_generation;
+    owner.sealed_epochs.reserve(fixed.sealed_epoch_count);
+    for (uint32_t i = 0; i < fixed.sealed_epoch_count; ++i) {
+      nofdb_metadata::NoFDBOwnerWALEpochStateEntry epoch_entry;
+      s = nofdb_metadata::DecodeOwnerWALEpochStateEntry(
+          payload, &offset, &epoch_entry);
+      if (!s.ok()) {
+        return s;
+      }
+      NoFDBOwnerWALEpochState epoch;
+      epoch.memtable_epoch = epoch_entry.memtable_epoch;
+      epoch.wal_generation = epoch_entry.wal_generation;
+      epoch.first_record_index = epoch_entry.first_record_index;
+      epoch.last_record_index = epoch_entry.last_record_index;
+      epoch.start_lba_offset = epoch_entry.start_lba_offset;
+      epoch.end_lba_offset = epoch_entry.end_lba_offset;
+      owner.sealed_epochs.push_back(epoch);
+    }
+    decoded.owners.push_back(std::move(owner));
+  }
+  *state = std::move(decoded);
+  return Status::OK();
+}
+
+}  // namespace
+
 NoFDBVersionSet::NoFDBVersionSet(const InternalKeyComparator& icmp,
                                  NoFDBSSTableManager* sst_mgr,
                                  NoFDBManifest* manifest,
                                  const uint64_t lba_size, 
-                                 NoFDBTableCache* table_cache, Env* env, NoFDBIndexCache* index_cache, NoFDBGlobalIndexCache* global_index_cache, NoFDBFlatMapCache* flatmap_cache)
+                                 NoFDBSSTableIndexCache* sstable_index_cache,
+                                 NoFDBIndexCache* index_cache)
     : dummy_versions_(this),
       current_(nullptr),
       icmp_(icmp),
@@ -26,12 +267,12 @@ NoFDBVersionSet::NoFDBVersionSet(const InternalKeyComparator& icmp,
       lba_size_(lba_size),
       last_sequence_(0),
       ss_number_(0),
+      ss_number_l0_(0),
       logged_(false),
-      table_cache_(table_cache),
-      env_(env),
+      _sstable_index_cache(sstable_index_cache),
       _index_cache(index_cache),
-      _global_index_cache(global_index_cache),
-      _flatmap_cache(flatmap_cache){
+      recovered_wal_state_(),
+      compact_pointer_(){
   AppendVersion(new NoFDBVersion(this));
 };
 
@@ -54,7 +295,7 @@ void NoFDBVersionSet::AppendVersion(NoFDBVersion* v) {
   v->next_ = &dummy_versions_;
   v->prev_->next_ = v;
   v->next_->prev_ = v;
-  // TODO: Add some define around, this should not be in prod.
+  // Diagnostic version number; keep it out of any performance decision.
   static uint64_t debug_number = 0;
   debug_number++;
   v->debug_nr_ = debug_number;
@@ -74,7 +315,8 @@ void NoFDBVersionSet::GetLiveZones(const uint8_t level,
   }
 }
 
-// TODO: Do we still use this?
+// S16-D02: retained for compaction reclaim accounting until the planner is
+// fully separated from VersionSet state mutation.
 void NoFDBVersionSet::GetSaveDeleteRange(const uint8_t level,
                                          std::pair<uint64_t, uint64_t>* range) {
   *range = std::make_pair<uint64_t, uint64_t>(0, 0);
@@ -100,170 +342,194 @@ void NoFDBVersionSet::GetSaveDeleteRange(const uint8_t level,
   }
 }
 
-Status NoFDBVersionSet::ReclaimStaleSSTablesL0(port::Mutex* mutex_,
-                                               port::CondVar* cond, SpinLock* lock_imm_and_version_ref) {
-  Status s = Status::OK();
-  NoFDBVersionEdit edit;
-
-  // Reclaim L0
-  // Get all of the files that can be deleted as no reader uses it.
-  std::set<uint64_t> live_zones;
-  lock_imm_and_version_ref->lock();
-  GetLiveZones(0, live_zones);
-  lock_imm_and_version_ref->unlock();
-  std::vector<SSMetaData*> new_deleted_ss_l0;
-  std::vector<SSMetaData*> tmp;
-  for (size_t j = 0; j < current_->ss_d_[0].size(); j++) {
-    SSMetaData* todelete = current_->ss_d_[0][j];
-    if (live_zones.count(todelete->version_no) == 0) {
-      tmp.push_back(todelete);
-    } else {
-      new_deleted_ss_l0.push_back(todelete);
-    }
+Status NoFDBVersionSet::StartAsyncMetadataCommit(
+    NoFDBVersionEdit* edit, SpinLock* lock_imm_and_version_ref,
+    NoFDBBackgroundIO* io, NoFDBVersionSetAsyncCommitContext* ctx) {
+  if (edit == nullptr || io == nullptr || ctx == nullptr) {
+    return Status::InvalidArgument("NoFDB async metadata commit argument null");
   }
-  // Sort on circular log order
-  NOFDB_LOG_DEBUG("DEBUG: Reclaim SSTablesL0: all sstable need to be delete %lu, Safe to delete %lu \n",
-                  current_->ss_d_[0].size(), tmp.size());
-  if (!tmp.empty()) {
-    // in_range = 0;
-    std::sort(tmp.begin(), tmp.end(), [](SSMetaData* a, SSMetaData* b) {
-      return a->version_no < b->version_no;
-    });
-    // safe, but ONLY because L0 thread is the only one adding and deleting from
-    // L0.
-    //mutex_->Unlock();
-    s = sstable_manager_->DeleteL0Table(tmp, new_deleted_ss_l0);
-    if(NoFDBConfig::use_index_cache){
-      for(auto& meta: tmp){
-        this->RemoveIndexCacheBySSNumber(meta->version_no);
-      }
-    }
-    //mutex_->Lock();
-    current_->ss_d_[0].clear();
-    current_->ss_d_[0] = new_deleted_ss_l0;
-
-    if (!s.ok()) {
-      NOFDB_LOG_ERROR("ERROR: SSTable L0 reclaiming: Failed reclaiming L0\n");
-      return s;
-    }
+  if (ctx->state != NoFDBVersionSetAsyncCommitState::kFree ||
+      ctx->version != nullptr) {
+    return Status::InvalidArgument("NoFDB async metadata commit context busy");
   }
-  s = LogAndApply(&edit, lock_imm_and_version_ref);
-  return s;
-}
 
-Status NoFDBVersionSet::ReclaimStaleSSTablesLN(port::Mutex* mutex_,
-                                               port::CondVar* cond, SpinLock* lock_imm_and_version_ref) {
-  Status s = Status::OK();
-  NoFDBVersionEdit edit;
-  lock_imm_and_version_ref->lock();
-  for (uint8_t i = 1; i < NoFDBConfig::level_count; i++) {
-    std::set<uint64_t> live_zones;
-    std::vector<SSMetaData*> new_deleted;
-    std::vector<SSMetaData*> to_delete;
-    GetLiveZones(i, live_zones);
-    for (size_t j = 0; j < current_->ss_d_[i].size(); j++) {
-      SSMetaData* todelete = current_->ss_d_[i][j];
-      if (live_zones.count(todelete->version_no) != 0) {
-        new_deleted.push_back(todelete);
-      } else {
-        to_delete.push_back(todelete);
-      }
-    }
-    // safe, but ONLY because LN thread is the only one adding and deleting from
-    // LN.
-    //mutex_->Unlock();
-    NOFDB_LOG_DEBUG("DEBUG: Reclaim SSTablesL0: all sstable need to be delete %lu, Safe to delete %lu \n",
-      current_->ss_d_[i].size(), to_delete.size());
-    for (auto del : to_delete) {
-      NOFDB_LOG_INFO("todelete->version_no: %lu level: %lu\n", del->level, i);
-      s = sstable_manager_->DeleteLNTable(i, *del);
-      if(NoFDBConfig::use_index_cache){
-        this->RemoveIndexCacheBySSNumber(del->version_no);
-      }
-      if (!s.ok()) {
-        NOFDB_LOG_ERROR("ERROR: SSTable LN reclaimng: Failed reclaiming LN\n");
-        return s;
-      }
-    }
-    //mutex_->Lock();
-    current_->ss_d_[i] = new_deleted;
-  }
-  lock_imm_and_version_ref->unlock();
-  s = LogAndApply(&edit, lock_imm_and_version_ref);
-  return s;
-}
-
-Status NoFDBVersionSet::WriteSnapshot(std::string* snapshot_dst,
-                                      NoFDBVersion* version) {
-  NoFDBVersionEdit edit;
-  edit.SetComparatorName(icmp_.user_comparator()->Name());
-  // compaction stuff
-  for (uint8_t level = 0; level < NoFDBConfig::level_count; level++) {
-    const std::vector<SSMetaData*>& ss = version->ss_[level];
-    for (size_t i = 0; i < ss.size(); i++) {
-      const SSMetaData& m = *ss[i];
-      edit.AddSSDefinition(level, m);
-    }
-    std::string& compact_ptr = compact_pointer_[level];
-    InternalKey ikey;
-    ikey.DecodeFrom(compact_ptr);
-    edit.SetCompactPointer(level, ikey);
-  }
-  // Deleted range
-  edit.AddDeletedRange(version->ss_deleted_range_);
-  // Deleted zones
-  for (uint8_t level = 0; level < NoFDBConfig::level_count; level++) {
-    for (auto del : version->ss_d_[level]) {
-      edit.AddDeletedSSTable(level, *del);
-    }
-  }
-  // Fragmented logs
-  std::string data = sstable_manager_->GetRecoveryData();
-  Slice sdata = Slice(data.data(), data.size());
-  NOFDB_LOG_INFO("WriteSnapshot fragmented_data: %s\n", sdata.ToString().data());
-  edit.AddFragmentedData(sdata);
-
-  edit.SetLastSequence(LastSequence());
-  edit.EncodeTo(snapshot_dst);
-  return Status::OK();
-}
-
-Status NoFDBVersionSet::LogAndApply(NoFDBVersionEdit* edit, SpinLock* lock_imm_and_version_ref) {
-  NOFDB_LOG_INFO("LogAndApply start\n");
-  Status s = Status::OK();
-  // TODO: sanity checking...
+  ctx->Reset();
+  ctx->edit = edit;
+  ctx->version_ref_lock = lock_imm_and_version_ref;
   edit->SetLastSequence(LastSequence());
 
-  // TODO: improve... this is horrendous
   NoFDBVersion* v = new NoFDBVersion(this);
   {
     Builder builder(this, current_);
     builder.Apply(edit);
-    if(lock_imm_and_version_ref == nullptr){
+    if (lock_imm_and_version_ref == nullptr) {
       builder.SaveTo(v);
-    }else{
+    } else {
       lock_imm_and_version_ref->lock();
       builder.SaveTo(v);
       lock_imm_and_version_ref->unlock();
     }
   }
-  NOFDB_LOG_INFO("LogAndApply CommitVersion start\n");
-  s = CommitVersion(v, sstable_manager_);
-  NOFDB_LOG_INFO("LogAndApply CommitVersion end\n");
-  // Installing?
-  if (s.ok()) {
-    if(lock_imm_and_version_ref == nullptr){
-      AppendVersion(v);//recover时不需要锁
-    }else{
-      NOFDB_LOG_INFO("CompactMemtable wati for _lock_imm_and_version_ref\n");
-      lock_imm_and_version_ref->lock();
-      AppendVersion(v);
-      lock_imm_and_version_ref->unlock();
+  ctx->version = v;
+
+  const uint64_t previous_epoch = manifest_->metadata_epoch();
+  const uint64_t metadata_epoch = previous_epoch + 1;
+  const bool write_checkpoint =
+      metadata_delta_count_since_checkpoint_ + 1 >=
+      NoFDBConfig::metadata_checkpoint_delta_interval;
+  auto owner_wal_state_for_checkpoint = [&]() -> const NoFDBWALRecoveredState* {
+    if (edit->has_owner_wal_state_) {
+      return &edit->owner_wal_state_;
     }
+    if (!recovered_wal_state_.owners.empty()) {
+      return &recovered_wal_state_;
+    }
+    return nullptr;
+  };
+  Status s;
+  if (write_checkpoint) {
+    s = BuildMetadataCheckpointRecord(v, metadata_epoch,
+                                      owner_wal_state_for_checkpoint(),
+                                      &ctx->metadata_record);
+    ctx->record_kind = NoFDBMetadataCommitRecordKind::kCheckpoint;
+  } else {
+    s = BuildMetadataDeltaRecord(edit, previous_epoch, metadata_epoch,
+                                 &ctx->metadata_record);
+    ctx->record_kind = NoFDBMetadataCommitRecordKind::kDelta;
   }
-  RecalculateScore();
-  NOFDB_LOG_INFO("LogAndApply end\n");
-  return s;
+  if (!s.ok()) {
+    delete ctx->version;
+    ctx->Reset();
+    return s;
+  }
+  if (ctx->record_kind == NoFDBMetadataCommitRecordKind::kDelta &&
+      ctx->metadata_record.size() >
+          NoFDBConfig::metadata_max_delta_record_budget_bytes) {
+    ctx->metadata_record.clear();
+    s = BuildMetadataCheckpointRecord(v, metadata_epoch,
+                                      owner_wal_state_for_checkpoint(),
+                                      &ctx->metadata_record);
+    if (!s.ok()) {
+      delete ctx->version;
+      ctx->Reset();
+      return s;
+    }
+    ctx->record_kind = NoFDBMetadataCommitRecordKind::kCheckpoint;
+  }
+
+  s = manifest_->StartAsyncAppendMetadataRecord(Slice(ctx->metadata_record),
+                                                io, &ctx->manifest_io);
+  if (!s.ok()) {
+    delete ctx->version;
+    ctx->Reset();
+    return s;
+  }
+  ctx->pending_metadata_epoch = metadata_epoch;
+  ctx->state = NoFDBVersionSetAsyncCommitState::kWaitMetadataRecord;
+  ctx->status = Status::OK();
+  return Status::OK();
+}
+
+Status NoFDBVersionSet::PollAsyncMetadataCommit(
+    NoFDBBackgroundIO* io, NoFDBVersionSetAsyncCommitContext* ctx,
+    bool* done) {
+  if (io == nullptr || ctx == nullptr || done == nullptr) {
+    return Status::InvalidArgument("NoFDB async metadata commit poll null");
+  }
+  *done = false;
+
+  auto fail_context = [&](const Status& status) -> Status {
+    if (ctx->version != nullptr) {
+      delete ctx->version;
+      ctx->version = nullptr;
+    }
+    ctx->status = status;
+    ctx->state = NoFDBVersionSetAsyncCommitState::kFailed;
+    *done = true;
+    return status;
+  };
+
+  switch (ctx->state) {
+    case NoFDBVersionSetAsyncCommitState::kWaitMetadataRecord: {
+      bool manifest_done = false;
+      Status s = manifest_->PollAsyncCommit(io, &ctx->manifest_io,
+                                            &manifest_done);
+      if (!s.ok()) {
+        return fail_context(s);
+      }
+      if (!manifest_done) {
+        return Status::OK();
+      }
+      const uint64_t record_start_lba = ctx->manifest_io.record_start_lba;
+      const uint64_t record_lba_count = ctx->manifest_io.record_lba_count;
+      ctx->manifest_io.Reset();
+      nofdb_metadata::NoFDBCurrentPointerRecord pointer;
+      if (ctx->record_kind == NoFDBMetadataCommitRecordKind::kCheckpoint) {
+        s = manifest_->BuildNextPointerForCheckpoint(
+            ctx->pending_metadata_epoch, record_start_lba, record_lba_count,
+            &pointer);
+      } else {
+        s = manifest_->BuildNextPointerForDelta(ctx->pending_metadata_epoch,
+                                                record_start_lba,
+                                                record_lba_count, &pointer);
+      }
+      if (!s.ok()) {
+        return fail_context(s);
+      }
+      s = manifest_->StartAsyncPublishCurrentPointer(pointer, io,
+                                                     &ctx->manifest_io);
+      if (!s.ok()) {
+        return fail_context(s);
+      }
+      ctx->state = NoFDBVersionSetAsyncCommitState::kWaitCurrentPointer;
+      return Status::OK();
+    }
+    case NoFDBVersionSetAsyncCommitState::kWaitCurrentPointer: {
+      bool current_done = false;
+      Status s = manifest_->PollAsyncCommit(io, &ctx->manifest_io,
+                                            &current_done);
+      if (!s.ok()) {
+        return fail_context(s);
+      }
+      if (!current_done) {
+        return Status::OK();
+      }
+
+      if (ctx->version_ref_lock == nullptr) {
+        AppendVersion(ctx->version);
+      } else {
+        ctx->version_ref_lock->lock();
+        AppendVersion(ctx->version);
+        ctx->version_ref_lock->unlock();
+      }
+      ctx->version = nullptr;
+      if (ctx->edit != nullptr && ctx->edit->has_owner_wal_state_) {
+        recovered_wal_state_ = ctx->edit->owner_wal_state_;
+      }
+      RecalculateScore();
+      if (ctx->record_kind == NoFDBMetadataCommitRecordKind::kCheckpoint) {
+        metadata_delta_count_since_checkpoint_ = 0;
+      } else {
+        ++metadata_delta_count_since_checkpoint_;
+      }
+      ctx->manifest_io.Reset();
+      ctx->metadata_record.clear();
+      ctx->status = Status::OK();
+      ctx->state = NoFDBVersionSetAsyncCommitState::kDone;
+      *done = true;
+      return Status::OK();
+    }
+    case NoFDBVersionSetAsyncCommitState::kDone:
+      *done = true;
+      return Status::OK();
+    case NoFDBVersionSetAsyncCommitState::kFailed:
+      *done = true;
+      return ctx->status.ok() ? Status::IOError("NoFDB async commit failed")
+                              : ctx->status;
+    case NoFDBVersionSetAsyncCommitState::kFree:
+    default:
+      return Status::InvalidArgument("NoFDB async metadata commit context inactive");
+  }
 }
 
 // TRACE: Compaction
@@ -272,8 +538,8 @@ void NoFDBVersionSet::RecalculateScore() {
   uint8_t best_level = NoFDBConfig::level_count + 1;
   double best_score = -1;
   double score = 0;
-  // TODO: This is probably a design flaw. This is uninformed and might cause
-  // all sorts of holes and early compactions.
+  // S16-D02: this score is a planner input only. The final compaction planner
+  // must use the async pipeline resource/admission model.
   for (size_t i = 1; i < NoFDBConfig::level_count - 1; i++) {
     if (static_cast<double>(sstable_manager_->GetBytesInLevel(current_->ss_[i])) >
         NoFDBConfig::ss_compact_treshold[i] * NoFDBConfig::ss_compact_treshold_force[i]) {
@@ -291,34 +557,288 @@ void NoFDBVersionSet::RecalculateScore() {
   v->compaction_score_ = best_score;
 }
 
-Status NoFDBVersionSet::CommitVersion(NoFDBVersion* v,
-                                      NoFDBSSTableManager* man) {
-  NOFDB_LOG_INFO("CommitVersion start\n");
-  Status s;
-  // Setup version (for now CoW)
-  std::string version_body;
-  s = WriteSnapshot(&version_body, v);
-  std::string version_data;
-  PutVarint32(&version_data, static_cast<uint32_t>(NoFDBCommitTag::kEdit));
-  PutLengthPrefixedSlice(&version_data, version_body);
-  // Padding
-  std::string closer;
-  PutVarint32(&closer, static_cast<uint32_t>(NoFDBCommitTag::kClosing));
-  // Write
-  Slice result = version_data.append(closer);
-  uint64_t current_lba;
-  NOFDB_LOG_INFO("CommitVersion NewManifest start, manifest_size: %lu\n", result.size());
-  s = manifest_->NewManifest(result);
-  NOFDB_LOG_INFO("CommitVersion NewManifest end\n");
-  if (s.ok()) {
-    NOFDB_LOG_INFO("CommitVersion SetCurrent start\n");
-    s = manifest_->SetCurrent();
-    NOFDB_LOG_INFO("CommitVersion SetCurrent end\n");
-  } else {
-    NOFDB_LOG_ERROR("ERROR: Version set commit: Failed setting manifest\n");
+Status NoFDBVersionSet::BuildMetadataCheckpointRecord(
+    NoFDBVersion* v, uint64_t metadata_epoch,
+    const NoFDBWALRecoveredState* owner_wal_state, std::string* record) {
+  if (v == nullptr || record == nullptr) {
+    return Status::InvalidArgument("NoFDB checkpoint record argument null");
   }
-  NOFDB_LOG_INFO("CommitVersion end\n");
-  return s;
+  std::string body;
+  std::string version_state;
+  EncodeVersionStatePayload(LastSequence(), ss_number_.load(),
+                            ss_number_l0_.load(), &version_state);
+  Status s = AppendMetadataSection(
+      nofdb_metadata::NoFDBMetadataSectionType::kVersionState,
+      version_state, &body);
+  if (!s.ok()) {
+    return s;
+  }
+
+  std::string sstable_payload;
+  for (uint8_t level = 0; level < NoFDBConfig::level_count; ++level) {
+    for (const SSMetaData* meta : v->ss_[level]) {
+      if (meta == nullptr) {
+        continue;
+      }
+      s = AppendSSTableMetadataEntry(
+          MakeSSTableMetadataEntry(
+              *meta, nofdb_metadata::NoFDBSSTablePersistentState::kLive),
+          &sstable_payload);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+    for (const SSMetaData* meta : v->ss_d_[level]) {
+      if (meta == nullptr) {
+        continue;
+      }
+      s = AppendSSTableMetadataEntry(
+          MakeSSTableMetadataEntry(
+              *meta, nofdb_metadata::NoFDBSSTablePersistentState::kDeleted),
+          &sstable_payload);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
+  s = AppendMetadataSection(
+      nofdb_metadata::NoFDBMetadataSectionType::kSSTableMetadata,
+      sstable_payload, &body);
+  if (!s.ok()) {
+    return s;
+  }
+  uint32_t section_count = 2;
+  if (owner_wal_state != nullptr && !owner_wal_state->owners.empty()) {
+    std::string owner_wal_payload;
+    s = AppendOwnerWALStatePayload(*owner_wal_state, &owner_wal_payload);
+    if (!s.ok()) {
+      return s;
+    }
+    s = AppendMetadataSection(
+        nofdb_metadata::NoFDBMetadataSectionType::kOwnerWALState,
+        owner_wal_payload, &body);
+    if (!s.ok()) {
+      return s;
+    }
+    section_count++;
+  }
+
+  nofdb_metadata::NoFDBMetadataCheckpointHeader header;
+  header.metadata_epoch = metadata_epoch;
+  header.last_sequence = LastSequence();
+  header.next_sstable_id = ss_number_.load();
+  header.section_count = section_count;
+
+  const uint64_t capacity = nofdb_metadata::AlignMetadataSize(
+      nofdb_metadata::kCheckpointHeaderSize + body.size(), lba_size_);
+  record->assign(capacity, '\0');
+  uint64_t logical_len = 0;
+  uint64_t aligned_len = 0;
+  s = nofdb_metadata::EncodeCheckpointRecord(
+      header, Slice(body), lba_size_, &(*record)[0], record->size(),
+      &logical_len, &aligned_len);
+  if (!s.ok()) {
+    record->clear();
+    return s;
+  }
+  record->resize(aligned_len);
+  return Status::OK();
+}
+
+Status NoFDBVersionSet::BuildMetadataDeltaRecord(NoFDBVersionEdit* edit,
+                                                 uint64_t previous_epoch,
+                                                 uint64_t metadata_epoch,
+                                                 std::string* record) {
+  if (edit == nullptr || record == nullptr) {
+    return Status::InvalidArgument("NoFDB delta record argument null");
+  }
+  std::string body;
+  std::string version_state;
+  EncodeVersionStatePayload(LastSequence(), ss_number_.load(),
+                            ss_number_l0_.load(), &version_state);
+  Status s = AppendMetadataSection(
+      nofdb_metadata::NoFDBMetadataSectionType::kVersionState,
+      version_state, &body);
+  if (!s.ok()) {
+    return s;
+  }
+
+  std::string sstable_payload;
+  for (const auto& added : edit->new_ss_) {
+    const SSMetaData& meta = added.second;
+    s = AppendSSTableMetadataEntry(
+        MakeSSTableMetadataEntry(
+            meta, nofdb_metadata::NoFDBSSTablePersistentState::kLive),
+        &sstable_payload);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  for (const auto& deleted : edit->deleted_ss_pers_) {
+    const SSMetaData& meta = deleted.second;
+    s = AppendSSTableMetadataEntry(
+        MakeSSTableMetadataEntry(
+            meta, nofdb_metadata::NoFDBSSTablePersistentState::kDeleted),
+        &sstable_payload);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  for (const auto& deleted_id : edit->deleted_ss_) {
+    const uint8_t level = deleted_id.first;
+    const uint64_t sstable_id = deleted_id.second;
+    bool already_encoded = false;
+    for (const auto& persisted : edit->deleted_ss_pers_) {
+      if (persisted.first == level &&
+          persisted.second.version_no == sstable_id) {
+        already_encoded = true;
+        break;
+      }
+    }
+    if (already_encoded) {
+      continue;
+    }
+    SSMetaData meta;
+    meta.version_no = sstable_id;
+    meta.level = level;
+    s = AppendSSTableMetadataEntry(
+        MakeSSTableMetadataEntry(
+            meta, nofdb_metadata::NoFDBSSTablePersistentState::kDeleted),
+        &sstable_payload);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  for (const auto& removed : edit->removed_deleted_ss_) {
+    SSMetaData meta;
+    meta.version_no = removed.second;
+    meta.level = removed.first;
+    s = AppendSSTableMetadataEntry(
+        MakeSSTableMetadataEntry(
+            meta, nofdb_metadata::NoFDBSSTablePersistentState::kFree),
+        &sstable_payload);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  s = AppendMetadataSection(
+      nofdb_metadata::NoFDBMetadataSectionType::kSSTableMetadata,
+      sstable_payload, &body);
+  if (!s.ok()) {
+    return s;
+  }
+  uint32_t section_count = 2;
+  if (edit->has_owner_wal_state_) {
+    std::string owner_wal_payload;
+    s = AppendOwnerWALStatePayload(edit->owner_wal_state_,
+                                   &owner_wal_payload);
+    if (!s.ok()) {
+      return s;
+    }
+    s = AppendMetadataSection(
+        nofdb_metadata::NoFDBMetadataSectionType::kOwnerWALState,
+        owner_wal_payload, &body);
+    if (!s.ok()) {
+      return s;
+    }
+    section_count++;
+  }
+
+  nofdb_metadata::NoFDBMetadataDeltaHeader header;
+  header.previous_epoch = previous_epoch;
+  header.metadata_epoch = metadata_epoch;
+  header.section_count = section_count;
+
+  const uint64_t capacity = nofdb_metadata::AlignMetadataSize(
+      nofdb_metadata::kDeltaHeaderSize + body.size(), lba_size_);
+  record->assign(capacity, '\0');
+  uint64_t logical_len = 0;
+  uint64_t aligned_len = 0;
+  s = nofdb_metadata::EncodeDeltaRecord(
+      header, Slice(body), lba_size_, &(*record)[0], record->size(),
+      &logical_len, &aligned_len);
+  if (!s.ok()) {
+    record->clear();
+    return s;
+  }
+  record->resize(aligned_len);
+  return Status::OK();
+}
+
+Status NoFDBVersionSet::DecodeMetadataBodyToEdit(
+    const Slice& body, bool checkpoint_body, NoFDBVersionEdit* edit,
+    SequenceNumber* last_sequence, uint64_t* next_ss_number,
+    uint64_t* next_l0_ss_number, uint64_t owner_state_epoch,
+    NoFDBWALRecoveredState* owner_wal_state) {
+  if (edit == nullptr) {
+    return Status::InvalidArgument("NoFDB metadata decode edit null");
+  }
+  uint64_t offset = 0;
+  while (offset < body.size()) {
+    nofdb_metadata::NoFDBMetadataSectionHeader section;
+    Status s = nofdb_metadata::DecodeSectionHeader(body, &offset, &section);
+    if (!s.ok()) {
+      return s;
+    }
+    if (section.section_length > body.size() - offset) {
+      return Status::Corruption("NoFDB metadata section length invalid");
+    }
+    Slice payload(body.data() + offset, section.section_length);
+    switch (section.section_type) {
+      case nofdb_metadata::NoFDBMetadataSectionType::kVersionState:
+        s = DecodeVersionStatePayload(payload, last_sequence, next_ss_number,
+                                      next_l0_ss_number);
+        if (!s.ok()) {
+          return s;
+        }
+        break;
+      case nofdb_metadata::NoFDBMetadataSectionType::kSSTableMetadata: {
+        uint64_t entry_offset = 0;
+        while (entry_offset < payload.size()) {
+          nofdb_metadata::NoFDBSSTableMetadataEntryView entry;
+          s = nofdb_metadata::DecodeSSTableMetadataEntry(
+              payload, &entry_offset, &entry);
+          if (!s.ok()) {
+            return s;
+          }
+          SSMetaData meta;
+          FillSSMetaFromEntry(entry, &meta);
+          switch (entry.state) {
+            case nofdb_metadata::NoFDBSSTablePersistentState::kLive:
+              edit->AddSSDefinition(entry.level, meta);
+              break;
+            case nofdb_metadata::NoFDBSSTablePersistentState::kDeleted:
+            case nofdb_metadata::NoFDBSSTablePersistentState::kPendingReclaim:
+              if (checkpoint_body) {
+                edit->AddDeletedSSTable(entry.level, meta);
+              } else {
+                edit->RemoveSSDefinition(entry.level, meta);
+              }
+              break;
+            case nofdb_metadata::NoFDBSSTablePersistentState::kFree:
+              edit->RemoveDeletedSSTable(entry.level, meta);
+              break;
+          }
+        }
+        break;
+      }
+      case nofdb_metadata::NoFDBMetadataSectionType::kOwnerWALState:
+        s = DecodeOwnerWALStatePayload(payload, owner_state_epoch,
+                                       owner_wal_state);
+        if (!s.ok()) {
+          return s;
+        }
+        break;
+      case nofdb_metadata::NoFDBMetadataSectionType::kAllocatorState:
+      case nofdb_metadata::NoFDBMetadataSectionType::kAllocatorDelta:
+      case nofdb_metadata::NoFDBMetadataSectionType::kCompactionState:
+        // Structures are recognized here so recovery can skip sections that do
+        // not affect the in-memory Version view in this step.
+        break;
+    }
+    offset += section.section_length;
+  }
+  return Status::OK();
 }
 
 // Stores the minimal range that covers all entries in inputs in
@@ -418,22 +938,6 @@ void AddBoundaryInputs(const InternalKeyComparator& icmp,
   }
 }
 
-// FIXME: Left here uncommented because it is not used yet (see
-// setupotherinputs) static int64_t TotalLbas(const
-// std::vector<SSMetaData*>& ss) {
-//   int64_t sum = 0;
-//   for (size_t i = 0; i < ss.size(); i++) {
-//     sum += ss[i]->lba_count;
-//   }
-//   return sum;
-// }
-
-// static int64_t ExpandedCompactionLbaSizeLimit(uint64_t lba_size) {
-//   return 25 * (((NoFDBConfig::max_bytes_sstable_ln + lba_size - 1) /
-//   lba_size) *
-//                lba_size);
-// }
-
 // TRACE: Compaction get second level
 void NoFDBVersionSet::SetupOtherInputs(NoFDBCompaction* c, uint64_t max_lba_c) {
   const uint8_t level = c->first_level_;
@@ -451,46 +955,12 @@ void NoFDBVersionSet::SetupOtherInputs(NoFDBCompaction* c, uint64_t max_lba_c) {
   InternalKey all_start, all_limit;
   GetRange2(c->targets_[0], c->targets_[1], &all_start, &all_limit);
 
-  // FIXME: uncomment at some point and try to debug, there is one (or more)
-  // bug(s) in it. See if we can grow the number of inputs in "level" without
-  // changing the number of "level+1" files we pick up.
-  // if (!c->targets_[1].empty()) {
-  //   std::vector<SSMetaData*> expanded0;
-  //   current_->GetOverlappingInputs(level, &all_start, &all_limit,
-  //   &expanded0); AddBoundaryInputs(icmp_, current_->ss_[level], &expanded0);
-  //   const int64_t inputs0_size = TotalLbas(c->targets_[0]);
-  //   const int64_t inputs1_size = TotalLbas(c->targets_[1]);
-  //   const int64_t expanded0_size = TotalLbas(expanded0);
-  //   printf("EX %lu %lu %lu %lu %lu\n", expanded0.size(),
-  //   c->targets_[0].size(),
-  //          inputs1_size, expanded0_size,
-  //          ExpandedCompactionLbaSizeLimit(lba_size_));
-  //   if (expanded0.size() > c->targets_[0].size() &&
-  //       inputs1_size + expanded0_size <
-  //           ExpandedCompactionLbaSizeLimit(lba_size_)) {
-  //     InternalKey new_start, new_limit;
-  //     GetRange(expanded0, &new_start, &new_limit);
-  //     std::vector<SSMetaData*> expanded1;
-  //     current_->GetOverlappingInputs(level + 1, &new_start, &new_limit,
-  //                                    &expanded1);
-  //     AddBoundaryInputs(icmp_, current_->ss_[level + 1], &expanded1);
-  //     if (expanded1.size() == c->targets_[1].size()) {
-  //       smallest = new_start;
-  //       largest = new_limit;
-  //       c->targets_[0] = expanded0;
-  //       c->targets_[1] = expanded1;
-  //       GetRange2(c->targets_[0], c->targets_[1], &all_start, &all_limit);
-  //     }
-  //   }
-  // }
-
   if (level + 2 < NoFDBConfig::level_count) {
     current_->GetOverlappingInputs(level + 2, &all_start, &all_limit,
                                    &c->grandparents_);
   }
 
   compact_pointer_[level] = largest.Encode().ToString();
-  c->edit_.SetCompactPointer(level, largest);
 }
 
 bool NoFDBVersionSet::OnlyNeedDeletes(uint8_t level) {
@@ -503,11 +973,35 @@ bool NoFDBVersionSet::OnlyNeedDeletes(uint8_t level) {
   return only_need;
 }
 
+Status NoFDBVersionSet::PickCompactionPlan(uint8_t level,
+                                           NoFDBCompactionPlan* plan) {
+  if (plan == nullptr) {
+    return Status::InvalidArgument("NoFDB compaction plan output is null");
+  }
+  plan->Reset();
+  if (level + 1 >= NoFDBConfig::level_count) {
+    return Status::InvalidArgument("NoFDB compaction level has no output level");
+  }
+  if (current_ == nullptr || current_->ss_[level].empty()) {
+    return Status::Busy("NoFDB compaction source level is empty");
+  }
+
+  std::array<std::vector<SSMetaData*>,
+             1 + NoFDBConfig::backgroud_thread_num>
+      no_external_reservations;
+  std::unique_ptr<NoFDBCompaction> candidate(
+      PickCompaction(level, no_external_reservations, -1));
+  if (candidate == nullptr) {
+    return Status::InvalidArgument("NoFDB compaction candidate allocation failed");
+  }
+  return candidate->ExportPlan(plan);
+}
+
 // TRACE: Compaction
 NoFDBCompaction* NoFDBVersionSet::PickCompaction(uint8_t level, const std::array<std::vector<SSMetaData*>, 1 + NoFDBConfig::backgroud_thread_num>& meta_compations, int number) {
   NoFDBCompaction* c;
 
-  c = new NoFDBCompaction(this, level, env_);
+  c = new NoFDBCompaction(this, level);
   c->busy_ = false;
 
   uint64_t max_lba_c = sstable_manager_->SpaceRemainingLN(level + 1);
@@ -665,149 +1159,128 @@ NoFDBCompaction* NoFDBVersionSet::PickCompaction(uint8_t level, const std::array
 Status NoFDBVersionSet::RemoveObsoleteZones(NoFDBVersionEdit* edit) {
   Status s = Status::OK();
   for (const auto& deleted : edit->deleted_ss_) {
-    table_cache_->Evict(deleted.second);
+    s = RemoveIndexCacheBySSNumber(deleted.second);
+    if (!s.ok()) {
+      return s;
+    }
   }
   return s;
 }
 
 Status NoFDBVersionSet::RemoveObsoleteZonesBySSNumber(const uint64_t ss_number){
-  Status status = Status::OK();
-  table_cache_->Evict(ss_number);
-  return status;
+  return RemoveIndexCacheBySSNumber(ss_number);
 }
 
 Status NoFDBVersionSet::RemoveIndexCacheBySSNumber(const uint64_t ss_number){
-  Status status = Status::OK();
-  this->_index_cache->Evict(ss_number);
-  return status;
-}
-
-Status NoFDBVersionSet::DecodeFrom(const Slice& src, NoFDBVersionEdit* edit) {
-  Status s = Status::OK();
-  Slice input = Slice(src);
-  uint32_t tag;
-  Slice sub_input;
-  NoFDBCommitTag committag;
-  bool force = false;
-  while (!force && s.ok() && GetVarint32(&input, &tag)) {
-    committag = static_cast<NoFDBCommitTag>(tag);
-    switch (committag) {
-      case NoFDBCommitTag::kEdit:
-        if (GetLengthPrefixedSlice(&input, &sub_input)) {
-          s = edit->DecodeFrom(sub_input);
-        } else {
-          NOFDB_LOG_ERROR("ERROR: VersionSet: Decode corrupt edit data");
-          s = Status::Corruption("VersionSet", "edit data");
-        }
-        break;
-      case NoFDBCommitTag::kSSManager:
-        // No longer supported
-        return Status::Corruption();
-        break;
-      case NoFDBCommitTag::kClosing:
-        force = true;
-        break;
-      default:
-        NOFDB_LOG_ERROR("ERROR: VersionSet: Decode unknown tag");
-        s = Status::Corruption("VersionSet", "unknown or unsupported tag");
-        break;
-    }
+  if (_sstable_index_cache != nullptr) {
+    _sstable_index_cache->Evict(ss_number);
   }
-  if (s.ok() && !input.empty() && !force) {
-    NOFDB_LOG_ERROR("ERROR: VersionSet: Decode invalid tag");
-    s = Status::Corruption("VersionSet", "invalid tag");
+  if (_index_cache != nullptr) {
+    _index_cache->InvalidateSource(ss_number);
   }
-  return s;
+  return Status::OK();
 }
 
 Status NoFDBVersionSet::Recover() {
-  Status s;
-  uint64_t start_manifest, end_manifest;
-  std::string manifest_data;
-  NoFDBVersionEdit edit;
-  s = manifest_->Recover();
-  if (s.ok()) {
-    s = manifest_->ReadManifest(&manifest_data);
-    if (!s.ok()) {
-      NOFDB_LOG_ERROR("ERROR: VersionSet: Could not read manifest");
-      printf("error reading manifest \n");
-      return s;
-    }
-  }
-
-  if (s.ok()) {
-    s = DecodeFrom(manifest_data, &edit);
-    if (!s.ok()) {
-      NOFDB_LOG_ERROR("ERROR: VersionSet: Corrupt manifest");
-      return s;
-    }
-  }
-
-  if (edit.has_last_sequence_) {
-    SetLastSequence(edit.last_sequence_);
-  }
-  if (edit.has_next_ss_number) {
-    ss_number_ = edit.ss_number;
-  }
-
-  // Install recovered edit
-  s = LogAndApply(&edit, nullptr);
-
+  nofdb_metadata::NoFDBMetadataRecoveredState state;
+  Status s = manifest_->RecoverPublishedMetadata(&state);
   if (!s.ok()) {
-    NOFDB_LOG_ERROR("ERROR: VersionSet: Could not set current");
+    return s;
+  }
+  return RecoverReadOnly(state);
+}
+
+Status NoFDBVersionSet::InitializeFreshMetadata(
+    const NoFDBWALRecoveredState* owner_wal_state) {
+  SetLastSequence(0);
+  ss_number_ = 1;
+  ss_number_l0_ = 1;
+  recovered_wal_state_ =
+      owner_wal_state == nullptr ? NoFDBWALRecoveredState()
+                                 : *owner_wal_state;
+  std::string checkpoint_record;
+  Status s = BuildMetadataCheckpointRecord(current_, 1, owner_wal_state,
+                                           &checkpoint_record);
+  if (!s.ok()) {
+    return s;
+  }
+  metadata_delta_count_since_checkpoint_ = 0;
+  return manifest_->WriteInitialCheckpointSync(Slice(checkpoint_record));
+}
+
+Status NoFDBVersionSet::RecoverReadOnly(
+    const nofdb_metadata::NoFDBMetadataRecoveredState& state) {
+  if (state.checkpoint_record.size() < nofdb_metadata::kCheckpointHeaderSize) {
+    return Status::Corruption("NoFDB metadata checkpoint missing");
+  }
+  nofdb_metadata::NoFDBMetadataCheckpointHeader checkpoint_header;
+  Status s = nofdb_metadata::DecodeCheckpointHeader(
+      state.checkpoint_record.data(), state.checkpoint_record.size(),
+      lba_size_, &checkpoint_header);
+  if (!s.ok()) {
     return s;
   }
 
-  uint64_t* level_used_block_nums = new uint64_t[NoFDBConfig::level_count]();
-  for(uint64_t i = 0; i < NoFDBConfig::level_count; i++){
-    level_used_block_nums[i] = 0;
-    std::vector<SSMetaData*>& m = current_->ss_[i];
-    for (size_t j = 0; j < m.size(); j++) {
-      level_used_block_nums[i]++;
-    }
-    std::vector<SSMetaData*>& m_d = current_->ss_d_[i];
-    for (size_t j = 0; j < m_d.size(); j++) {
-      level_used_block_nums[i]++;
-    }
+  NoFDBVersionEdit edit;
+  SequenceNumber recovered_last_sequence = checkpoint_header.last_sequence;
+  uint64_t recovered_next_ss_number = checkpoint_header.next_sstable_id;
+  uint64_t recovered_next_l0_ss_number = 0;
+  NoFDBWALRecoveredState recovered_wal_state;
+  Slice checkpoint_body(
+      state.checkpoint_record.data() + nofdb_metadata::kCheckpointHeaderSize,
+      checkpoint_header.body_length);
+  s = DecodeMetadataBodyToEdit(checkpoint_body, true, &edit,
+                               &recovered_last_sequence,
+                               &recovered_next_ss_number,
+                               &recovered_next_l0_ss_number,
+                               checkpoint_header.metadata_epoch,
+                               &recovered_wal_state);
+  if (!s.ok()) {
+    return s;
   }
-  // Recover log functionalities for L0 to LN.
-  if (edit.has_fragmented_data_) {
-    NOFDB_LOG_INFO("Recover fragmented_data: %s\n", edit.fragmented_data_.data());
-    s = sstable_manager_->Recover(edit.fragmented_data_, level_used_block_nums);
-  } else {
-    s = Status::OK();//sstable_manager_->Recover("");
+
+  uint64_t expected_previous_epoch = checkpoint_header.metadata_epoch;
+  for (const std::string& delta_record : state.delta_records) {
+    nofdb_metadata::NoFDBMetadataDeltaHeader delta_header;
+    s = nofdb_metadata::DecodeDeltaHeader(
+        delta_record.data(), delta_record.size(), lba_size_, &delta_header);
+    if (!s.ok()) {
+      return s;
+    }
+    if (delta_header.previous_epoch != expected_previous_epoch) {
+      return Status::Corruption("NoFDB metadata delta epoch mismatch");
+    }
+    Slice delta_body(delta_record.data() + nofdb_metadata::kDeltaHeaderSize,
+                     delta_header.body_length);
+    s = DecodeMetadataBodyToEdit(delta_body, false, &edit,
+                                 &recovered_last_sequence,
+                                 &recovered_next_ss_number,
+                                 &recovered_next_l0_ss_number,
+                                 delta_header.metadata_epoch,
+                                 &recovered_wal_state);
+    if (!s.ok()) {
+      return s;
+    }
+    expected_previous_epoch = delta_header.metadata_epoch;
   }
-  delete[] level_used_block_nums;
+
+  NoFDBVersion* recovered = new NoFDBVersion(this);
+  {
+    Builder builder(this, current_);
+    builder.Apply(&edit);
+    builder.SaveTo(recovered);
+  }
+  AppendVersion(recovered);
+  SetLastSequence(recovered_last_sequence);
+  if (recovered_next_ss_number != 0) {
+    ss_number_ = recovered_next_ss_number;
+  }
+  if (recovered_next_l0_ss_number != 0) {
+    ss_number_l0_ = recovered_next_l0_ss_number;
+  }
+  recovered_wal_state_ = recovered_wal_state;
+  metadata_delta_count_since_checkpoint_ = state.delta_records.size();
   RecalculateScore();
-
-  if(!s.ok()) {
-    NOFDB_LOG_ERROR("ERROR: VersionSet: Corrupt LN peristency data");
-  }
-
-  // Setup numbers, temporary hack...
-  if (ss_number_ == 0) {
-    for (uint8_t i = 0; i < NoFDBConfig::level_count; i++) {
-      std::vector<SSMetaData*>& m = current_->ss_[i];
-      for (size_t j = 0; j < m.size(); j++) {
-        uint64_t cur_ss_number = ss_number_;
-        uint64_t new_ss_number =
-            cur_ss_number > m[j]->version_no ? cur_ss_number : m[j]->version_no + 1;
-        ss_number_ = new_ss_number;
-      }
-    }
-  }
-  if (ss_number_l0_ == 0) {
-    for (uint8_t i = 0; i < 1; i++) {
-      std::vector<SSMetaData*>& m = current_->ss_[i];
-      for (size_t j = 0; j < m.size(); j++) {
-        uint64_t cur_ss_number = ss_number_l0_;
-        uint64_t new_ss_number = cur_ss_number > m[j]->L0.version_no
-                                     ? cur_ss_number
-                                     : m[j]->L0.version_no + 1;
-        ss_number_l0_ = new_ss_number;
-      }
-    }
-  }
   return Status::OK();
 }
 
@@ -815,7 +1288,7 @@ std::string NoFDBVersionSet::DebugString() {
   std::ostringstream result;
   for (uint8_t i = 0; i < NoFDBConfig::level_count; i++) {
     std::vector<SSMetaData*>& m = current_->ss_[i];
-    result << "\tLevel " << i << ": " << m.size() + " tables \n";
+    result << "\tLevel " << i << ": " << m.size() << " tables \n";
   }
   return result.str();
 }

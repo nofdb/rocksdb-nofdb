@@ -6,6 +6,7 @@
 #include <iostream>
 #include <map>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <sstream>
 
@@ -20,14 +21,13 @@
 
 /**
  * 用于分配新的块地址给 SSTable；
- * 在 SSTable->WriteSSTable() 通过 SSTable->allocator 分配空闲地址并返回该地址；
+ * 在后台 flush/compaction 任务中通过 allocator 分配空闲地址并返回该地址；
  * 将 LBA 地址是否空闲信息用 bitmap 维护，并提供压缩、恢复。
  */
 
 namespace ROCKSDB_NAMESPACE {
 
-// TODO
-// 宏需要移入 config 中
+// S16-L02: these allocator constants should eventually move into config.
 // unit: byte
 #define NOFDB_BLOCK_SIZE 4
 #define SST_LEVEL 6
@@ -181,12 +181,16 @@ public:
     /**
      * @brief Move a blank block in the move-in layer to the move-out layer during easy-to-understand operations to prevent hard disc read/write operations
      */
+    Status TransferAllocatedSSTableLevel(const uint8_t& level_out,
+                                         const uint8_t& level_in);
     Status MoveBlankBlock(const uint8_t& level_out, const uint8_t& level_in);
     
     uint64_t GetIndexFromLbaOffset(uint64_t lba_offset);
     uint64_t GetLbaOffsetFromIndex(uint64_t map_index);
 
 private:
+    mutable std::mutex allocation_mutex_;
+
     /** LBA, NoF related params */
 
     uint64_t lba_size_;

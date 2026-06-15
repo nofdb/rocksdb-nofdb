@@ -2,6 +2,7 @@
 #define NOFDB_READ_PLAN_H
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -12,9 +13,7 @@ namespace ROCKSDB_NAMESPACE {
 
 enum class NoFDBReadCandidateKind {
   kGlobalIndex,
-  kFlatMap,
-  kIndexCache,
-  kTableCache,
+  kSSTableIndexCache,
   kTableCold,
 };
 
@@ -22,6 +21,8 @@ struct NoFDBReadValueLocation {
   std::string internal_key;
   uint64_t value_offset = 0;
   uint32_t value_length = 0;
+  uint64_t source_ss_number = std::numeric_limits<uint64_t>::max();
+  uint8_t source_level = std::numeric_limits<uint8_t>::max();
   EntryStatus entry_status = EntryStatus::notfound;
   bool has_cached_value = false;
   std::string cached_value;

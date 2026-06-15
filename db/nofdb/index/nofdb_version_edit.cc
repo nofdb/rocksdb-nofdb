@@ -16,6 +16,7 @@ void NoFDBVersionEdit::Clear() {
   new_ss_.clear();
   deleted_ss_.clear();
   deleted_ss_pers_.clear();
+  removed_deleted_ss_.clear();
   deleted_range_ = std::make_pair(0, 0);  // stub
   has_deleted_range_ = false;
   compact_pointers_.clear();
@@ -25,6 +26,8 @@ void NoFDBVersionEdit::Clear() {
   comparator_.clear();
   has_next_ss_number = false;
   ss_number = 0;
+  owner_wal_state_ = NoFDBWALRecoveredState();
+  has_owner_wal_state_ = false;
 }
 
 void NoFDBVersionEdit::AddSSDefinition(const uint8_t level,
@@ -56,6 +59,18 @@ void NoFDBVersionEdit::RemoveSSDefinition(const uint8_t level,
 void NoFDBVersionEdit::RemoveSSDefinitionOnlyMeta(const uint8_t level,
                                                   const SSMetaData& meta) {
   deleted_ss_.insert(std::make_pair(level, meta.version_no));
+}
+
+void NoFDBVersionEdit::RemoveDeletedSSTable(uint8_t level,
+                                            const SSMetaData& meta) {
+  assert(level < NoFDBConfig::level_count);
+  removed_deleted_ss_.insert(std::make_pair(level, meta.version_no));
+}
+
+void NoFDBVersionEdit::SetOwnerWALState(
+    const NoFDBWALRecoveredState& state) {
+  owner_wal_state_ = state;
+  has_owner_wal_state_ = true;
 }
 
 // For debugging

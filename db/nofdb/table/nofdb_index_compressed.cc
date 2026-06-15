@@ -1,4 +1,6 @@
 #include "db/nofdb/table/nofdb_index_compressed.h"
+
+#include "db/nofdb/table/nofdb_sstable_reader.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "rocksdb/slice.h"
 #include <cstdint>
@@ -32,18 +34,21 @@ bool NextEntryOffsetIsValid(const char* data, uint64_t data_size,
 }
 
 SSTableIndexCompressed::SSTableIndexCompressed(
-        const Comparator* comparator, char* data, uint64_t data_size,
-        uint64_t num_restarts, uint64_t addr_start, uint64_t lba_size, bool delete_data) : _comparator(comparator),
-        _data(data),
-        _num_restarts(num_restarts),
-        _kv_pairs_offset(sizeof(uint64_t) * (num_restarts + 2)),
+        const Comparator* comparator, NoFDBSSTableView view,
+        uint64_t addr_start, uint64_t lba_size) : _comparator(comparator),
+        _data(view.body_data()),
+        _owned_data(view.data),
+        _num_restarts(view.restart_count),
+        _restart_array_data(view.restart_array_data()),
+        _owner(view.owner),
         _current(0),
         _restart_index(0),
-        _data_size(data_size),
+        _data_size(view.body_size),
         _addr_start(addr_start),
         _lba_size(lba_size){
     this->_index.reserve(100000);
-    if (_num_restarts == 0 || _kv_pairs_offset > _data_size) {
+    if (_num_restarts == 0 || _data == nullptr ||
+        _restart_array_data == nullptr || _data_size == 0) {
       CorruptionError();
     } else {
       this->SeekToFirst();
@@ -51,10 +56,14 @@ SSTableIndexCompressed::SSTableIndexCompressed(
         this->Next();
       }
     }
-    if(delete_data){
-      delete[] this->_data;
-      this->_data = nullptr;
-    }
+    NoFDBSSTableView owned_view;
+    owned_view.data = _owned_data;
+    owned_view.owner = _owner;
+    NoFDBSSTableFormat::ReleaseOwnedBuffer(&owned_view);
+    _owned_data = nullptr;
+    _data = nullptr;
+    _restart_array_data = nullptr;
+    _owner = NoFDBSSTableBufferOwner::kNone;
 }
 
 SSTableIndexCompressed::~SSTableIndexCompressed(){
@@ -88,7 +97,7 @@ void SSTableIndexCompressed::Prev(){
     const uint64_t original = _current;
     while (GetRestartPoint(_restart_index) >= original) {
         if (_restart_index == 0) {
-            _current = _kv_pairs_offset;
+            _current = 0;
             _restart_index = 0;
             return;
         }
@@ -174,62 +183,6 @@ void SSTableIndexCompressed::Seek(const Slice& target){
     }
 }
 
-int SSTableIndexCompressed::FindValue(const Slice& key, std::string* value, NoFClient* nof_client) const{
-    IndexValueMap location;
-    int lookup = LookupValueLocation(key, &location);
-    if (lookup != FIND_VALUE) {
-        if (lookup == DELETED) {
-            value->clear();
-        }
-        return lookup;
-    }
-
-    uint64_t length_to_read = (location.offset_value % this->_lba_size) + location.value_length;
-    uint64_t lba_start = location.offset_value / this->_lba_size;
-    if(length_to_read == 0 || location.value_length == 0){
-        return NOT_FOUND;
-    }
-    void* dma_buffer = nullptr;
-    uint32_t size = 0;
-    if(length_to_read < MIN_SPDK_READ_SIZE){
-        dma_buffer = spdk_dma_zmalloc(MIN_SPDK_READ_SIZE, this->_lba_size, NULL);
-        size = MIN_SPDK_READ_SIZE;
-    }else{
-        size = (length_to_read + this->_lba_size - 1) / this->_lba_size * this->_lba_size;
-        dma_buffer = spdk_dma_zmalloc(size, this->_lba_size, NULL);
-    }
-    if(nof_log_unlikely(dma_buffer == nullptr)){
-        NOFDB_LOG_ERROR("FindValue: dma_buffer alloc fail\n");
-        return NOT_FOUND;
-    }
-    uint64_t offset = lba_start * this->_lba_size;
-#ifdef BATCH_SUBMIT
-    NoFIORequest batch_io;
-    batch_io.buffer = dma_buffer;
-    batch_io.offset = offset;
-    batch_io.len = size;
-    batch_io.source = NoFIOEngineSource::Metadata;
-    std::vector<NoFIORequest> batch_submit;
-    batch_submit.push_back(batch_io);
-    nof_client->submit_local_read_batch(batch_submit);
-    nof_client->wait_local_batch();
-#else
-    NOFLOG::LogOperationCompletion completion;
-    completion.finished = false;
-    completion.error_code = 0;
-    completion.buffer = nullptr;
-    nof_client->submit_background_read<NOFLOG::complete_function, NOFLOG::LogOperationCompletion*>(
-        offset, size, dma_buffer, NOFLOG::LogCompleteFunction, &completion,
-        NoFIOEngineSource::Metadata);
-    while(!completion.finished){
-        usleep(10);
-    }
-#endif
-    value->assign((char*)dma_buffer + (location.offset_value % this->_lba_size), location.value_length);
-    spdk_dma_free(dma_buffer);
-    return FIND_VALUE;
-}
-
 int SSTableIndexCompressed::LookupValueLocation(const Slice& key,
                                                 IndexValueMap* out) const {
     if (!IsValidInternalKeyForUserExtraction(key)) {
@@ -263,7 +216,7 @@ int SSTableIndexCompressed::LookupValueLocation(const Slice& key,
 
 uint64_t SSTableIndexCompressed::GetRestartPoint(uint64_t index){
     assert(index < _num_restarts);
-    return DecodeFixed64(_data + (index + 2) * sizeof(uint64_t)) + _kv_pairs_offset;
+    return DecodeFixed64(_restart_array_data + index * sizeof(uint64_t));
 }
 
 void SSTableIndexCompressed::SeekToRestartPoint(uint64_t index){

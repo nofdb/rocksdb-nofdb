@@ -17,7 +17,7 @@ public:
   NOFLOGStatus Append(const char *data, const size_t size,
                    uint64_t *lbas = nullptr, bool alligned = true) override;
   NOFLOGStatus Append(const NOFLogBuffer& buffer, size_t addr, size_t size,
-                           uint64_t *lbas = nullptr, bool alligned = true, bool add_flag = false) override;
+                           uint64_t *lbas = nullptr, bool alligned = true) override;
 
   NOFLOGStatus AsyncAppend(const char *data, const size_t size,
                         uint64_t *lbas = nullptr, bool alligned = true);

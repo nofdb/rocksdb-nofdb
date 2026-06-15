@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(nofdb_wal_test)
+project(nofdb_meta_test)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -373,40 +373,3 @@ list(APPEND SOURCES
   ../../../env/env_posix.cc
   ../../../env/fs_posix.cc
   ../../../env/io_posix.cc)
-
-# 添加可执行文件
-add_executable(manifest_test
-    manifest_test.cc
-	    nofdb_manifest.cc
-	    ../wal/nofdb_wal_manager.ipp
-	    ../wal/nofdb_wal.cc
-	    ../wal/nofdb_wal_pipeline.cc
-	    ../space/nof_append_log.cc
-    ../space/nof_circle_log.cc
-    ../space/nof_log.cc
-    ../space/nof_log_buffer.cc
-    ../space/nof_log_common.cc
-    ../space/nof_log_status.cc
-    ../io/nof_client.cc
-    ../io/nof_io_engine_stats.cc
-    ../io/nof_initiator.cc
-    ../io/nof_op.cc
-    ../io/nof_conn.cc
-    ../space/nof_log_common.cc
-    ../space/nof_log_status.cc
-    ../utils/nofdb_logger.cc
-    ../utils/nofdb_diagnostics.cc
-    ../memtable/nofdb_memtable.cc
-    ../wal/rdma/rdma_common.cc
-    ../wal/rdma/rdma_control_block.cc
-    ../wal/rdma/rdma_node.cc
-    ../wal/nofdb_committer.cc
-    ${SOURCES}
-    $<TARGET_OBJECTS:build_version>
-)
-
-# 链接库
-target_link_libraries(manifest_test PRIVATE
-  ${SPDK_LIBRARY_DEPENDENCIES}
-  pthread dl
-)

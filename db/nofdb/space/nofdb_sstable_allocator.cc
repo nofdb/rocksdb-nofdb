@@ -134,6 +134,7 @@ Status NoFDBSSTableAllocator::DecodeFreeLBAsFrom(const std::string &lba_bitmap_s
 }
 
 Status NoFDBSSTableAllocator::AllocateSSTableAddr(const uint8_t &level, std::pair<uint64_t, uint64_t> &lba_range){
+    std::lock_guard<std::mutex> lock(allocation_mutex_);
     Status status = Status::OK();
 
     if (level >= NoFDBConfig::level_count){
@@ -165,6 +166,7 @@ Status NoFDBSSTableAllocator::AllocateSSTableAddr(const uint8_t &level, std::pai
 }
 
 Status NoFDBSSTableAllocator::CollectSSTableAddr(const uint8_t &level, const std::pair<uint64_t, uint64_t> &lba_range){
+    std::lock_guard<std::mutex> lock(allocation_mutex_);
     Status status = Status::OK();
 
     if (level >= NoFDBConfig::level_count){
@@ -314,17 +316,25 @@ size_t NoFDBSSTableAllocator::GetAllignSizeInBytes(const size_t size_in_bytes) c
     return ((size_in_bytes + this->lba_size_ - 1) / this->lba_size_) * this->lba_size_;
 }
 
-Status NoFDBSSTableAllocator::MoveBlankBlock(const uint8_t& level_out, const uint8_t& level_in){
+Status NoFDBSSTableAllocator::TransferAllocatedSSTableLevel(
+    const uint8_t& level_out, const uint8_t& level_in) {
     Status status = Status::OK();
-    NOFDB_LOG_INFO("MoveBlankBlock begin, Simple move block from %lu to %lu\n", level_out, level_in);
+    NOFDB_LOG_INFO(
+        "TransferAllocatedSSTableLevel begin, from level %lu to level %lu\n",
+        level_out, level_in);
     if (level_out >= NoFDBConfig::level_count || level_in >= NoFDBConfig::level_count){
         NOFDB_LOG_ERROR("ERROR: Invalid level");
         return Status::Corruption();
     }
     this->used_lbas_count_[level_out].fetch_sub(1);
     this->used_lbas_count_[level_in].fetch_add(1);
-    NOFDB_LOG_INFO("MoveBlankBlock end\n");
+    NOFDB_LOG_INFO("TransferAllocatedSSTableLevel end\n");
     return status;
+}
+
+Status NoFDBSSTableAllocator::MoveBlankBlock(const uint8_t& level_out,
+                                             const uint8_t& level_in) {
+    return TransferAllocatedSSTableLevel(level_out, level_in);
 }
 
 uint64_t NoFDBSSTableAllocator::GetIndexFromLbaOffset(uint64_t lba_offset){

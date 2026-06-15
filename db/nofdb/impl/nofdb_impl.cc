@@ -8,11 +8,14 @@
 #include <iostream>
 #include <numeric>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "db/column_family.h"
 #include "db/memtable.h"
+#include "db/nofdb/background/nofdb_background_config.h"
+#include "db/nofdb/background/nofdb_background_service.h"
 #include "db/nofdb/index/nofdb_compaction.h"
 #include "db/nofdb/index/nofdb_version.h"
 #include "db/nofdb/index/nofdb_version_edit.h"
@@ -22,7 +25,6 @@
 #include "db/nofdb/wal/nofdb_wal.h"
 #include "db/nofdb/wal/nofdb_wal_manager.h"
 #include "db/nofdb/table/nofdb_sstable_manager.h"
-#include "db/nofdb/table/nofdb_table_cache.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "db/write_batch_internal.h"
@@ -42,6 +44,21 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+namespace {
+
+std::string FormatNoFDBBackgroundCoreIds(const std::vector<int>& core_ids) {
+  std::ostringstream oss;
+  for (size_t i = 0; i < core_ids.size(); ++i) {
+    if (i != 0) {
+      oss << ",";
+    }
+    oss << core_ids[i];
+  }
+  return oss.str();
+}
+
+}  // namespace
+
 NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
                      const bool seq_per_batch, const bool batch_per_txn,
                      bool read_only)
@@ -52,53 +69,26 @@ NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
       nof_initiator_(NoFInitiator::get_instance()),
       ss_manager_(nullptr),
       manifest_(nullptr),
-      table_cache_(nullptr),
+      _sstable_index_cache(nullptr),
+      _index_cache(nullptr),
       versions_(nullptr),
       // Thread count (1 HIGH for each flush thread, 1~3 HIGH for each L0 thread
       // and 1~3 LOW for each LN thread)
-      low_level_threads_(((1 + NoFDBConfig::compaction_allow_prefetching +
-                          NoFDBConfig::compaction_allow_deferring_writes) * NoFDBConfig::backgroud_thread_num)),
+      low_level_threads_(((1 + NoFDBConfig::compaction_allow_prefetching) *
+                          NoFDBConfig::backgroud_thread_num)),
       high_level_threads_(
           NoFDBConfig::lower_concurrency +
           NoFDBConfig::lower_concurrency *
-              (1 + NoFDBConfig::compaction_allow_prefetching +
-               NoFDBConfig::compaction_allow_deferring_writes +
-               NoFDBConfig::flushes_allow_deferring_writes)),
+              (1 + NoFDBConfig::compaction_allow_prefetching)),
       // State
-      bg_work_l0_finished_signal_(&mutex_),
-      bg_work_finished_signal_(&mutex_),
-      bg_flush_work_finished_signal_(&mutex_),
-      bg_compaction_signal_(&mutex_),
-      bg_compaction_l0_scheduled_(false),
-      //bg_compaction_scheduled_(false),
       shutdown_(false),
       bg_error_(Status::OK()),
-      forced_schedule_(false),
       // diag
       clock_(SystemClock::Default().get()),
       _lock(nullptr),
       _lock_imm_and_version_ref(nullptr)
 {
   SetNoFDBLogLevel(NoFDBConfig::default_log_level);
-  // The following variables are set to safeguards
-  for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-    wal_man_[i] = nullptr;
-    mem_[i] = nullptr;
-    imm_[i] = nullptr;
-    active_mem_epoch_id_[i] = 1;
-    next_mem_epoch_id_[i] = 2;
-    active_mem_wal_epoch_count_[i] = 1;
-    next_wal_epoch_id_[i] = 2;
-    active_foreground_epoch_[i].store(nullptr, std::memory_order_relaxed);
-    for (uint64_t j = 0; j < NoFDBConfig::nofdb_thread_num; ++j) {
-      foreground_wal_[i][j].store(nullptr, std::memory_order_relaxed);
-    }
-    bg_flush_scheduled_[i] = false;
-  }
-  for(uint64_t i = 0; i < NoFDBConfig::backgroud_thread_num; i++){
-    this->bg_compaction_scheduled_[i] = false;
-  }
-  std::fill(compactions_.begin(), compactions_.end(), 0);
   // Setup background threads (RocksDB env will not let us make threads
   // otherwise)
   NOFDB_LOG_INFO("INFO: NoFDB will use a maximum of %u background threads\n",
@@ -116,54 +106,27 @@ NoFDBImpl::~NoFDBImpl()
 {
   NOFDB_LOG_INFO("INFO: Shutting down NoFDB\n");
   StopQueuedForegroundWorkers();
+  if (background_service_ != nullptr) {
+    background_service_->DrainAndStop();
+  }
   {
     mutex_.Lock();
-    if (NoFDBConfig::use_hotpoint_cache && this->_hotpoint_cache != nullptr) {
-      while(true){
-        std::pair<std::string, std::string> item = this->_hotpoint_cache->GetNextHotspotItem();
-        if(item.first == ""){
-          break;
-        }
-        std::string key = item.first;
-        std::string value = item.second;
-        WriteBatch batch;
-        if(value == ""){
-          batch.Delete(key);
-        }else{
-          batch.Put(key, value);
-        }
-        WriteOptions options = rocksdb::WriteOptions();
-        Write(options, &batch);
+    for (auto& owner : foreground_owners_) {
+      if (owner == nullptr || owner->active_wal == nullptr) {
+        continue;
       }
-    }
-
-    while (bg_compaction_l0_scheduled_ || AnyLNCompactionScheduled() ||
-           AnyFlushScheduled()) {
-      shutdown_ = true;
-      printf("busy, wait before closing\n");
-      if (bg_compaction_l0_scheduled_) {
-        bg_work_l0_finished_signal_.Wait();
+      NoFDBWAL* wal = owner->active_wal;
+      owner->published_wal.store(nullptr, std::memory_order_release);
+      wal->Close(owner->owner_id);
+      if (NoFDBConfig::calculate_write_amplification &&
+          owner->wal_manager != nullptr) {
+        owner->wal_manager->CollectWalBytes(wal);
       }
-      if (AnyLNCompactionScheduled()) {
-        bg_work_finished_signal_.Wait();
+      wal->Unref();
+      if (wal->Getref() <= 1) {
+        wal->MarkInactive();
       }
-      if (AnyFlushScheduled()) {
-        bg_flush_work_finished_signal_.Wait();
-      }
-    }
-    for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-      for(uint64_t j = 0; j < this->_nofdb_thread_num; j++){
-        if (wal_[i][j] != nullptr) {
-          wal_[i][j]->Close(j);
-          if (NoFDBConfig::calculate_write_amplification) {
-            wal_man_[i]->CollectWalBytes(wal_[i][j]);
-          }
-          wal_[i][j]->Unref();
-          if(wal_[i][j]->Getref() <= 1){
-            wal_[i][j]->MarkInactive();
-          }
-        }
-      }
+      owner->active_wal = nullptr;
     }
     mutex_.Unlock();
   }
@@ -171,13 +134,17 @@ NoFDBImpl::~NoFDBImpl()
   PrintStats();
   if(NoFDBConfig::calculate_write_amplification){
     uint64_t all_client_write_bytes = 0;
-    for(uint64_t i = 0; i < NoFDBConfig::lower_concurrency; i++){
-      all_client_write_bytes = all_client_write_bytes + this->wal_man_[i]->GetClientWriteBytes();
+    for (auto* manager : foreground_wal_managers_) {
+      if (manager != nullptr) {
+        all_client_write_bytes += manager->GetClientWriteBytes();
+      }
     }
     std::cerr << "Client Write Bytes: " << all_client_write_bytes << std::endl;
     uint64_t all_wal_write_bytes = 0;
-    for(uint64_t i = 0; i < NoFDBConfig::lower_concurrency; i++){
-      all_wal_write_bytes = all_wal_write_bytes + this->wal_man_[i]->GetWalWriteBytes();
+    for (auto* manager : foreground_wal_managers_) {
+      if (manager != nullptr) {
+        all_wal_write_bytes += manager->GetWalWriteBytes();
+      }
     }
     std::cerr << "Wal Write Bytes: " << all_wal_write_bytes << std::endl;
     std::cerr << "Flush Write Bytes: " << this->ss_manager_->GetFlushWriteBytes() << std::endl;
@@ -197,24 +164,29 @@ NoFDBImpl::~NoFDBImpl()
   // Reaping what we have sown with ref counters
   {
     if (versions_ != nullptr) delete versions_;
-    for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-      if (sealed_mem_epochs_[i].empty() && imm_[i] != nullptr) {
-        imm_[i]->Unref();
+    for (auto& owner : foreground_owners_) {
+      if (owner == nullptr) {
+        continue;
       }
-      for (auto& epoch : sealed_mem_epochs_[i]) {
-        if (epoch.memtable != nullptr) {
-          epoch.memtable->Unref();
-        }
-        ReleaseWALRefs(&epoch.protected_wals);
+      owner->active.published_epoch.store(nullptr, std::memory_order_release);
+      owner->published_wal.store(nullptr, std::memory_order_release);
+      if (owner->active.memtable != nullptr) {
+        owner->active.memtable->Unref();
+        owner->active.memtable = nullptr;
       }
-      sealed_mem_epochs_[i].clear();
-      imm_[i] = nullptr;
-      ReleaseWALRefs(&active_mem_wal_refs_[i]);
-      if (wal_man_[i] != nullptr) wal_man_[i]->Unref();
+      owner->active.protected_wals.ReleaseAll();
+      owner->sealed_epochs.ReleaseAll();
+      if (owner->wal_manager != nullptr) {
+        owner->wal_manager->Unref();
+        owner->wal_manager = nullptr;
+      }
     }
+    foreground_wal_managers_.clear();
+    foreground_owners_.clear();
     if (ss_manager_ != nullptr) ss_manager_->Unref();
     if (manifest_ != nullptr) manifest_->Unref();
-    if (table_cache_ != nullptr) delete table_cache_;
+    if (_sstable_index_cache != nullptr) delete _sstable_index_cache;
+    if (_index_cache != nullptr) delete _index_cache;
     // MODIFIED: deleted
   }
   NOFDB_LOG_INFO("INFO: Exiting\n");
@@ -227,14 +199,16 @@ NoFDBWriteByteStats NoFDBImpl::GetWriteByteStatsForExport()
     return stats;
   }
 
-  for (uint64_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-    stats.client_write_bytes += this->wal_man_[i]->GetClientWriteBytes();
-    stats.wal_write_bytes += this->wal_man_[i]->GetWalWriteBytes();
-    for (uint64_t j = 0; j < this->_nofdb_thread_num; j++) {
-      NoFDBWAL* wal = this->wal_[i][j];
-      if (wal == nullptr) {
-        continue;
-      }
+  for (const auto& owner : foreground_owners_) {
+    if (owner == nullptr) {
+      continue;
+    }
+    if (owner->wal_manager != nullptr) {
+      stats.client_write_bytes += owner->wal_manager->GetClientWriteBytes();
+      stats.wal_write_bytes += owner->wal_manager->GetWalWriteBytes();
+    }
+    NoFDBWAL* wal = owner->published_wal.load(std::memory_order_acquire);
+    if (wal != nullptr) {
       stats.client_write_bytes += wal->GetClientBytes();
       stats.wal_write_bytes += wal->GetWalWriteBytes();
     }
@@ -261,7 +235,6 @@ Status NoFDBImpl::ValidateOptions(const DBOptions& db_options)
     return Status::NotSupported("We do not support multiple db paths.");
   }
   // We do not support most other options, but rather we ignore them for now.
-  // FIXME: where is use_nofdb_impl?
   if (!db_options.use_nofdb_impl) {
     return Status::NotSupported("NoFDB function must be enabled to use NoFDB.");
   }
@@ -280,31 +253,32 @@ void NoFDBImpl::SetWhoami(const node_id_t whoami)
 }
 
 Status NoFDBImpl::InitDB(const DBOptions& options,
-                         const size_t max_write_buffer_size) 
+                         const size_t memtable_target_size_bytes)
 {
   assert(this->nof_initiator_ != nullptr);
-  max_write_buffer_size_ = max_write_buffer_size;
+  memtable_target_size_bytes_ = memtable_target_size_bytes;
   this->_nofdb_thread_num = options.nofdb_thread_num;
   if (this->_nofdb_thread_num == 0 ||
       this->_nofdb_thread_num > NoFDBConfig::nofdb_thread_num) {
     return Status::InvalidArgument("invalid NoFDB thread count");
   }
-  async_write_threads_.resize(this->_nofdb_thread_num);
-  async_read_threads_.resize(this->_nofdb_thread_num);
-  queued_write_workers_.resize(this->_nofdb_thread_num);
+  foreground_read_threads_.resize(this->_nofdb_thread_num);
+  queued_foreground_workers_.resize(this->_nofdb_thread_num);
+  foreground_owner_count_ = static_cast<uint32_t>(this->_nofdb_thread_num);
+  foreground_owners_.clear();
+  foreground_owners_.reserve(foreground_owner_count_);
+  foreground_wal_managers_.clear();
+  foreground_wal_managers_.reserve(foreground_owner_count_);
   for (uint64_t i = 0; i < this->_nofdb_thread_num; ++i) {
-    async_write_threads_[i].reset(new AsyncWriteThreadState());
-    async_read_threads_[i].reset(new AsyncReadThreadState(whoami_));
-    queued_write_workers_[i].reset(new QueuedForegroundWorkerState(i));
+    foreground_read_threads_[i].reset(new ForegroundReadThreadState(whoami_));
+    queued_foreground_workers_[i].reset(new QueuedForegroundWorkerState(i));
   }
 
   // Setup info string
   std::ostringstream info_str;
-  // TODO: add LBA info
 
   // Get device info
   NOF_LOG_NAMESPACE::DeviceInfo device_info;
-  // TODO: generate device_info from initiator
   device_info.lba_cap = this->nof_initiator_->get_block_num();
   device_info.max_lba = this->nof_initiator_->get_block_num();
   device_info.min_lba = 0;
@@ -317,29 +291,34 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   uint64_t block_start = whoami_ * NoFDBConfig::lba_capacity;
   uint64_t block_step = 0;
 
-  // Init manifest
+  // Init metadata store
   {
-    block_step = NoFDBConfig::manifest_blocks;
+    block_step = NoFDBConfig::metadata_reserved_blocks;
     NoFClient* nof_client = new NoFClient(whoami_);
     manifest_ = new NoFDBManifest(device_info, block_start, block_start + block_step, nof_client);
     manifest_->Ref();
-    NOFDB_LOG_INFO("INFO: Manifest initialised, block_start: %lu, block_end: %lu\n", block_start, block_start + block_step);
+    NOFDB_LOG_INFO("INFO: NoFDB metadata store initialised, block_start: %lu, block_end: %lu\n", block_start, block_start + block_step);
     block_start += block_step;
   }
 
   // Init WALs
   {
     uint64_t blocks_step = NoFDBConfig::wal_count * NoFDBConfig::blocks_foreach_wal;
-    for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
+    for (uint32_t i = 0; i < foreground_owner_count_; i++) {
       NoFClient *nof_client = new NoFClient(whoami_);
       uint64_t before = NOFDB_DIAG_TIME_START(clock_);
-      wal_man_[i] = new NoFDBWALManager<NoFDBConfig::wal_count>(device_info, block_start, block_start + blocks_step, nof_client, this->_nofdb_thread_num, whoami_, 0, options.wal_buffer_size, options.is_degraded_service, options.whoami_of_current_process);
+      NoFDBDefaultWALManager* manager =
+          new NoFDBWALManager<NoFDBConfig::wal_count>(
+              device_info, block_start, block_start + blocks_step, nof_client,
+              this->_nofdb_thread_num, whoami_, 0, options.wal_buffer_size,
+              options.is_degraded_service, options.whoami_of_current_process);
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
       if(NoFDBConfig::print_breakdown_recover_time){
         std::cerr << "wal_buffer recover_time(us): " << clock_->NowMicros() - before << std::endl;
       }
 #endif
-      wal_man_[i]->Ref();
+      manager->Ref();
+      foreground_wal_managers_.push_back(manager);
       NOFDB_LOG_INFO("INFO: WAL manager %lu initialised, block_start: %lu, block_end: %lu\n", i, block_start, block_start + blocks_step);
       block_start += blocks_step;
     }
@@ -357,63 +336,85 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
     // Add init sstable manager, and manager initializes sstable allocator
     // TRACE: Init Manager
     ss_manager_->InitManager();
-    // TODO: info of sstable manager
     // info_str << ss_manager_->LayoutDivisionString();
   }
 
   // Init Memtables, table ache and version structure
   {
-    for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-      mem_[i] = new NoFDBMemtable(options, internal_comparator_, max_write_buffer_size_);
-      mem_[i]->Ref();
-      active_foreground_epoch_owner_[i].reset(
-          new NoFDBForegroundEpoch(mem_[i], active_mem_epoch_id_[i]));
-      active_foreground_epoch_[i].store(
-          active_foreground_epoch_owner_[i].get(),
-          std::memory_order_release);
+    for (uint32_t i = 0; i < foreground_owner_count_; i++) {
+      std::unique_ptr<NoFDBForegroundOwnerState> owner(
+          new NoFDBForegroundOwnerState(i));
+      owner->storage_stripe =
+          NoFDBConfig::lower_concurrency == 0
+              ? 0
+              : static_cast<uint8_t>(i % NoFDBConfig::lower_concurrency);
+      owner->wal_manager = foreground_wal_managers_[i];
+      owner->active.owner_id = i;
+      owner->active.storage_stripe = owner->storage_stripe;
+      owner->active.mem_epoch_id = 1;
+      owner->active.wal_epoch_count = 1;
+      owner->active.memtable = new NoFDBMemtable(
+          options, internal_comparator_, memtable_target_size_bytes_);
+      owner->active.memtable->Ref();
+      owner->active.epoch_owner.reset(
+          new NoFDBForegroundEpoch(owner->active.memtable,
+                                   owner->active.mem_epoch_id));
+      owner->active.published_epoch.store(owner->active.epoch_owner.get(),
+                                          std::memory_order_release);
+      foreground_owners_.push_back(std::move(owner));
     }
 
-    Options opts(options, ColumnFamilyOptions());
-    table_cache_ = new NoFDBTableCache(opts, internal_comparator_, 4 * 1024 * 1024, ss_manager_);
-    if(NoFDBConfig::use_index_cache){
-      this->_index_cache = new NoFDBIndexCache(opts, internal_comparator_, 4 * 1024 * 1024, ss_manager_, this->_nofdb_thread_num, whoami_);
-      if (_index_cache == nullptr) {
-        NOFDB_LOG_ERROR("ERROR: Could not initialise index cache\n");
-        return Status::Corruption();
-      }
-    }else{
-      this->_index_cache = nullptr;
-    }
-    if(NoFDBConfig::use_global_index_cache){
-      this->_global_index_cache = new NoFDBGlobalIndexCache(whoami_, device_info.lba_size, &internal_comparator_);
-      if(this->_global_index_cache == nullptr){
-        NOFDB_LOG_ERROR("ERROR: Create Global index cache fail\n");
-        return Status::Corruption();
-      }
-    }else if(NoFDBConfig::use_flatmap_cache){
-      this->_flatmap_cache = new NoFDBFlatMapCache(whoami_, device_info.lba_size, &internal_comparator_, NoFDBConfig::flatmap_num, NoFDBConfig::init_flatmap_l1_cache_size, NoFDBConfig::init_flatmap_l2_cache_size);
-      if(this->_flatmap_cache == nullptr){
-        NOFDB_LOG_ERROR("ERROR: Create FlatMap Cache fail\n");
-        return Status::Corruption();
-      }
-    }else{
-      this->_global_index_cache = nullptr;
-      this->_flatmap_cache = nullptr;
-    }
-
-    versions_ = new NoFDBVersionSet(internal_comparator_, ss_manager_, manifest_, device_info.lba_size,
-            table_cache_, this->env_, this->_index_cache, this->_global_index_cache, this->_flatmap_cache);
-  }
-
-  if(NoFDBConfig::use_hotpoint_cache){
-    this->_hotpoint_cache = new NoFDBHotPointCache(this->_nofdb_thread_num, NoFDBConfig::hotpoint_cache_l1_size, NoFDBConfig::hotpoint_cache_l2_size, wal_man_[0]->GetBuffers(), wal_man_[0]->GetRdmaBlock(), options.is_degraded_service);
-    if(this->_hotpoint_cache == nullptr){
-      NOFDB_LOG_ERROR("ERROR: Create HotPoint Cache fail\n");
+    this->_sstable_index_cache =
+        new NoFDBSSTableIndexCache(4 * 1024 * 1024);
+    if (_sstable_index_cache == nullptr) {
+      NOFDB_LOG_ERROR("ERROR: Could not initialise SSTable index cache\n");
       return Status::Corruption();
     }
-  }else{
-    this->_hotpoint_cache = nullptr;
+    if (NoFDBConfig::enable_global_index_cache) {
+      this->_index_cache = new NoFDBIndexCache(
+          whoami_, device_info.lba_size, &internal_comparator_,
+          NoFDBConfig::index_cache_shard_count,
+          NoFDBConfig::index_cache_l1_capacity,
+          NoFDBConfig::index_cache_l2_capacity);
+      if (_index_cache == nullptr) {
+        NOFDB_LOG_ERROR("ERROR: Create global index cache fail\n");
+        return Status::Corruption();
+      }
+    }
+
+    versions_ = new NoFDBVersionSet(internal_comparator_, ss_manager_,
+                                    manifest_, device_info.lba_size,
+                                    this->_sstable_index_cache,
+                                    this->_index_cache);
   }
+
+  NoFDBBackgroundConfig background_config;
+  Status background_status =
+      NoFDBBackgroundConfig::FromNoFDBConfig(&background_config);
+  if (!background_status.ok()) {
+    NOFDB_LOG_ERROR("ERROR: Invalid NoFDB background service config: %s\n",
+                    background_status.ToString().c_str());
+    return background_status;
+  }
+  background_service_.reset(
+      new NoFDBBackgroundService(background_config, whoami_));
+  background_service_->AttachDB(this);
+  background_status = background_service_->Start();
+  if (!background_status.ok()) {
+    NOFDB_LOG_ERROR("ERROR: NoFDB background service start failed: %s\n",
+                    background_status.ToString().c_str());
+    return background_status;
+  }
+  const NoFDBBackgroundStartupStats background_stats =
+      background_service_->SnapshotStartupStats();
+  const std::string background_core_ids =
+      FormatNoFDBBackgroundCoreIds(background_stats.worker_core_ids);
+  NOFDB_LOG_INFO(
+      "INFO: NoFDB background polling service started, workers: %u, "
+      "started: %u, cores: %s, affinity_success: %s\n",
+      background_stats.worker_count, background_stats.started_workers,
+      background_core_ids.c_str(),
+      background_stats.affinity_success ? "true" : "false");
 
   return Status::OK();
 }
@@ -422,35 +423,17 @@ void NoFDBImpl::RecoverBackgroundFlow()
 {
   NOFDB_LOG_INFO("INFO: RecoverBackgroundFlow begin\n");
   // Make WALs lively again
-  for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-    for(uint64_t j = 0; j < this->_nofdb_thread_num; j++){
-      wal_[i][j] = wal_man_[i]->GetCurrentWAL(versions_->LastSequence());
-      PublishForegroundWAL(static_cast<uint8_t>(i), j, wal_[i][j]);
+  for (auto& owner : foreground_owners_) {
+    if (owner == nullptr || owner->wal_manager == nullptr) {
+      continue;
     }
-    // We must force flush all WALs if there is not enough space.
-    // if (!wal_man_[i]->WALAvailable()) {
-    //   NOFDB_LOG_INFO("INFO: RecoverBackgroundFlow wal space not enough\n");
-    //   if (mem_[i]->GetInternalSize() > 0) {
-    //     imm_[i] = mem_[i];
-    //     mem_[i] = new NoFDBMemtable(options_, internal_comparator_, max_write_buffer_size_);
-    //     mem_[i]->Ref();
-    //     for(uint64_t j = 0; j < NoFDBConfig::nofdb_thread_num; j++){
-    //       mem_for_thread_[i][j] = mem_[i];
-    //       mem_for_thread_[i][j]->Ref();
-    //     }
-    //   }
-    //   MaybeScheduleFlush(i);
-    //   while (!wal_man_[i]->WALAvailable()) {
-    //     bg_flush_work_finished_signal_.Wait();
-    //   }
-    // }
+    const uint64_t active_generation =
+        owner->next_wal_epoch_id == 0 ? 0 : owner->next_wal_epoch_id - 1;
+    owner->active_wal = owner->wal_manager->GetCurrentWAL(active_generation);
+    PublishOwnerForegroundWAL(owner.get(), owner->active_wal);
   }
-  // Reinstigate background jobs
-  for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-    MaybeScheduleFlush(i);
-  }
-  // MaybeScheduleCompactionL0();
-  // MaybeScheduleCompaction(false);
+  // The background polling service discovers sealed MemTable epochs directly
+  // from each owner ring. No Env flush or LN compaction job is scheduled here.
   NOFDB_LOG_INFO("INFO: RecoverBackgroundFlow success\n");
 }
 
@@ -467,16 +450,24 @@ Status NoFDBImpl::Recover()
       return status;
     }
 
-    for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-      status = wal_man_[i]->ResetAllForFreshOpen();
+    for (auto* manager : foreground_wal_managers_) {
+      if (manager == nullptr) {
+        continue;
+      }
+      status = manager->ResetAllForFreshOpenDestructive();
       if (!status.ok()) {
         NOFDB_LOG_ERROR("wal fresh reset fail\n");
         return status;
       }
     }
 
-    NoFDBVersionEdit edit;
-    status = versions_->LogAndApply(&edit, nullptr);
+    NoFDBWALRecoveredState owner_wal_state;
+    status = BuildOwnerWALStateSnapshot(&owner_wal_state);
+    if (!status.ok()) {
+      NOFDB_LOG_ERROR("fresh owner WAL state init fail\n");
+      return status;
+    }
+    status = versions_->InitializeFreshMetadata(&owner_wal_state);
     if (!status.ok()) {
       NOFDB_LOG_ERROR("fresh version init fail\n");
       return status;
@@ -490,13 +481,9 @@ Status NoFDBImpl::Recover()
   NOFDB_LOG_INFO("INFO: recover version begin\n");
   // Recover index structure
   status = versions_->Recover();
-  // If there is no version to be recovered, we assume there is no valid DB.
-  // TODO: Do what operation?
   if (!status.ok()) {
     NOFDB_LOG_ERROR("version recover fail\n");
     return status;
-    // TODO: this is not enough when version is corrupt, 
-    // then device WILL be reset, but metadata still points to corrupt.
   }
   NOFDB_LOG_INFO("INFO: recover version end\n");
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
@@ -505,8 +492,8 @@ Status NoFDBImpl::Recover()
   }
 #endif
 
-  // TODO: currently this still writes a new version... 
-  // if not an identical one.
+  // S16-D01: normal recovery never auto-fresh/resets; error_if_exists reports
+  // an already-published metadata chain as an existing DB.
   if (options_.error_if_exists) {
     return Status::InvalidArgument("DB already exists");
   }
@@ -515,15 +502,47 @@ Status NoFDBImpl::Recover()
   {
     before = NOFDB_DIAG_TIME_START(clock_);
     NOFDB_LOG_INFO("INFO: recover wal begin\n");
-    SequenceNumber old_seq;
-    for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-      status = wal_man_[i]->Recover(mem_[i], &old_seq);
+    SequenceNumber max_seq = 0;
+    const NoFDBWALRecoveredState& wal_state =
+        versions_->recovered_wal_state();
+    if (wal_state.owners.empty()) {
+      return Status::Corruption("NoFDB metadata owner WAL state missing");
+    }
+    for (auto& owner : foreground_owners_) {
+      if (owner == nullptr || owner->wal_manager == nullptr ||
+          owner->active.memtable == nullptr) {
+        continue;
+      }
+      const NoFDBOwnerWALStateEntry* owner_wal_state = nullptr;
+      for (const NoFDBOwnerWALStateEntry& candidate : wal_state.owners) {
+        if (candidate.owner_id == owner->owner_id) {
+          owner_wal_state = &candidate;
+          break;
+        }
+      }
+      if (owner_wal_state == nullptr) {
+        return Status::Corruption("NoFDB metadata owner WAL state incomplete");
+      }
+      SequenceNumber owner_seq = 0;
+      status = owner->wal_manager->RecoverFromMetadataState(
+          *owner_wal_state, owner->active.memtable, &owner_seq);
+      if (!status.ok()) {
+        break;
+      }
+      owner->next_wal_epoch_id = owner_wal_state->active_generation + 1;
+      owner->active.wal_epoch_count =
+          owner_wal_state->active_generation >=
+                  owner_wal_state->replay_start_generation
+              ? owner_wal_state->active_generation -
+                    owner_wal_state->replay_start_generation + 1
+              : 1;
+      max_seq = std::max(max_seq, owner_seq);
     }
     if (!status.ok()) {
       NOFDB_LOG_INFO("INFO: recover wal fail\n");
       return status;
     }
-    versions_->SetLastSequence(old_seq);
+    versions_->SetLastSequence(max_seq);
     NOFDB_LOG_INFO("INFO: recover wal end\n");
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
     if(NoFDBConfig::print_breakdown_recover_time){
@@ -553,23 +572,24 @@ Status NoFDBImpl::Open(
   // Do not support column families, just clear them
   handles->clear();
 
-  // Set write buffer size to an acceptable level
-  size_t max_write_buffer_size = NoFDBConfig::max_write_buffer_size;
+  // NoFDB treats RocksDB's public write_buffer_size option as a MemTable
+  // target-size override. Keep NoFDB internals named by the actual object.
+  size_t memtable_target_size_bytes =
+      NoFDBConfig::memtable_target_size_bytes;
   for (auto cf : column_families) {
-    max_write_buffer_size =
-        std::max(max_write_buffer_size, cf.options.write_buffer_size);
+    memtable_target_size_bytes =
+        std::max(memtable_target_size_bytes, cf.options.write_buffer_size);
   }
 
   NoFDBImpl* impl = new NoFDBImpl(db_options, name);
 
-  // TODO: set whoami
   impl->SetWhoami(db_options.whoami);
   // initiated nof connection
   status = impl->InitNoFInitiator("NoFDB");
   NOFDB_LOG_INFO("nof_initiator_ success\n");
 
   // Divide device and recover/create components
-  status = impl->InitDB(db_options, max_write_buffer_size);
+  status = impl->InitDB(db_options, memtable_target_size_bytes);
   if (!status.ok()) {
     return status;
   }
@@ -588,61 +608,12 @@ Status NoFDBImpl::Open(
   return status;
 }
 
-bool NoFDBImpl::AnyFlushScheduled() 
-{
-  for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
-    if (bg_flush_scheduled_[i]) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool NoFDBImpl::AnyLNCompactionScheduled(){
-  for(uint64_t i = 0; i < NoFDBConfig::backgroud_thread_num; i++){
-    if(this->bg_compaction_scheduled_[i]){
-      return true;
-    }
-  }
-  return false;
-}
-
-int NoFDBImpl::GetLNCompactionNumber(){
-  for(uint64_t i = 0; i < NoFDBConfig::backgroud_thread_num; i++){
-    if(!this->bg_compaction_scheduled_[i]){
-      return i;
-    }
-  }
-  return -1;
-}
-
-void NoFDBImpl::SetLNCompactionNumberFalse(int number){
-  this->bg_compaction_scheduled_[number] = false;
-}
-
-void NoFDBImpl::SetLNCompactionNumberTrue(int number){
-  this->bg_compaction_scheduled_[number] = true;
-}
-
 Status NoFDBImpl::Close() {
   NOFDB_LOG_INFO("INFO: Closing: waiting for background jobs to finish\n");
   StopQueuedForegroundWorkers();
-  mutex_.Lock();
-  while (bg_compaction_l0_scheduled_ || AnyLNCompactionScheduled() ||
-         AnyFlushScheduled()) {
-    shutdown_ = true;
-    printf("busy, wait before closing\n");
-    if (bg_compaction_l0_scheduled_) {
-      bg_work_l0_finished_signal_.Wait();
-    }
-    if (AnyLNCompactionScheduled()) {
-      bg_work_finished_signal_.Wait();
-    }
-    if (AnyFlushScheduled()) {
-      bg_flush_work_finished_signal_.Wait();
-    }
+  if (background_service_ != nullptr) {
+    background_service_->DrainAndStop();
   }
-  mutex_.Unlock();
   NOFDB_LOG_ERROR("ERROR: Closing: Not implemented\n");
   return Status::OK();
 }
@@ -650,16 +621,21 @@ Status NoFDBImpl::Close() {
 Status NoFDBImpl::DestroyDB(const std::string& dbname,
                               const Options& options) 
 {
-  // Destroy "all files" from the DB. Since we do not use multitenancy, we
-  // might as well reset the device.
-  Status status;
-  NoFDBImpl* impl = new NoFDBImpl(options, dbname);
-  NOFDB_LOG_INFO("INFO: Attemtping to destroy DB...\n");
+  Options reset_options(options);
+  reset_options.nofdb_force_fresh = true;
+  NoFDBImpl* impl = new NoFDBImpl(reset_options, dbname);
+  NOFDB_LOG_INFO("INFO: Attempting explicit destructive NoFDB reset...\n");
+  Status status = impl->Recover();
+  impl->StopQueuedForegroundWorkers();
+  if (impl->background_service_ != nullptr) {
+    impl->background_service_->DrainAndStop();
+  }
   impl->nof_initiator_->shutdown();
-
-  // TODO: Delete DB files?
-
-  NOFDB_LOG_INFO("INFO: NoFDB has been destroyed\n");
+  if (status.ok()) {
+    NOFDB_LOG_INFO("INFO: NoFDB destructive reset completed\n");
+  } else {
+    NOFDB_LOG_ERROR("ERROR: NoFDB destructive reset failed\n");
+  }
   delete impl;
   return status;
 }

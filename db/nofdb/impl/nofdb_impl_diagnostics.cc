@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "db/nofdb/background/nofdb_background_service.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/nofdb_impl.h"
 #include "db/nofdb/utils/nofdb_diagnostics.h"
@@ -59,55 +60,50 @@ static void PrintCounterTable(
 }
 
 void NoFDBImpl::PrintCompactionStats() {
-  NOFDB_LOG_PERF("==== Background operation ====\n");
+  NOFDB_LOG_PERF("==== Background polling service ====\n");
+  if (background_service_ == nullptr) {
+    NOFDB_LOG_PERF("background service: not initialized\n");
+    return;
+  }
+
+  const NoFDBBackgroundRuntimeStats stats =
+      background_service_->SnapshotRuntimeStats();
   std::ostringstream out;
-  out << "Flush count:\n\t" << flush_total_counter_.GetNum() << "\n";
-  out << "Compaction count:\n";
-  for (uint8_t level = 0; level < NoFDBConfig::level_count - 1; level++) {
-    out << "\tCompaction to " << (level + 1) << ":" << compactions_[level]
-        << "\n";
+  out << "worker_idle_loops: " << stats.worker_idle_loops << "\n";
+  out << "worker_task_steps: " << stats.worker_task_steps << "\n";
+  for (size_t i = 0; i < NoFDBBackgroundRuntimeStats::kTaskKindCount; ++i) {
+    const NoFDBBackgroundTaskKind kind =
+        static_cast<NoFDBBackgroundTaskKind>(i);
+    const NoFDBBackgroundTaskKindSnapshot& task = stats.task[i];
+    out << NoFDBBackgroundTaskKindName(kind)
+        << ": allocated=" << task.allocated
+        << " enqueued=" << task.enqueued
+        << " dequeued=" << task.dequeued
+        << " completed=" << task.completed
+        << " failed=" << task.failed
+        << " released=" << task.released
+        << " queue_full=" << task.queue_full
+        << " max_queue_depth=" << task.max_queue_depth << "\n";
+  }
+  out << "metadata commits:\n";
+  for (size_t i = 0; i < NoFDBBackgroundRuntimeStats::kTaskKindCount; ++i) {
+    const NoFDBBackgroundTaskKind kind =
+        static_cast<NoFDBBackgroundTaskKind>(i);
+    const NoFDBBackgroundCommitKindSnapshot& commit = stats.commit[i];
+    if (commit.enqueued == 0 && commit.applied == 0 &&
+        commit.failed == 0) {
+      continue;
+    }
+    const uint64_t avg_ns =
+        commit.applied == 0 ? 0 : commit.latency_ns_sum / commit.applied;
+    out << NoFDBBackgroundTaskKindName(kind)
+        << ": enqueued=" << commit.enqueued
+        << " applied=" << commit.applied
+        << " failed=" << commit.failed
+        << " avg_latency_ns=" << avg_ns
+        << " max_latency_ns=" << commit.latency_ns_max << "\n";
   }
   NOFDB_LOG_PERF("%s", out.str().data());
-
-  NOFDB_LOG_PERF("Flushes latency breakdown:\n");
-  PrintCounterTable({{"Total", flush_total_counter_},
-                     {"Writing L0", flush_flush_memtable_counter_},
-                     {"Updating Version", flush_update_version_counter_},
-                     {"Resetting WALs", flush_reset_wal_counter_}});
-
-  NOFDB_LOG_PERF("Flush writelatency breakdown:\n");
-  PrintCounterTable({{"Total", flush_flush_memtable_counter_},
-                     {"Setup", ss_manager_->GetFlushPreparePerfCounter()},
-                     {"Merge", ss_manager_->GetFlushMergePerfCounter()},
-                     {"Write", ss_manager_->GetFlushWritePerfCounter()},
-                     {"Finish", ss_manager_->GetFlushFinishPerfCounter()}});
-
-  NOFDB_LOG_PERF("L0 compaction latency breakdown:\n");
-  PrintCounterTable({{"Total", compaction_compaction_L0_total_},
-                     {"Picking SSTables", compaction_pick_compaction_},
-                     {"Waiting for LN", compaction_wait_compaction_},
-                     {"Writing LN", compaction_compaction_},
-                     {"Copying L0", compaction_compaction_trivial_},
-                     {"Updating version", compaction_version_edit_},
-                     {"Resetting L0", compaction_reset_L0_counter_}});
-
-  NOFDB_LOG_PERF("LN compaction latency breakdown:\n");
-  PrintCounterTable({{"Total", compaction_compaction_LN_total_},
-                     {"Picking SSTables", compaction_pick_compaction_LN_},
-                     {"Waiting for L0", compaction_wait_compaction_LN_},
-                     {"Writing LN", compaction_compaction_LN_},
-                     {"Copying LN", compaction_compaction_trivial_LN_},
-                     {"Updating version", compaction_version_edit_LN_},
-                     {"Resetting LN", compaction_reset_LN_counter_}});
-
-  TimingCounter total = compaction_compaction_;
-  total += compaction_compaction_LN_;
-  NOFDB_LOG_PERF("Compaction Write latency breakdown:\n");
-  PrintCounterTable({{"Total", total},
-                     {"Setup", compaction_setup_perf_counter_},
-                     {"K-merge", compaction_k_merge_perf_counter_},
-                     {"Flush", compaction_flush_perf_counter_},
-                     {"Cleanup", compaction_breakdown_perf_counter_}});
 }
 
 void NoFDBImpl::PrintSSTableStats() {
@@ -125,12 +121,15 @@ void NoFDBImpl::PrintWALStats() {
                      {"Put wl0", put_wait_on_forced_l0_},
                      {"Put wwal", put_wait_on_WAL_},
                      {"Put cmem", put_create_new_mem_}});
-  for (size_t i = 0; i < NoFDBConfig::lower_concurrency; i++) {
+  for (size_t i = 0; i < foreground_wal_managers_.size(); i++) {
+    if (foreground_wal_managers_[i] == nullptr) {
+      continue;
+    }
     std::ostringstream out;
-    out << "====  WAL manager " << i << " ====\n";
+    out << "====  foreground WAL manager " << i << " ====\n";
     NOFDB_LOG_PERF("%s", out.str().data());
     std::vector<std::pair<std::string, const TimingCounter>> wal_stats =
-        wal_man_[i]->GetAdditionalWALStatistics();
+        foreground_wal_managers_[i]->GetAdditionalWALStatistics();
     std::vector<std::pair<std::string, const TimingCounter&>> wal_stats_ref;
     for (auto& p : wal_stats) {
       wal_stats_ref.push_back({p.first, p.second});

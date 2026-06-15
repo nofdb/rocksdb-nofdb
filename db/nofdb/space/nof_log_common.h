@@ -5,7 +5,6 @@
 #include <cstdint>
 #include "db/nofdb/space/nof_log_status.h"
 #include "db/nofdb/io/nof_common.h"
-#include "db/nofdb/wal/rdma/rdma_control_block.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -13,7 +12,6 @@ typedef struct{
    uint8_t status; //0:init 1:submit 2:finished
    void* buffer_addr;
    uint64_t error_code;
-   NOFRdmaControlBlock* rdma_block;
    uint64_t offset_base;
 } WalOperationCompletion;
 

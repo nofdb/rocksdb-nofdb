@@ -2,17 +2,14 @@
 #define NOFDB_INDEX_COMPRESSED_H
 
 #include "db/dbformat.h"
+#include "db/nofdb/table/nofdb_sstable_format.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
-#include "db/nofdb/io/nof_client.h"
-#include "db/nofdb/space/nof_log_common.h"
-#include "db/nofdb/nofdb_config_default.h"
-#include "db/nofdb/table/nofdb_sstable_reader.h"
-#include <iostream>
+#include <limits>
 #include <optional>
-#include <vector>
 #include <unordered_map>
+#include <vector>
 
 //#define BATCH_SUBMIT
 
@@ -22,12 +19,12 @@ namespace ROCKSDB_NAMESPACE {
 #define NOT_FOUND 0
 #define DELETED -1
 
-#define MIN_SPDK_READ_SIZE 4096
-
 struct IndexValueMap{
   std::string str_key;
   uint64_t offset_value;
   uint32_t value_length;
+  uint64_t source_ss_number = std::numeric_limits<uint64_t>::max();
+  uint8_t source_level = std::numeric_limits<uint8_t>::max();
 #ifdef USE_TLKVCACHE
   std::string str_value;
 #endif
@@ -103,8 +100,9 @@ private:
 
 class SSTableIndexCompressed : public Iterator {
  public:
-  SSTableIndexCompressed(const Comparator* comparator, char* data,
-                            uint64_t data_size, uint64_t num_restarts, uint64_t addr_start, uint64_t lba_size, bool delete_data = true);
+  SSTableIndexCompressed(const Comparator* comparator,
+                         NoFDBSSTableView view, uint64_t addr_start,
+                         uint64_t lba_size);
   ~SSTableIndexCompressed();
   void Next() override;
   void SeekToFirst() override;
@@ -113,11 +111,10 @@ class SSTableIndexCompressed : public Iterator {
   void Prev() override;
   void Seek(const Slice& target) override;
   int LookupValueLocation(const Slice& key, IndexValueMap* out) const;
-  int FindValue(const Slice& key, std::string* value, NoFClient* nof_client) const;
 
   bool Valid() const override {
-    return _status.ok() && _current < _data_size && _current >= _kv_pairs_offset &&
-          _restart_index <= _num_restarts;
+    return _status.ok() && _current < _data_size &&
+           _restart_index <= _num_restarts;
   }
   Status status() const override { return _status; }
   bool ok() const { return _status.ok(); }
@@ -145,8 +142,10 @@ class SSTableIndexCompressed : public Iterator {
 
   const Comparator* const _comparator;
   char* _data;
+  char* _owned_data;
   uint64_t const _num_restarts;
-  const uint64_t _kv_pairs_offset;
+  char* _restart_array_data;
+  NoFDBSSTableBufferOwner _owner;
 
   uint64_t _current;
   uint64_t _restart_index;

@@ -1,243 +1,713 @@
 #include "db/nofdb/meta/nofdb_manifest.h"
 
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <utility>
+#include <vector>
 
+#include <spdk/env.h>
+
+#include "db/nofdb/background/nofdb_background_io.h"
+#include "db/nofdb/meta/nofdb_current_pointer.h"
+#include "db/nofdb/meta/nofdb_metadata_codec.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
-#include "util/coding.h"
-#include "nofdb_manifest.h"
 
 namespace ROCKSDB_NAMESPACE {
 
-static constexpr const char* current_preamble = "CURRENT:";
-static constexpr const size_t current_preamble_size = strlen(current_preamble);
-
-NoFDBManifest::NoFDBManifest(const NOFLOG::DeviceInfo& info, const uint64_t min_lba, const uint64_t max_lba, NoFClient* nof_client)
-    : _manifest_start(max_lba),
-      _manifest_blocks(0),
-      _manifest_start_new(0),
-      _manifest_blocks_new(0),
-      _deleted_range_begin(min_lba),
-      _deleted_range_blocks(0),
-      _log(nof_client, info, min_lba, max_lba),
-      _committer(&_log, info, true),
-      _min_lba(min_lba),
-      _max_lba(max_lba),
-      _lba_size(info.lba_size){
-  assert(_max_lba < info.lba_cap);
-  assert(_min_lba < _max_lba);
+void NoFDBManifestAsyncCommitContext::Reset() {
+  kind = NoFDBManifestAsyncCommitKind::kNone;
+  state = NoFDBManifestAsyncCommitState::kFree;
+  append_plan.Reset();
+  io_handle = nullptr;
+  next_segment = 0;
+  record_start_lba = 0;
+  record_lba_count = 0;
+  current_pointer_slot = 0;
+  current_pointer = nofdb_metadata::NoFDBCurrentPointerRecord();
+  status = Status::OK();
 }
 
+NoFDBManifest::NoFDBManifest(const NOFLOG::DeviceInfo& info,
+                             uint64_t min_lba, uint64_t max_lba,
+                             NoFClient* nof_client)
+    : _metadata_log_min_lba(min_lba + 2),
+      _metadata_log_max_lba(max_lba),
+      _log(nof_client, info, min_lba + 2, max_lba),
+      _min_lba(min_lba),
+      _max_lba(max_lba),
+      _lba_size(info.lba_size) {
+  assert(_max_lba < info.lba_cap);
+  assert(_min_lba + 2 < _max_lba);
+}
 
 NoFDBManifest::~NoFDBManifest() {}
 
-Status NoFDBManifest::NewManifest(const Slice& record) {
-  if (!_committer.SpaceEnough(record)) {
-    NOFDB_LOG_ERROR(
-        "ERROR: Manifest: Not enough space: needed %lu available %lu\n",
-        record.size() / _lba_size, _log.SpaceAvailable() / _lba_size);
-    return Status::NoSpace();
-  }
-  _manifest_start_new = _log.GetWriteHead();
-  Status status = _committer.SafeCommit(record, &_manifest_blocks_new, false);
-  return status;
+uint64_t NoFDBManifest::CurrentPointerSlotLBA(uint32_t slot) const {
+  return _min_lba + (slot & 1U);
 }
 
-Status NoFDBManifest::SetCurrent() {
-  Status status;
-
-  uint64_t delete_blocks = _deleted_range_blocks;
-  if (delete_blocks != 0) {
-    status = FromStatus(_log.ConsumeTail(_deleted_range_begin, _deleted_range_begin + delete_blocks));
-    if (!status.ok()) {
-      NOFDB_LOG_ERROR("ERROR: Manifest: Error consuming tail %lu %lu %lu\n",
-                      _log.GetWriteTail(), _deleted_range_begin, delete_blocks);
-    }
-    _deleted_range_blocks -= delete_blocks;
-  }
-
-  _deleted_range_begin = _log.GetWriteTail();
-  if(_manifest_blocks != 0){
-    _deleted_range_blocks += _manifest_blocks + 1;
-  }
-  std::string current_name = current_preamble;
-  PutFixed64(&current_name, _manifest_start_new);
-  PutFixed64(&current_name, _manifest_blocks_new);
-  PutFixed64(&current_name, _deleted_range_begin);
-  PutFixed64(&current_name, _deleted_range_blocks);
-
-  status = _committer.SafeCommit(Slice(current_name), nullptr, true);
-  if (!status.ok()) {
-    NOFDB_LOG_ERROR("ERROR: Manifest: Failed setting current\n");
-    return status;
-  }
-  _manifest_start = _manifest_start_new;
-  _manifest_blocks = _manifest_blocks_new;
-  return status;
+void NoFDBManifest::ClearPointerSlots() {
+  pointer_slots_ = {};
+  pointer_slot_valid_ = {};
 }
 
-Status NoFDBManifest::TryParseCurrent(uint64_t slba, uint64_t* start_manifest,
-                                      uint64_t* end_manifest,
-                                      uint64_t* start_manifest_delete,
-                                      uint64_t* end_manifest_delete,
-                                      NofCommitReader& reader) {
-  Slice potential;
-  _committer.GetCommitReader(0, slba, slba + 1, &reader);
-  if (!_committer.SeekCommitReader(reader, &potential)) {
-    return Status::Corruption("CURRENT", "Invalid block");
+void NoFDBManifest::MarkPointerSlotValid(
+    uint32_t slot,
+    const nofdb_metadata::NoFDBCurrentPointerRecord& pointer) {
+  const uint32_t normalized_slot = slot & 1U;
+  pointer_slots_[normalized_slot] = pointer;
+  pointer_slot_valid_[normalized_slot] = true;
+}
+
+bool NoFDBManifest::PointerCheckpointRange(
+    const nofdb_metadata::NoFDBCurrentPointerRecord& pointer,
+    MetadataRingRange* range) const {
+  if (pointer.checkpoint_lba_count == 0) {
+    return false;
   }
-  if (potential.size() < current_preamble_size) {
-    return Status::Corruption("CURRENT", "Header too small");
+  if (range != nullptr) {
+    range->start_lba = pointer.checkpoint_start_lba;
+    range->lba_count = pointer.checkpoint_lba_count;
   }
-  if (memcmp(potential.data(), current_preamble, current_preamble_size) != 0) {
-    return Status::Corruption("CURRENT", "Broken header");
+  return true;
+}
+
+bool NoFDBManifest::PointerDeltaRange(
+    const nofdb_metadata::NoFDBCurrentPointerRecord& pointer,
+    MetadataRingRange* range) const {
+  if (pointer.delta_lba_count == 0) {
+    return false;
   }
-  const char* current_text_header = potential.data() + current_preamble_size;
-  Slice current_text_header_slice(current_text_header, sizeof(uint64_t) * 4 + 1);
-  if (!(GetFixed64(&current_text_header_slice, start_manifest) &&
-        GetFixed64(&current_text_header_slice, end_manifest) &&
-        GetFixed64(&current_text_header_slice, start_manifest_delete) &&
-        GetFixed64(&current_text_header_slice, end_manifest_delete))) {
-    return Status::Corruption("CURRENT", "Corrupt pointers");
+  if (range != nullptr) {
+    range->start_lba = pointer.delta_start_lba;
+    range->lba_count = pointer.delta_lba_count;
   }
-  if (*start_manifest < _min_lba || *start_manifest > _max_lba ||
-      *end_manifest > (_max_lba - _min_lba)) {
-    return Status::Corruption("CURRENT", "Invalid pointers");
+  return true;
+}
+
+Status NoFDBManifest::ValidatePointerRangeInMetadataLog(
+    const nofdb_metadata::NoFDBCurrentPointerRecord& pointer) const {
+  const uint64_t capacity = _metadata_log_max_lba - _metadata_log_min_lba;
+  auto validate_lba = [&](uint64_t lba) -> bool {
+    return lba >= _metadata_log_min_lba && lba < _metadata_log_max_lba;
+  };
+  auto validate_range = [&](const MetadataRingRange& range) -> bool {
+    return range.lba_count != 0 && range.lba_count <= capacity &&
+           validate_lba(range.start_lba);
+  };
+
+  if (pointer.metadata_epoch == 0 ||
+      pointer.checkpoint_epoch > pointer.metadata_epoch ||
+      !validate_lba(pointer.metadata_log_head_lba) ||
+      !validate_lba(pointer.metadata_log_tail_lba)) {
+    return Status::Corruption("NoFDB metadata current pointer invalid");
+  }
+
+  MetadataRingRange checkpoint_range;
+  if (!PointerCheckpointRange(pointer, &checkpoint_range) ||
+      !validate_range(checkpoint_range)) {
+    return Status::Corruption("NoFDB metadata checkpoint range invalid");
+  }
+
+  MetadataRingRange delta_range;
+  if (PointerDeltaRange(pointer, &delta_range) &&
+      !validate_range(delta_range)) {
+    return Status::Corruption("NoFDB metadata delta range invalid");
   }
   return Status::OK();
 }
 
-Status NoFDBManifest::RecoverLog(){
-  Status status = Status::OK();
-  NOFDB_LOG_DEBUG("DEBUG: Recovering Manifest log pointers\n");
-  Slice record;
-  NofCommitReaderString reader;
-  
-  std::string commit_string;
-  status = FromStatus(_log.ReadAllForce(commit_string));
-  if (!status.ok()) {
-    return status;
+uint64_t NoFDBManifest::RingDistanceToHead(uint64_t lba) const {
+  const uint64_t head = _log.GetWriteHead();
+  if (head >= lba) {
+    return head - lba;
   }
-  uint64_t write_head = this->_min_lba;
-  uint64_t write_tail = this->_min_lba;
-  for(uint64_t i = 0; i < _max_lba - _min_lba; i++){
-    const char* block_now = commit_string.data() + i * _lba_size;
-    uint64_t flag_tag = DecodeFixed64(block_now);
-    if(flag_tag == 0xffffaaaa){
-      uint64_t current_addr = i == 0 ? _max_lba - 1 : i - 1;
-      const char* current_block = commit_string.data() + current_addr * _lba_size + kNofHeaderSize + current_preamble_size;
-      Slice current_block_slice(current_block, sizeof(uint64_t) * 4 + 1);
-      GetFixed64(&current_block_slice, &write_tail);
-      GetFixed64(&current_block_slice, &write_tail);
-      GetFixed64(&current_block_slice, &write_tail);
-      write_head = _min_lba + i;
-      break;
-    }
-  }
-  printf("recover: before head %lu before tail %lu\n", _log.GetWriteHead(), _log.GetWriteTail());
-  status = FromStatus(_log.RecoverPointers(write_head, write_tail));
-  printf("recover: after_head %lu after_tail %lu\n", _log.GetWriteHead(), _log.GetWriteTail());
-  return status;
+  return (_metadata_log_max_lba - lba) + (head - _metadata_log_min_lba);
 }
 
-Status NoFDBManifest::TryGetCurrent(uint64_t* start_manifest,
-                                    uint64_t* end_manifest,
-                                    uint64_t* start_manifest_delete,
-                                    uint64_t* end_manifest_delete) {
-  if (_log.Empty()) {
-    *start_manifest = *end_manifest = 0;
-    return Status::NotFound("No current when empty");
-  }
-  bool found = false;
-  NofCommitReader reader;
-  uint64_t slba = _log.GetWriteHead() == _min_lba ? _max_lba - 1 : _log.GetWriteHead() - 1;
-  for (; slba != _log.GetWriteTail(); slba = slba == _min_lba ? _max_lba - 1 : slba - 1) {
-    if (TryParseCurrent(slba, start_manifest, end_manifest,
-                        start_manifest_delete, end_manifest_delete, reader).ok()) {
-      found = true;
-      break;
+Status NoFDBManifest::RefreshRingTailForProtectedPointers() {
+  bool has_protected_range = false;
+  uint64_t protected_tail = 0;
+  uint64_t max_distance = 0;
+  for (uint32_t slot = 0; slot < pointer_slots_.size(); ++slot) {
+    if (!pointer_slot_valid_[slot]) {
+      continue;
+    }
+    Status s = ValidatePointerRangeInMetadataLog(pointer_slots_[slot]);
+    if (!s.ok()) {
+      return s;
+    }
+    MetadataRingRange checkpoint_range;
+    if (!PointerCheckpointRange(pointer_slots_[slot], &checkpoint_range)) {
+      continue;
+    }
+    const uint64_t distance = RingDistanceToHead(checkpoint_range.start_lba);
+    if (!has_protected_range || distance > max_distance) {
+      has_protected_range = true;
+      max_distance = distance;
+      protected_tail = checkpoint_range.start_lba;
     }
   }
-  _committer.CloseCommit(reader);
-  if (!found) {
-    return Status::NotFound("Did not find a valid CURRENT");
+  if (!has_protected_range) {
+    return Status::OK();
+  }
+  return FromStatus(_log.SetWriteTailForOverwrite(protected_tail));
+}
+
+Status NoFDBManifest::StartAsyncAppendMetadataRecord(
+    const Slice& aligned_record, NoFDBBackgroundIO* io,
+    NoFDBManifestAsyncCommitContext* ctx) {
+  if (io == nullptr || ctx == nullptr || aligned_record.data() == nullptr) {
+    return Status::InvalidArgument("NoFDB metadata append argument null");
+  }
+  if (ctx->state != NoFDBManifestAsyncCommitState::kFree) {
+    return Status::InvalidArgument("NoFDB metadata append context busy");
+  }
+  if (aligned_record.empty() || aligned_record.size() % _lba_size != 0 ||
+      aligned_record.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::InvalidArgument("NoFDB metadata record alignment invalid");
+  }
+
+  Status s = RefreshRingTailForProtectedPointers();
+  if (!s.ok()) {
+    return s;
+  }
+
+  NOFLOG::NOFCircleLogAsyncAppendPlan plan;
+  NOFLOG::NOFLOGStatus plan_status =
+      _log.PrepareAsyncAppendPlan(aligned_record.size(), true, &plan);
+  if (plan_status != NOFLOG::NOFLOGStatus::Success) {
+    return FromStatus(plan_status);
+  }
+  if (plan.segment_count == 0) {
+    return Status::Corruption("NoFDB metadata append plan empty");
+  }
+
+  NoFDBBackgroundIOHandle* handle = nullptr;
+  s = io->AllocateReadWindowIO(aligned_record.size(), &handle);
+  if (!s.ok()) {
+    return s;
+  }
+  if (handle->buffer_capacity() < aligned_record.size()) {
+    io->ReleaseIO(handle);
+    return Status::InvalidArgument("NoFDB metadata DMA buffer too small");
+  }
+  std::memcpy(handle->buffer(), aligned_record.data(), aligned_record.size());
+
+  ctx->Reset();
+  ctx->kind = NoFDBManifestAsyncCommitKind::kMetadataRecord;
+  ctx->state = NoFDBManifestAsyncCommitState::kSubmitted;
+  ctx->append_plan = plan;
+  ctx->io_handle = handle;
+  ctx->next_segment = 0;
+  ctx->record_start_lba = plan.segments[0].lba;
+  ctx->record_lba_count = plan.data_lbas;
+  ctx->status = Status::OK();
+
+  s = SubmitAsyncMetadataSegment(io, ctx);
+  if (!s.ok()) {
+    io->ReleaseIO(handle);
+    ctx->Reset();
+    return s;
   }
   return Status::OK();
 }
 
-Status NoFDBManifest::Recover() {
+Status NoFDBManifest::StartAsyncPublishCurrentPointer(
+    const nofdb_metadata::NoFDBCurrentPointerRecord& pointer,
+    NoFDBBackgroundIO* io, NoFDBManifestAsyncCommitContext* ctx) {
+  if (io == nullptr || ctx == nullptr) {
+    return Status::InvalidArgument("NoFDB current pointer argument null");
+  }
+  if (ctx->state != NoFDBManifestAsyncCommitState::kFree) {
+    return Status::InvalidArgument("NoFDB current pointer context busy");
+  }
+
+  NoFDBBackgroundIOHandle* handle = nullptr;
+  Status s = io->AllocateReadWindowIO(_lba_size, &handle);
+  if (!s.ok()) {
+    return s;
+  }
+  if (handle->buffer_capacity() < _lba_size) {
+    io->ReleaseIO(handle);
+    return Status::InvalidArgument("NoFDB current pointer DMA too small");
+  }
+
+  const uint32_t next_slot =
+      active_current_slot_ < 0 ? 0U : static_cast<uint32_t>(1 - active_current_slot_);
+  s = nofdb_metadata::EncodeCurrentPointerSlot(
+      pointer, _lba_size, static_cast<char*>(handle->buffer()),
+      handle->buffer_capacity());
+  if (!s.ok()) {
+    io->ReleaseIO(handle);
+    return s;
+  }
+
+  ctx->Reset();
+  ctx->kind = NoFDBManifestAsyncCommitKind::kCurrentPointer;
+  ctx->state = NoFDBManifestAsyncCommitState::kSubmitted;
+  ctx->io_handle = handle;
+  ctx->current_pointer_slot = next_slot;
+  ctx->current_pointer = pointer;
+  ctx->status = Status::OK();
+
+  return io->SubmitWrite(handle, CurrentPointerSlotLBA(next_slot) * _lba_size,
+                         static_cast<uint32_t>(_lba_size),
+                         NoFIOEngineSource::Metadata);
+}
+
+Status NoFDBManifest::SubmitAsyncMetadataSegment(
+    NoFDBBackgroundIO* io, NoFDBManifestAsyncCommitContext* ctx) {
+  if (io == nullptr || ctx == nullptr || ctx->io_handle == nullptr ||
+      ctx->next_segment >= ctx->append_plan.segment_count) {
+    return Status::InvalidArgument("invalid NoFDB metadata append segment");
+  }
+  const NOFLOG::NOFCircleLogAsyncAppendSegment& segment =
+      ctx->append_plan.segments[ctx->next_segment];
+  if (segment.size == 0 ||
+      segment.size > std::numeric_limits<uint32_t>::max()) {
+    return Status::InvalidArgument("invalid NoFDB metadata segment size");
+  }
+  char* buffer = static_cast<char*>(ctx->io_handle->buffer()) +
+                 segment.buffer_offset;
+  return io->SubmitWrite(ctx->io_handle, segment.lba * _lba_size,
+                         static_cast<uint32_t>(segment.size), buffer,
+                         NoFIOEngineSource::Metadata);
+}
+
+Status NoFDBManifest::PollAsyncCommit(
+    NoFDBBackgroundIO* io, NoFDBManifestAsyncCommitContext* ctx, bool* done) {
+  if (io == nullptr || ctx == nullptr || done == nullptr) {
+    return Status::InvalidArgument("NoFDB metadata poll argument null");
+  }
+  *done = false;
+  if (ctx->state != NoFDBManifestAsyncCommitState::kSubmitted ||
+      ctx->io_handle == nullptr) {
+    return Status::InvalidArgument("NoFDB metadata context inactive");
+  }
+
+  NoFIOCompletionStatus completion_status = NoFIOCompletionStatus::Invalid;
+  Status s = io->CheckDone(ctx->io_handle, &completion_status);
+  if (!s.ok()) {
+    ctx->status = s;
+    ctx->state = NoFDBManifestAsyncCommitState::kFailed;
+    io->ReleaseIO(ctx->io_handle);
+    ctx->io_handle = nullptr;
+    *done = true;
+    return s;
+  }
+  if (completion_status == NoFIOCompletionStatus::InProgress) {
+    return Status::OK();
+  }
+
+  NoFIOResult result = NoFOpAck::Failed;
+  s = io->Reap(ctx->io_handle, &result);
+  if (!s.ok() || result != NoFOpAck::Succeeded) {
+    ctx->status = s.ok() ? Status::IOError("NoFDB metadata I/O failed") : s;
+    ctx->state = NoFDBManifestAsyncCommitState::kFailed;
+    io->ReleaseIO(ctx->io_handle);
+    ctx->io_handle = nullptr;
+    *done = true;
+    return ctx->status;
+  }
+
+  if (ctx->kind == NoFDBManifestAsyncCommitKind::kMetadataRecord) {
+    ++ctx->next_segment;
+    if (ctx->next_segment < ctx->append_plan.segment_count) {
+      s = SubmitAsyncMetadataSegment(io, ctx);
+      if (!s.ok()) {
+        ctx->status = s;
+        ctx->state = NoFDBManifestAsyncCommitState::kFailed;
+        io->ReleaseIO(ctx->io_handle);
+        ctx->io_handle = nullptr;
+        *done = true;
+        return s;
+      }
+      return Status::OK();
+    }
+  }
+
+  s = FinishAsyncCommit(ctx);
+  Status release_status = io->ReleaseIO(ctx->io_handle);
+  ctx->io_handle = nullptr;
+  if (!s.ok()) {
+    ctx->status = s;
+    ctx->state = NoFDBManifestAsyncCommitState::kFailed;
+    *done = true;
+    return s;
+  }
+  if (!release_status.ok()) {
+    ctx->status = release_status;
+    ctx->state = NoFDBManifestAsyncCommitState::kFailed;
+    *done = true;
+    return release_status;
+  }
+  ctx->status = Status::OK();
+  ctx->state = NoFDBManifestAsyncCommitState::kDone;
+  *done = true;
+  return Status::OK();
+}
+
+Status NoFDBManifest::FinishAsyncCommit(
+    NoFDBManifestAsyncCommitContext* ctx) {
+  if (ctx == nullptr) {
+    return Status::InvalidArgument("NoFDB metadata finish null");
+  }
+  switch (ctx->kind) {
+    case NoFDBManifestAsyncCommitKind::kMetadataRecord:
+      return FromStatus(_log.CompleteAsyncAppend(ctx->append_plan));
+    case NoFDBManifestAsyncCommitKind::kCurrentPointer:
+      current_pointer_ = ctx->current_pointer;
+      active_current_slot_ = static_cast<int>(ctx->current_pointer_slot);
+      MarkPointerSlotValid(ctx->current_pointer_slot, ctx->current_pointer);
+      return Status::OK();
+    case NoFDBManifestAsyncCommitKind::kNone:
+    default:
+      return Status::InvalidArgument("invalid NoFDB metadata commit kind");
+  }
+}
+
+Status NoFDBManifest::BuildNextPointerForDelta(
+    uint64_t metadata_epoch, uint64_t record_start_lba,
+    uint64_t record_lba_count,
+    nofdb_metadata::NoFDBCurrentPointerRecord* pointer) const {
+  if (pointer == nullptr || record_lba_count == 0) {
+    return Status::InvalidArgument("NoFDB delta pointer argument invalid");
+  }
+  if (metadata_epoch <= current_pointer_.metadata_epoch) {
+    return Status::InvalidArgument("NoFDB metadata epoch did not advance");
+  }
+  nofdb_metadata::NoFDBCurrentPointerRecord next = current_pointer_;
+  next.metadata_epoch = metadata_epoch;
+  if (next.delta_lba_count == 0) {
+    next.delta_start_lba = record_start_lba;
+    next.delta_lba_count = record_lba_count;
+  } else {
+    next.delta_lba_count += record_lba_count;
+  }
+  next.metadata_log_head_lba = _log.GetWriteHead();
+  next.metadata_log_tail_lba = _log.GetWriteTail();
+  next.owner_state_epoch = metadata_epoch;
+  *pointer = next;
+  return Status::OK();
+}
+
+Status NoFDBManifest::BuildNextPointerForCheckpoint(
+    uint64_t metadata_epoch, uint64_t checkpoint_start_lba,
+    uint64_t checkpoint_lba_count,
+    nofdb_metadata::NoFDBCurrentPointerRecord* pointer) const {
+  if (pointer == nullptr || checkpoint_lba_count == 0) {
+    return Status::InvalidArgument("NoFDB checkpoint pointer argument invalid");
+  }
+  nofdb_metadata::NoFDBCurrentPointerRecord next;
+  next.metadata_epoch = metadata_epoch;
+  next.checkpoint_epoch = metadata_epoch;
+  next.checkpoint_start_lba = checkpoint_start_lba;
+  next.checkpoint_lba_count = checkpoint_lba_count;
+  next.delta_start_lba = 0;
+  next.delta_lba_count = 0;
+  next.metadata_log_head_lba = _log.GetWriteHead();
+  next.metadata_log_tail_lba = _log.GetWriteTail();
+  next.owner_state_epoch = metadata_epoch;
+  *pointer = next;
+  return Status::OK();
+}
+
+Status NoFDBManifest::ReadMetadataRange(uint64_t start_lba,
+                                        uint64_t lba_count,
+                                        std::string* out) {
+  if (out == nullptr || lba_count == 0) {
+    return Status::InvalidArgument("NoFDB metadata read range invalid");
+  }
+  if (start_lba < _metadata_log_min_lba || start_lba >= _metadata_log_max_lba) {
+    return Status::Corruption("NoFDB metadata range start invalid");
+  }
+  const uint64_t bytes = lba_count * _lba_size;
+  out->assign(bytes, '\0');
+
+  NOFLOG::NOFLogRecoveryReader reader(_nof_client);
+  NOFLOG::NOFLOGStatus prepare_status = reader.Prepare(1);
+  if (prepare_status != NOFLOG::NOFLOGStatus::Success) {
+    return FromStatus(prepare_status);
+  }
+  const uint64_t scratch_bytes =
+      std::min<uint64_t>(bytes, NoFDBConfig::metadata_record_dma_buffer_size);
+  if (scratch_bytes == 0 || scratch_bytes % _lba_size != 0) {
+    return Status::InvalidArgument("NoFDB metadata recovery scratch invalid");
+  }
+  void* scratch = spdk_dma_zmalloc(scratch_bytes, _lba_size, nullptr);
+  if (scratch == nullptr) {
+    return Status::IOError("NoFDB metadata recovery DMA allocation failed");
+  }
+
+  uint64_t remaining_lbas = lba_count;
+  uint64_t current_lba = start_lba;
+  uint64_t buffer_offset = 0;
   Status status = Status::OK();
-  status = RecoverLog();
-  if (!status.ok()) {
-    NOFDB_LOG_ERROR("ERROR: Manifest: Failed to recover\n");
-    return status;
+  while (remaining_lbas != 0) {
+    const uint64_t lbas_until_end = _metadata_log_max_lba - current_lba;
+    const uint64_t scratch_lbas = scratch_bytes / _lba_size;
+    const uint64_t step_lbas =
+        std::min(std::min(remaining_lbas, lbas_until_end), scratch_lbas);
+    const uint64_t step_bytes = step_lbas * _lba_size;
+    NOFLOG::NOFLOGStatus read_status =
+        _log.ReadWithRecoveryReader(&reader, current_lba, scratch, step_bytes);
+    if (read_status != NOFLOG::NOFLOGStatus::Success) {
+      status = FromStatus(read_status);
+      break;
+    }
+    std::memcpy(&(*out)[buffer_offset], scratch, step_bytes);
+    remaining_lbas -= step_lbas;
+    buffer_offset += step_bytes;
+    current_lba += step_lbas;
+    if (current_lba == _metadata_log_max_lba) {
+      current_lba = _metadata_log_min_lba;
+    }
   }
-  status = TryGetCurrent(&_manifest_start, &_manifest_blocks, &_deleted_range_begin, &_deleted_range_blocks);
-  if (!status.ok()) {
-    NOFDB_LOG_ERROR("ERROR: Manifest: Failed to get current\n");
-    return status;
-  }
+  spdk_dma_free(scratch);
   return status;
+}
+
+Status NoFDBManifest::ValidateMetadataChain(
+    const nofdb_metadata::NoFDBCurrentPointerRecord& pointer,
+    nofdb_metadata::NoFDBMetadataRecoveredState* state) {
+  if (state == nullptr) {
+    return Status::InvalidArgument("NoFDB metadata recovery state null");
+  }
+  nofdb_metadata::NoFDBMetadataRecoveredState candidate;
+  candidate.pointer = pointer;
+
+  Status s = ValidatePointerRangeInMetadataLog(pointer);
+  if (!s.ok()) {
+    return s;
+  }
+
+  s = ReadMetadataRange(pointer.checkpoint_start_lba,
+                        pointer.checkpoint_lba_count,
+                        &candidate.checkpoint_record);
+  if (!s.ok()) {
+    return s;
+  }
+  nofdb_metadata::NoFDBMetadataCheckpointHeader checkpoint_header;
+  s = nofdb_metadata::DecodeCheckpointHeader(
+      candidate.checkpoint_record.data(), candidate.checkpoint_record.size(),
+      _lba_size, &checkpoint_header);
+  if (!s.ok()) {
+    return s;
+  }
+  if (checkpoint_header.metadata_epoch != pointer.checkpoint_epoch) {
+    return Status::Corruption("NoFDB checkpoint epoch mismatch");
+  }
+  const uint64_t checkpoint_lbas =
+      nofdb_metadata::AlignMetadataSize(
+          nofdb_metadata::kCheckpointHeaderSize +
+              checkpoint_header.body_length,
+          _lba_size) /
+      _lba_size;
+  if (checkpoint_lbas != pointer.checkpoint_lba_count) {
+    return Status::Corruption("NoFDB checkpoint range mismatch");
+  }
+
+  uint64_t recovered_epoch = checkpoint_header.metadata_epoch;
+  if (pointer.delta_lba_count != 0) {
+    std::string delta_range;
+    s = ReadMetadataRange(pointer.delta_start_lba, pointer.delta_lba_count,
+                          &delta_range);
+    if (!s.ok()) {
+      return s;
+    }
+    uint64_t offset = 0;
+    while (offset + nofdb_metadata::kDeltaHeaderSize <= delta_range.size()) {
+      nofdb_metadata::NoFDBMetadataDeltaHeader delta_header;
+      s = nofdb_metadata::DecodeDeltaHeader(
+          delta_range.data() + offset, delta_range.size() - offset, _lba_size,
+          &delta_header);
+      if (!s.ok()) {
+        return s;
+      }
+      if (delta_header.previous_epoch != recovered_epoch) {
+        return Status::Corruption("NoFDB metadata delta chain broken");
+      }
+      const uint64_t delta_lbas =
+          nofdb_metadata::AlignMetadataSize(
+              nofdb_metadata::kDeltaHeaderSize + delta_header.body_length,
+              _lba_size) /
+          _lba_size;
+      const uint64_t delta_bytes = delta_lbas * _lba_size;
+      if (delta_bytes == 0 || offset + delta_bytes > delta_range.size()) {
+        return Status::Corruption("NoFDB metadata delta range invalid");
+      }
+      candidate.delta_records.push_back(
+          delta_range.substr(offset, delta_bytes));
+      recovered_epoch = delta_header.metadata_epoch;
+      offset += delta_bytes;
+      if (recovered_epoch == pointer.metadata_epoch) {
+        break;
+      }
+    }
+  }
+  if (recovered_epoch != pointer.metadata_epoch) {
+    return Status::Corruption("NoFDB metadata final epoch mismatch");
+  }
+
+  *state = std::move(candidate);
+  return Status::OK();
+}
+
+Status NoFDBManifest::RecoverPublishedMetadata(
+    nofdb_metadata::NoFDBMetadataRecoveredState* state) {
+  if (state == nullptr) {
+    return Status::InvalidArgument("NoFDB metadata recovery output null");
+  }
+  ClearPointerSlots();
+
+  std::vector<std::pair<nofdb_metadata::NoFDBCurrentPointerRecord, uint32_t>>
+      candidates;
+  NOFLOG::NOFLogRecoveryReader reader(_nof_client);
+  NOFLOG::NOFLOGStatus prepare_status = reader.Prepare(1);
+  if (prepare_status != NOFLOG::NOFLOGStatus::Success) {
+    return FromStatus(prepare_status);
+  }
+  void* slot_buffer = spdk_dma_zmalloc(_lba_size, _lba_size, nullptr);
+  if (slot_buffer == nullptr) {
+    return Status::IOError("NoFDB metadata current pointer DMA allocation failed");
+  }
+  for (uint32_t slot = 0; slot < 2; ++slot) {
+    NOFLOG::NOFLOGStatus read_status = _log.ReadWithRecoveryReader(
+        &reader, CurrentPointerSlotLBA(slot), slot_buffer, _lba_size);
+    if (read_status != NOFLOG::NOFLOGStatus::Success) {
+      continue;
+    }
+    nofdb_metadata::NoFDBCurrentPointerRecord pointer;
+    Status s = nofdb_metadata::DecodeCurrentPointerSlot(
+        static_cast<const char*>(slot_buffer), _lba_size, _lba_size, &pointer);
+    if (s.ok()) {
+      candidates.push_back(std::make_pair(pointer, slot));
+    }
+  }
+  spdk_dma_free(slot_buffer);
+  std::sort(candidates.begin(), candidates.end(),
+            [](const auto& a, const auto& b) {
+              return a.first.metadata_epoch > b.first.metadata_epoch;
+            });
+
+  struct ValidCandidate {
+    nofdb_metadata::NoFDBCurrentPointerRecord pointer;
+    uint32_t slot = 0;
+    nofdb_metadata::NoFDBMetadataRecoveredState recovered;
+  };
+  std::vector<ValidCandidate> valid_candidates;
+  for (const auto& candidate : candidates) {
+    nofdb_metadata::NoFDBMetadataRecoveredState recovered;
+    Status s = ValidateMetadataChain(candidate.first, &recovered);
+    if (!s.ok()) {
+      continue;
+    }
+    MarkPointerSlotValid(candidate.second, candidate.first);
+    valid_candidates.push_back(
+        {candidate.first, candidate.second, std::move(recovered)});
+  }
+  if (valid_candidates.empty()) {
+    return Status::NotFound("NoFDB metadata current pointer not found");
+  }
+
+  const ValidCandidate& chosen = valid_candidates.front();
+  Status recover_log = FromStatus(_log.RecoverPointers(
+      chosen.pointer.metadata_log_head_lba,
+      chosen.pointer.metadata_log_tail_lba));
+  if (!recover_log.ok()) {
+    return recover_log;
+  }
+  current_pointer_ = chosen.pointer;
+  active_current_slot_ = static_cast<int>(chosen.slot);
+  *state = chosen.recovered;
+  return Status::OK();
+}
+
+Status NoFDBManifest::WriteCurrentPointerSync(
+    const nofdb_metadata::NoFDBCurrentPointerRecord& pointer, uint32_t slot) {
+  void* buffer = spdk_dma_zmalloc(_lba_size, _lba_size, nullptr);
+  if (buffer == nullptr) {
+    return Status::IOError("NoFDB current pointer sync DMA allocation failed");
+  }
+  Status s = nofdb_metadata::EncodeCurrentPointerSlot(
+      pointer, _lba_size, static_cast<char*>(buffer), _lba_size);
+  if (s.ok()) {
+    uint64_t lba = CurrentPointerSlotLBA(slot);
+    s = FromStatus(_log.WriteToSPDKDirect(&lba, buffer, _lba_size, true));
+  }
+  spdk_dma_free(buffer);
+  if (s.ok()) {
+    current_pointer_ = pointer;
+    active_current_slot_ = static_cast<int>(slot & 1U);
+    MarkPointerSlotValid(slot, pointer);
+  }
+  return s;
+}
+
+Status NoFDBManifest::WriteInitialCheckpointSync(
+    const Slice& aligned_checkpoint_record) {
+  if (aligned_checkpoint_record.empty() ||
+      aligned_checkpoint_record.size() % _lba_size != 0) {
+    return Status::InvalidArgument("NoFDB initial checkpoint alignment invalid");
+  }
+  nofdb_metadata::NoFDBMetadataCheckpointHeader checkpoint_header;
+  Status s = nofdb_metadata::DecodeCheckpointHeader(
+      aligned_checkpoint_record.data(), aligned_checkpoint_record.size(),
+      _lba_size, &checkpoint_header);
+  if (!s.ok()) {
+    return s;
+  }
+
+  s = Reset();
+  if (!s.ok()) {
+    return s;
+  }
+
+  NOFLOG::NOFCircleLogAsyncAppendPlan plan;
+  NOFLOG::NOFLOGStatus plan_status = _log.PrepareAsyncAppendPlan(
+      aligned_checkpoint_record.size(), true, &plan);
+  if (plan_status != NOFLOG::NOFLOGStatus::Success) {
+    return FromStatus(plan_status);
+  }
+  for (uint32_t i = 0; i < plan.segment_count; ++i) {
+    const NOFLOG::NOFCircleLogAsyncAppendSegment& segment = plan.segments[i];
+    uint64_t lba = segment.lba;
+    void* buffer = spdk_dma_zmalloc(segment.size, _lba_size, nullptr);
+    if (buffer == nullptr) {
+      return Status::IOError("NoFDB initial checkpoint DMA allocation failed");
+    }
+    std::memcpy(buffer, aligned_checkpoint_record.data() + segment.buffer_offset,
+                segment.size);
+    s = FromStatus(_log.WriteToSPDKDirect(&lba, buffer, segment.size, true));
+    spdk_dma_free(buffer);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  s = FromStatus(_log.CompleteAsyncAppend(plan));
+  if (!s.ok()) {
+    return s;
+  }
+
+  nofdb_metadata::NoFDBCurrentPointerRecord pointer;
+  s = BuildNextPointerForCheckpoint(checkpoint_header.metadata_epoch,
+                                    plan.segments[0].lba, plan.data_lbas,
+                                    &pointer);
+  if (!s.ok()) {
+    return s;
+  }
+  return WriteCurrentPointerSync(pointer, 0);
 }
 
 Status NoFDBManifest::Reset() {
-  Status status = FromStatus(_log.ResetAll());
-  _deleted_range_begin = _min_lba;
-  _deleted_range_blocks = 0;
-  _manifest_start = _max_lba;
-  _manifest_blocks = 0;
-  _manifest_start_new = 0;
-  _manifest_blocks_new = 0;
-  if (!status.ok()) {
-    NOFDB_LOG_ERROR("ERROR: Manifest: Failed to reset\n");
-  }
-  return status;
-}
-
-Status NoFDBManifest::ValidateManifestPointers() const {
-  const uint64_t write_head = _log.GetWriteHead();
-  const uint64_t write_tail = _log.GetWriteTail();
-  if (write_head > write_tail) {
-    if (_manifest_start > write_head ||
-        _manifest_start + _manifest_blocks > write_head ||
-        _manifest_start < write_tail ||
-        _manifest_start + _manifest_blocks < write_tail) {
-      return Status::Corruption("manifest pointers");
-    }
-  } else {
-    if ((_manifest_start > write_head && _manifest_start < write_tail) ||
-        (_manifest_start + _manifest_blocks > write_head &&
-         _manifest_start + _manifest_blocks < write_tail)) {
-      return Status::Corruption("manifest pointers");
-    }
-  }
-  return Status::OK();
-}
-
-Status NoFDBManifest::ReadManifest(std::string* manifest) {
-  NOFDB_LOG_INFO("INFO: Recovery: Reading manifest\n");
-  Status status = ValidateManifestPointers();
-  if (!status.ok()) {
-    NOFDB_LOG_ERROR("ERROR: Manifest: Invalid pointers\n");
-    return status;
-  }
-  if (_manifest_blocks == 0) {
-    NOFDB_LOG_ERROR("ERROR: Manifest: No blocks?\n");
-    return Status::IOError();
-  }
-
-  Slice record;
-  NofCommitReader reader;
-  status = _committer.GetCommitReader(0, _manifest_start, _manifest_start + _manifest_blocks, &reader);
-  if (!status.ok()) {
-    NOFDB_LOG_ERROR("ERROR: Manifest: Could not get a reader\n");
-    return status;
-  }
-  while (_committer.SeekCommitReader(reader, &record)) {
-    manifest->append(record.ToString());
-  }
-  _committer.CloseCommit(reader);
-  return status;
+  current_pointer_ = nofdb_metadata::NoFDBCurrentPointerRecord();
+  active_current_slot_ = -1;
+  ClearPointerSlots();
+  return FromStatus(_log.ResetAll());
 }
 
 }  // namespace ROCKSDB_NAMESPACE
