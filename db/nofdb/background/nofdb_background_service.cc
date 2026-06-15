@@ -125,9 +125,13 @@ NoFDBBackgroundService::SnapshotRuntimeStats() const {
 }
 
 Status NoFDBBackgroundService::fatal_error() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!fatal_error_.ok()) {
-    return fatal_error_;
+  Status local_error;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    local_error = fatal_error_;
+  }
+  if (!local_error.ok()) {
+    return local_error;
   }
   return commit_lane_.fatal_error();
 }
