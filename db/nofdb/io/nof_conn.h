@@ -71,7 +71,7 @@ private:
 
   std::vector<NoFConn*> nof_conn_vec_;
   std::vector<int> proceeding_conns_;
-  spdk_nvme_poll_group* poll_group_;
+  spdk_nvme_poll_group* poll_group_ = nullptr;
   std::chrono::steady_clock::time_point last_poll_ctrlr_time_;
   uint32_t alive_connection_count_ = 0;
   bool blocked_ = false;
@@ -83,7 +83,9 @@ private:
 public:
   NoFConnManager(NoFInitiator* initiator): initiator_(initiator) {}
   ~NoFConnManager(){
-    spdk_nvme_poll_group_destroy(poll_group_);
+    if (poll_group_ != nullptr) {
+      shutdown();
+    }
   }
   int init(node_id_t whoami);
   void shutdown();

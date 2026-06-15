@@ -10,6 +10,11 @@ NoFInitiator* NoFInitiator::get_instance()
   return &initiator;
 }
 
+NoFInitiator::~NoFInitiator()
+{
+  shutdown();
+}
+
 void NoFInitiator::enqueue_subop_to_background(NoFSubOp* subop) {
   bool res = io_ring_queue_.push(subop);
   if (!res) {

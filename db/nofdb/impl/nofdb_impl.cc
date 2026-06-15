@@ -130,6 +130,9 @@ NoFDBImpl::~NoFDBImpl()
     }
     mutex_.Unlock();
   }
+  if (nof_initiator_ != nullptr) {
+    nof_initiator_->shutdown();
+  }
   NOFDB_LOG_INFO("INFO: All jobs done - ready to exit\n");
   PrintStats();
   if(NoFDBConfig::calculate_write_amplification){

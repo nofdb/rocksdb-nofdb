@@ -14,6 +14,7 @@ class NOFSubOp;
 class NoFInitiator {
 public:
 
+  ~NoFInitiator();
   int init(int whoami, bool dpdk_init=true);
   void shutdown();
   static NoFInitiator* get_instance(); // one instance
