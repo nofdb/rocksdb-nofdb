@@ -81,6 +81,7 @@ class NoFDBFlushEpochTask {
   void ReturnActiveLBA();
   void CompleteControlTask(const Status& status);
   void Fail(const Status& status);
+  void ReleaseIterator();
   void ResetWorkingState();
 
   uint32_t worker_id_ = 0;

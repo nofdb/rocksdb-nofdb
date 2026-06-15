@@ -531,6 +531,7 @@ Status NoFDBFlushEpochTask::FinishCommittedEpoch() {
   if (!s.ok()) {
     return s;
   }
+  ReleaseIterator();
   owner_->sealed_epochs.ConsumerPopFrontAfterCommit();
   sealed_ = nullptr;
   state_ = State::kEnqueueWALReclaim;
@@ -631,11 +632,15 @@ void NoFDBFlushEpochTask::Fail(const Status& status) {
   state_ = State::kIdle;
 }
 
-void NoFDBFlushEpochTask::ResetWorkingState() {
+void NoFDBFlushEpochTask::ReleaseIterator() {
   if (iterator_ != nullptr) {
     delete iterator_;
     iterator_ = nullptr;
   }
+}
+
+void NoFDBFlushEpochTask::ResetWorkingState() {
+  ReleaseIterator();
   if (active_lba_allocated_) {
     ReturnActiveLBA();
   }
