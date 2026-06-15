@@ -8,6 +8,7 @@
 #define NOF_IO_RING_SIZE 32768
 #define NOF_CMD_RING_SIZE 1024
 #define NOF_MAX_CMD_RING_DEQUE 256
+#define NOF_MAX_COMPLETION_PER_QPAIR 256
 
 class NOFSubOp;
 
@@ -44,10 +45,10 @@ private:
 
   NoFConnManager manager_; // NOTE: not pointer
   boost::lockfree::queue<NoFSubOp*, boost::lockfree::capacity<NOF_IO_RING_SIZE>> io_ring_queue_; // submit queue
-  spdk_ring* cmd_ring_; // cmd queue
+  spdk_ring* cmd_ring_ = nullptr; // cmd queue
 
   std::mutex init_mutex_;
-  bool running_ = false;
+  std::atomic<bool> running_{false};
   bool stopped_ = false;
   bool env_exit_ = false;
 

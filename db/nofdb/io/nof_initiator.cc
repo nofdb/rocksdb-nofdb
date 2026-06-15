@@ -77,15 +77,16 @@ void NoFInitiator::initiator_thread_process(int core_id)
   uint32_t inflight = 0;
 
   // uint32_t nof_max_completion_per_qpair = 256; // FUP-002: config policy.
-  while(running_) {
+  while(running_.load(std::memory_order_acquire)) {
     // 1. poll cmd; 2. poll manager completion; 3. poll cmd
     poll_cmd_ring();
-    if (!running_) break;
+    if (!running_.load(std::memory_order_acquire)) break;
     manager_.poll_ctrlr();
     manager_.poll_probe_async();
 
     uint32_t submit_num = poll_io_ring(); //submit io  
-    uint32_t finish_num = manager_.process_io_completion(0); // completion
+    uint32_t finish_num =
+        manager_.process_io_completion(NOF_MAX_COMPLETION_PER_QPAIR);
 
     inflight += submit_num;
     inflight -= finish_num;
@@ -109,8 +110,7 @@ void NoFInitiator::poll_cmd_ring()
           manager_.disconnect(cmd_ctx->node_id_);
           break;
         case NoFInitiatorCMDType::Shutdown:
-          running_ = false;
-          manager_.shutdown();
+          running_.store(false, std::memory_order_release);
           break;
         default:
           std::cerr << "unexpected cmd type: " << static_cast<int>(cmd_ctx->cmd_type_) << std::endl;
@@ -214,7 +214,7 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
     join_env_thread();
     return rc;
   }
-  running_ = true;
+  running_.store(true, std::memory_order_release);
   // core_id should get from config
   int core_id = ROCKSDB_NAMESPACE::NoFDBConfig::initiator_core_id + whoami_;
   polling_thread_ = std::thread(&NoFInitiator::initiator_thread_process, this, core_id);
@@ -290,20 +290,32 @@ void NoFInitiator::shutdown()
   std::lock_guard<std::mutex> lg(init_mutex_);
   if (stopped_) return ;
   stopped_ = true;
-  if (!polling_thread_.joinable()) return ;
-  auto cmd = new NoFConnCmdCtx();
-  cmd->cmd_type_ = NoFInitiatorCMDType::Shutdown;
-  assert(spdk_ring_enqueue(cmd_ring_, reinterpret_cast<void**>(&cmd), 1, nullptr));
-  polling_thread_.join();
+  running_.store(false, std::memory_order_release);
+  if (polling_thread_.joinable()) {
+    if (cmd_ring_ != nullptr) {
+      auto cmd = new NoFConnCmdCtx();
+      cmd->cmd_type_ = NoFInitiatorCMDType::Shutdown;
+      if (!spdk_ring_enqueue(cmd_ring_, reinterpret_cast<void**>(&cmd), 1,
+                             nullptr)) {
+        delete cmd;
+      }
+    }
+    polling_thread_.join();
+  }
   NoFSubOp* subop;
   while (io_ring_queue_.pop(subop)) {
     subop->cb(NoFSubOpRetCode::InitiatorShutdown);
   }
-  while (spdk_ring_dequeue(cmd_ring_, reinterpret_cast<void**>(&cmd), 1)) {
-    delete cmd;
+  if (cmd_ring_ != nullptr) {
+    NoFConnCmdCtx* cmd;
+    while (spdk_ring_dequeue(cmd_ring_, reinterpret_cast<void**>(&cmd), 1)) {
+      delete cmd;
+    }
+    assert(spdk_ring_count(cmd_ring_) == 0);
+    spdk_ring_free(cmd_ring_);
+    cmd_ring_ = nullptr;
   }
-  assert(spdk_ring_count(cmd_ring_) == 0);
-  spdk_ring_free(cmd_ring_);
+  manager_.shutdown();
   join_env_thread();
   return ;
 }

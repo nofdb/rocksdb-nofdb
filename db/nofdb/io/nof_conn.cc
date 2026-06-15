@@ -382,8 +382,10 @@ void NoFConnManager::shutdown()
   }
   nof_conn_vec_.clear();
   proceeding_conns_.clear();
-  assert(0 == spdk_nvme_poll_group_destroy(poll_group_));
-  poll_group_ = nullptr;
+  if (poll_group_ != nullptr) {
+    assert(0 == spdk_nvme_poll_group_destroy(poll_group_));
+    poll_group_ = nullptr;
+  }
   return ;
 }
 
