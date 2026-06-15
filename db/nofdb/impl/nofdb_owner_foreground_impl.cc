@@ -251,7 +251,8 @@ Status NoFDBImpl::SlowPrepareForegroundWriteTarget(
 
   if (!status.ok()) {
     if (status.IsBusy()) {
-      return Status::Busy("NoFDB owner foreground resources busy");
+      return Status::Busy("NoFDB owner foreground resources busy: " +
+                          status.ToString());
     }
     return status;
   }
