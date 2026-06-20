@@ -6,7 +6,6 @@
 #include <future>
 #include <memory>
 #include <thread>
-#include <vector>
 
 #include "db/nofdb/background/nofdb_background_io.h"
 #include "db/nofdb/background/nofdb_background_stats.h"
@@ -51,7 +50,6 @@ class NoFDBBackgroundWorker {
   bool HasLocalL0Work() const;
   bool HasLocalLNWork() const;
   bool HasLocalFlushWork() const;
-  bool HasFlushTaskWaitingForL0Space() const;
   bool HasAssignedSealedEpochs() const;
   bool HasForegroundDrainWork() const;
 
@@ -71,7 +69,7 @@ class NoFDBBackgroundWorker {
   std::unique_ptr<NoFDBL0ReclaimTask> l0_reclaim_task_;
   std::unique_ptr<NoFDBLNCompactionTask> ln_compaction_task_;
   std::unique_ptr<NoFDBLNReclaimTask> ln_reclaim_task_;
-  std::vector<std::unique_ptr<NoFDBFlushEpochTask>> flush_tasks_;
+  std::unique_ptr<NoFDBFlushEpochTask> flush_task_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

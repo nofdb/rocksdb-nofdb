@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <list>
@@ -33,6 +34,7 @@
 #include "db/nofdb/meta/nofdb_manifest.h"
 #include "db/nofdb/wal/nofdb_wal.h"
 #include "db/nofdb/wal/nofdb_wal_manager.h"
+#include "db/nofdb/wal_buffer/nofdb_wal_buffer_page.h"
 #include "db/nofdb/table/nofdb_sstable_manager.h"
 #include "db/nofdb/space/nofdb_sstable_allocator.h"
 #include "db/nofdb/meta/nofdb_metadata.h"
@@ -40,8 +42,6 @@
 #include "db/nofdb/io/nof_io_engine_stats.h"
 #include "db/nofdb/io/nof_initiator.h"
 #include "db/nofdb/read/nofdb_foreground_read.h"
-#include "db/nofdb/table/nofdb_index_cache.h"
-#include "db/nofdb/table/nofdb_sstable_index_cache.h"
 
 #include "options/cf_options.h"
 #include "port/port.h"
@@ -85,6 +85,19 @@ public:
   bool Completed() const {
     return state_.load(std::memory_order_acquire) == 3;
   }
+  const NoFReplicaLatencyBreakdown& nof_replica_latency() const {
+    return nof_replica_latency_;
+  }
+  void EnableReadTrace(bool enabled) {
+    read_trace_requested_ = enabled;
+    read_ticket_.SetTraceEnabled(enabled);
+    if (!enabled) {
+      read_trace_snapshot_.Reset();
+    }
+  }
+  const NoFDBForegroundReadTrace& read_trace() const {
+    return read_trace_snapshot_;
+  }
 
 private:
   friend class NoFDBImpl;
@@ -108,7 +121,11 @@ private:
     key_ = key;
     value_ = value;
     read_value_ = nullptr;
+    read_trace_requested_ = false;
+    read_trace_snapshot_.Reset();
+    sequence_ = 0;
     status_ = Status::OK();
+    nof_replica_latency_.Reset();
     state_.store(kQueued, std::memory_order_release);
   }
 
@@ -118,7 +135,11 @@ private:
     key_ = key;
     value_ = Slice();
     read_value_ = nullptr;
+    read_trace_requested_ = false;
+    read_trace_snapshot_.Reset();
+    sequence_ = 0;
     status_ = Status::OK();
+    nof_replica_latency_.Reset();
     state_.store(kQueued, std::memory_order_release);
   }
 
@@ -130,7 +151,11 @@ private:
     key_ = key;
     value_ = Slice();
     read_value_ = value;
+    read_trace_snapshot_.Reset();
+    read_ticket_.SetTraceEnabled(read_trace_requested_);
+    sequence_ = 0;
     status_ = Status::OK();
+    nof_replica_latency_.Reset();
     state_.store(kQueued, std::memory_order_release);
   }
 
@@ -141,7 +166,15 @@ private:
     read_options_ = ReadOptions();
     read_value_ = nullptr;
     owner_thread_id_ = 0;
+    sequence_ = 0;
     status_ = Status::OK();
+    monitor_queued_ns_ = 0;
+    monitor_processing_ns_ = 0;
+    monitor_foreground_completed_ns_ = 0;
+    nof_replica_latency_.Reset();
+    read_trace_requested_ = false;
+    read_trace_snapshot_.Reset();
+    read_ticket_.SetTraceEnabled(false);
     state_.store(kEmpty, std::memory_order_release);
   }
 
@@ -153,8 +186,17 @@ private:
   Slice value_;
   std::string* read_value_ = nullptr;
   NoFDBForegroundReadTicket read_ticket_;
+  bool read_trace_requested_ = false;
+  NoFDBForegroundReadTrace read_trace_snapshot_;
+  uint64_t sequence_ = 0;
   Status status_;
+  uint64_t monitor_queued_ns_ = 0;
+  uint64_t monitor_processing_ns_ = 0;
+  uint64_t monitor_foreground_completed_ns_ = 0;
+  NoFReplicaLatencyBreakdown nof_replica_latency_;
 };
+
+using NoFDBOwnerRuntimeTicket = NoFDBQueuedForegroundTicket;
 
 class NoFDBImpl : public DB {
 public:
@@ -249,6 +291,19 @@ public:
   Status WaitQueuedRead(NoFDBQueuedForegroundTicket* ticket);
   void ReapQueuedRead(NoFDBQueuedForegroundTicket* ticket);
   uint32_t PollQueuedRead(uint64_t owner_thread_id, uint32_t budget = 0);
+
+  Status SubmitOwnerRuntimePut(const WriteOptions& options, const Slice& key,
+                               const Slice& value, uint64_t owner_thread_id,
+                               NoFDBOwnerRuntimeTicket* ticket);
+  Status SubmitOwnerRuntimeDelete(const WriteOptions& options, const Slice& key,
+                                  uint64_t owner_thread_id,
+                                  NoFDBOwnerRuntimeTicket* ticket);
+  Status SubmitOwnerRuntimeGet(const ReadOptions& options, const Slice& key,
+                               uint64_t owner_thread_id, std::string* value,
+                               NoFDBOwnerRuntimeTicket* ticket);
+  Status CheckOwnerRuntime(NoFDBOwnerRuntimeTicket* ticket, bool* ready);
+  void ReapOwnerRuntime(NoFDBOwnerRuntimeTicket* ticket);
+  uint32_t PollOwnerRuntime(uint64_t owner_thread_id, uint32_t budget = 0);
   NoFDBForegroundReadStats GetForegroundReadStats() const;
 
   Status GetMergeOperands(const ReadOptions& options,
@@ -470,6 +525,24 @@ public:
     bool wal_ready = false;
   };
 
+  struct QueuedForegroundPendingBatch {
+    std::vector<NoFDBQueuedForegroundTicket*> tickets;
+    std::vector<NoFDBPutRecord> records;
+    uint64_t estimated_bytes = 0;
+    bool backpressured = false;
+    size_t sequence_assigned_count = 0;
+
+    bool empty() const { return tickets.empty(); }
+    size_t size() const { return tickets.size(); }
+    void Reset() {
+      tickets.clear();
+      records.clear();
+      estimated_bytes = 0;
+      backpressured = false;
+      sequence_assigned_count = 0;
+    }
+  };
+
   struct QueuedForegroundWorkerState {
     using Queue = NoFDBBoundedMPMCQueue<
         NoFDBQueuedForegroundTicket*, NoFDBConfig::foreground_queue_capacity>;
@@ -482,9 +555,16 @@ public:
     std::atomic<bool> started{false};
     std::thread worker;
     std::vector<QueuedForegroundOutstandingBatch> outstanding;
+    QueuedForegroundPendingBatch pending_write;
     std::vector<NoFDBQueuedForegroundTicket*> read_outstanding;
     NoFDBQueuedForegroundTicket* deferred_ticket = nullptr;
     uint64_t next_batch_id = 1;
+    std::unique_ptr<NoFDBWALBufferPagePool> wal_buffer_pool;
+    NoFDBWALBufferPage* wal_buffer_active = nullptr;
+    std::deque<NoFDBWALBufferPage*> wal_buffer_sealed;
+    std::deque<NoFDBWALBufferPage*> wal_buffer_submitted;
+    uint64_t wal_buffer_next_page_id = 1;
+    uint32_t wal_buffer_idle_poll_count = 0;
     Status fatal_status;
   };
 
@@ -520,6 +600,9 @@ public:
   Status DecodeForegroundReadCandidate(NoFDBForegroundReadTicket* ticket);
   void CompleteForegroundReadTicket(NoFDBForegroundReadTicket* ticket, Status status,
                                NoFDBForegroundReadSource source);
+  static uint64_t ForegroundReadLatencyNowNs();
+  void RecordForegroundReadLatency(NoFDBForegroundReadLatencyStage stage,
+                                   uint64_t start_ns, uint64_t end_ns);
   NoFDBForegroundOwnerState* GetForegroundOwner(uint32_t owner_id);
   const NoFDBForegroundOwnerState* GetForegroundOwner(uint32_t owner_id) const;
   bool HasSealedMemtableEpochs(uint32_t owner_id) const;
@@ -549,24 +632,37 @@ public:
   Status EnsureQueuedForegroundWorkers();
   void StopQueuedForegroundWorkers();
   void QueuedForegroundWorkerLoop(QueuedForegroundWorkerState* state);
+  QueuedForegroundWorkerState* GetOwnerRuntimeState(uint64_t owner_thread_id);
+  Status AppendOwnerRuntimeWriteTicket(QueuedForegroundWorkerState* state,
+                                       NoFDBOwnerRuntimeTicket* ticket);
   bool CompleteQueuedForegroundBatches(QueuedForegroundWorkerState* state);
+  Status EnsureQueuedWALBufferRuntime(QueuedForegroundWorkerState* state);
+  bool CompleteQueuedBufferedWALPages(QueuedForegroundWorkerState* state);
+  Status SubmitSealedBufferedWALPage(QueuedForegroundWorkerState* state,
+                                     NoFDBWALBufferPage* page);
+  Status SealActiveBufferedWALPage(QueuedForegroundWorkerState* state,
+                                   NoFDBWALPageSealReason reason);
+  bool MaybeSealIdleBufferedWALPage(QueuedForegroundWorkerState* state);
+  Status ProcessQueuedForegroundBufferedWrites(
+      QueuedForegroundWorkerState* state, bool* progress);
   bool HasEarlierQueuedWriteForKey(
       const QueuedForegroundWorkerState* state,
       const QueuedForegroundOutstandingBatch& batch,
       uint32_t ticket_index) const;
-  bool DrainQueuedForegroundBatch(QueuedForegroundWorkerState* state,
-                                  std::vector<NoFDBQueuedForegroundTicket*>* batch,
-                                  std::vector<NoFDBPutRecord>* records,
-                                  uint64_t* aligned_wal_size);
+  bool DrainQueuedForegroundBatch(QueuedForegroundWorkerState* state);
   bool SubmitNextQueuedForegroundRead(QueuedForegroundWorkerState* state);
   bool CompleteQueuedForegroundReads(QueuedForegroundWorkerState* state);
-  Status SubmitQueuedForegroundBatch(
-      QueuedForegroundWorkerState* state,
-      const std::vector<NoFDBQueuedForegroundTicket*>& batch,
-      std::vector<NoFDBPutRecord>* records,
-      uint64_t aligned_wal_size);
+  bool QueuedForegroundPendingBatchFull(
+      const QueuedForegroundWorkerState* state) const;
+  Status ComputeQueuedForegroundPendingWALSize(
+      QueuedForegroundWorkerState* state, uint64_t* aligned_wal_size);
+  Status SubmitQueuedForegroundBatch(QueuedForegroundWorkerState* state);
+  void CompleteQueuedPendingBatch(QueuedForegroundWorkerState* state,
+                                  const Status& status);
   void CompleteQueuedTicket(NoFDBQueuedForegroundTicket* ticket,
                             const Status& status);
+  void MaintainReadKVCacheForCompletedWrite(
+      NoFDBQueuedForegroundTicket* ticket, const Status& status);
 
   void PrintCompactionStats();
   void PrintSSTableStats();
@@ -588,8 +684,6 @@ public:
   node_id_t whoami_;
   NoFDBSSTableManager* ss_manager_;
   NoFDBManifest* manifest_;
-  NoFDBSSTableIndexCache* _sstable_index_cache;
-  NoFDBIndexCache* _index_cache;
 
   std::vector<NoFDBDefaultWALManager*> foreground_wal_managers_;
   NoFDBVersionSet* versions_;
@@ -617,14 +711,23 @@ public:
   std::atomic<bool> queued_foreground_workers_started_{false};
   std::vector<std::unique_ptr<QueuedForegroundWorkerState>>
       queued_foreground_workers_;
+  std::vector<std::unique_ptr<QueuedForegroundWorkerState>>
+      owner_runtime_states_;
   std::atomic<uint64_t> foreground_read_submitted_{0};
   std::atomic<uint64_t> foreground_read_completed_{0};
   std::atomic<uint64_t> foreground_read_memtable_completed_{0};
-  std::atomic<uint64_t> foreground_read_cache_value_completed_{0};
+  std::atomic<uint64_t> foreground_read_read_kv_cache_completed_{0};
+  std::atomic<uint64_t> foreground_read_deleted_index_entry_completed_{0};
   std::atomic<uint64_t> foreground_read_value_io_submitted_{0};
-  std::atomic<uint64_t> foreground_read_cold_table_submitted_{0};
   std::atomic<uint64_t> foreground_read_notfound_{0};
   std::atomic<uint64_t> foreground_read_failed_{0};
+  struct AtomicLatencyAggregate {
+    std::atomic<uint64_t> count{0};
+    std::atomic<uint64_t> total_ns{0};
+    std::atomic<uint64_t> max_ns{0};
+  };
+  std::array<AtomicLatencyAggregate, kNoFDBForegroundReadLatencyStageCount>
+      foreground_read_latency_;
 
   // diagnostics
   SystemClock* const clock_;

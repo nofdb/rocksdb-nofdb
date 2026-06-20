@@ -68,7 +68,9 @@ class NoFDBVersionEdit {
     has_fragmented_data_ = true;
   }
   void AddDeletedSSTable(uint8_t level, const SSMetaData& meta) {
-    deleted_ss_pers_.push_back(std::make_pair(level, meta));
+    SSMetaData deleted = meta;
+    deleted.runtime_index.reset();
+    deleted_ss_pers_.push_back(std::make_pair(level, deleted));
   }
   void RemoveDeletedSSTable(uint8_t level, const SSMetaData& meta);
   void SetOwnerWALState(const NoFDBWALRecoveredState& state);

@@ -1,8 +1,32 @@
 #include "nof_initiator.h"
+#include <cstdlib>
 #include <cstdio>
+#include <cerrno>
+#include <climits>
 #include <sys/prctl.h>
-# include <sched.h>
 #include "db/nofdb/nofdb_config_default.h"
+
+namespace {
+
+int NoFDBEffectiveSpdkShmId() {
+  const char* env_shm_id = std::getenv("NOFDB_SPDK_SHM_ID");
+  if (env_shm_id == nullptr || env_shm_id[0] == '\0') {
+    return ROCKSDB_NAMESPACE::NoFDBConfig::shm_id;
+  }
+  char* end = nullptr;
+  errno = 0;
+  long parsed = std::strtol(env_shm_id, &end, 10);
+  if (errno != 0 || end == env_shm_id || *end != '\0' ||
+      parsed < 0 || parsed > INT_MAX) {
+    std::cerr << "invalid NOFDB_SPDK_SHM_ID=" << env_shm_id
+              << ", falling back to default shm_id "
+              << ROCKSDB_NAMESPACE::NoFDBConfig::shm_id << std::endl;
+    return ROCKSDB_NAMESPACE::NoFDBConfig::shm_id;
+  }
+  return static_cast<int>(parsed);
+}
+
+}  // namespace
 
 NoFInitiator* NoFInitiator::get_instance()
 {
@@ -13,15 +37,6 @@ NoFInitiator* NoFInitiator::get_instance()
 NoFInitiator::~NoFInitiator()
 {
   shutdown();
-}
-
-void NoFInitiator::enqueue_subop_to_background(NoFSubOp* subop) {
-  bool res = io_ring_queue_.push(subop);
-  if (!res) {
-    std::cerr << "node id" << static_cast<unsigned int>(subop->node_id_)
-              << " push queue failed " << std::endl;
-    assert("push io ring queue failed" == 0);
-  }
 }
 
 int NoFInitiator::submit_subop_on_qpair(NoFSubOp* subop,
@@ -35,6 +50,10 @@ int NoFInitiator::submit_subop_on_qpair(NoFSubOp* subop,
   return manager_.submit_io(subop, conn, local_qpair);
 }
 
+void NoFInitiator::poll_ctrlr() {
+  manager_.poll_ctrlr();
+}
+
 void NoFInitiator::connect(node_id_t node_id, bool qp_failed) {
   auto it = trid_map_.find(node_id);
   if(it == trid_map_.end()) {
@@ -43,95 +62,18 @@ void NoFInitiator::connect(node_id_t node_id, bool qp_failed) {
   }
   if(qp_failed) {
     std::cout<<"QP Failed, NoF Initiator reconnect conn, node_id: "<< node_id <<std::endl;
-    manager_.get_connect(node_id)->set_error();
+    NoFConn* conn = manager_.get_connect(node_id);
+    if (conn != nullptr) {
+      conn->set_error();
+    }
   }
-  auto cmd = new NoFConnCmdCtx(node_id, it->second);
-  assert(spdk_ring_enqueue(cmd_ring_, reinterpret_cast<void**>(&cmd), 1, nullptr));
+  manager_.connect(node_id, it->second, true);
   return ;
 }
 
 void NoFInitiator::disconnect(node_id_t node_id) {
-  auto cmd = new NoFConnCmdCtx(node_id);
-  spdk_ring_enqueue(cmd_ring_, reinterpret_cast<void**>(&cmd), 1, nullptr);
+  manager_.disconnect(node_id);
   return ;
-}
-
-void NoFInitiator::initiator_thread_process(int core_id)
-{
-  prctl(PR_SET_NAME, "nof_initiator_thread", 0, 0, 0); // set thread name for monitor
-
-  // FUP-002: replace this startup guard with an explicit initiator lifecycle
-  // state before optimizing lower I/O thread startup.
-  std::this_thread::sleep_for(std::chrono::seconds(1));
-
-  // bind core
-  cpu_set_t cpu_set;
-  CPU_ZERO(&cpu_set);
-  CPU_SET(core_id, &cpu_set);
-  if (pthread_setaffinity_np(polling_thread_.native_handle(), sizeof(cpu_set_t), &cpu_set) != 0) {
-    std::cerr << "Error binding thread to CPU core " << core_id << std::endl;
-  }
-
-  std::cout << "Initiator is bound to core " << core_id << std::endl;
-
-  uint32_t inflight = 0;
-
-  // uint32_t nof_max_completion_per_qpair = 256; // FUP-002: config policy.
-  while(running_.load(std::memory_order_acquire)) {
-    // 1. poll cmd; 2. poll manager completion; 3. poll cmd
-    poll_cmd_ring();
-    if (!running_.load(std::memory_order_acquire)) break;
-    manager_.poll_ctrlr();
-    manager_.poll_probe_async();
-
-    uint32_t submit_num = poll_io_ring(); //submit io  
-    uint32_t finish_num =
-        manager_.process_io_completion(NOF_MAX_COMPLETION_PER_QPAIR);
-
-    inflight += submit_num;
-    inflight -= finish_num;
-  }
-  return ;
-}
-
-void NoFInitiator::poll_cmd_ring()
-{
-  void* cmds[NOF_MAX_CMD_RING_DEQUE];
-  size_t dequeued, wanted = NOF_MAX_CMD_RING_DEQUE;
-  do {
-    dequeued = spdk_ring_dequeue(cmd_ring_, reinterpret_cast<void**>(&cmds), wanted);
-    for (size_t i = 0; i < dequeued; ++i) {
-      auto cmd_ctx = reinterpret_cast<NoFConnCmdCtx*>(cmds[i]);
-      switch(cmd_ctx->cmd_type_) {
-        case NoFInitiatorCMDType::Connect:
-          manager_.connect(cmd_ctx->node_id_, cmd_ctx->trid_);
-          break;
-        case NoFInitiatorCMDType::Disconnect:
-          manager_.disconnect(cmd_ctx->node_id_);
-          break;
-        case NoFInitiatorCMDType::Shutdown:
-          running_.store(false, std::memory_order_release);
-          break;
-        default:
-          std::cerr << "unexpected cmd type: " << static_cast<int>(cmd_ctx->cmd_type_) << std::endl;
-          break;
-      }
-      delete cmd_ctx;
-    }
-  } while (dequeued == wanted);
-  return ;
-}
-
-uint32_t NoFInitiator::poll_io_ring()
-{
-  int ret = 0;
-  NoFSubOp* subop;
-  while (io_ring_queue_.pop(subop)) {
-    auto conn = get_conn(subop->node_id_);
-    manager_.submit_io(subop, conn);
-    ret++;
-  }
-  return ret;
 }
 
 void NoFInitiator::join_env_thread()
@@ -152,7 +94,7 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
     std::cerr << "initiator is stopped, cannot init" << std::endl;
     return -1;
   }
-  if (polling_thread_.joinable()) return 0;
+  if (initialized_) return 0;
 
   int rc = 0;
 
@@ -169,7 +111,7 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
       prctl(PR_SET_NAME, "nof_env_thread", 0, 0, 0); // set thread name
       spdk_env_opts env_opt;
       spdk_env_opts_init(&env_opt);
-      env_opt.shm_id = ROCKSDB_NAMESPACE::NoFDBConfig::shm_id;
+      env_opt.shm_id = NoFDBEffectiveSpdkShmId();
       const int core_id =
           ROCKSDB_NAMESPACE::NoFDBConfig::initiator_core_id + whoami_;
       char core_mask[32];
@@ -177,6 +119,9 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
                     1ULL << static_cast<unsigned int>(core_id));
       env_opt.core_mask = core_mask;
       env_opt.mem_size = ROCKSDB_NAMESPACE::NoFDBConfig::spdk_env_mem_size_mb;
+      std::cout << "NoFDB SPDK env init: shm_id=" << env_opt.shm_id
+                << " core_mask=" << env_opt.core_mask
+                << " mem_size_mb=" << env_opt.mem_size << std::endl;
       int rc = spdk_env_init(&env_opt);
       if (rc < 0) {
         std::cerr << "failed to init env, please use root and alloc hugepages, rc " << rc << std::endl;
@@ -199,32 +144,25 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
     }
   }
 
-  cmd_ring_ = spdk_ring_create(SPDK_RING_TYPE_MP_SC, NOF_IO_RING_SIZE, SPDK_ENV_SOCKET_ID_ANY);
-  if (!cmd_ring_) {
-    rc = -ENOMEM;
-    std::cerr << "failed to alloc cmd ring" << std::endl;
-    join_env_thread();
-    return rc;
-  }
   rc = manager_.init(whoami_); // init poll group
   if (rc < 0) {
     std::cerr << "failed to init manager" << std::endl;
     manager_.shutdown();
-    spdk_ring_free(cmd_ring_);
     join_env_thread();
     return rc;
   }
   running_.store(true, std::memory_order_release);
-  // core_id should get from config
-  int core_id = ROCKSDB_NAMESPACE::NoFDBConfig::initiator_core_id + whoami_;
-  polling_thread_ = std::thread(&NoFInitiator::initiator_thread_process, this, core_id);
 
   rc = init_connections();
   if (rc < 0) {
     std::cerr << "failed to init connections" << std::endl;
+    manager_.shutdown();
+    running_.store(false, std::memory_order_release);
+    join_env_thread();
     return rc;
   }
 
+  initialized_ = true;
   return rc;
 }
 
@@ -235,7 +173,11 @@ int NoFInitiator::init_connections()
   //std::string addr_conf = "0,trtype:rdma adrfam:IPv4 traddr:192.168.246.133 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0";
   //std::string addr_conf = "0,trtype:rdma adrfam:IPv4 traddr:10.10.1.1 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0";
   //std::string addr_conf = "0,trtype:rdma adrfam:IPv4 traddr:188.188.75.99 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:188.188.75.100 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1";
-  std::string addr_conf = ROCKSDB_NAMESPACE::NoFDBConfig::server_addrs;
+  const char* env_addr_conf = std::getenv("NOFDB_SERVER_ADDRS");
+  std::string addr_conf =
+      (env_addr_conf != nullptr && env_addr_conf[0] != '\0')
+          ? env_addr_conf
+          : ROCKSDB_NAMESPACE::NoFDBConfig::server_addrs;
   rc = parse_nof_addr_config(addr_conf);
   if (rc < 0) {
     std::cerr << "failed to parse nof addr config" << std::endl;
@@ -291,31 +233,8 @@ void NoFInitiator::shutdown()
   if (stopped_) return ;
   stopped_ = true;
   running_.store(false, std::memory_order_release);
-  if (polling_thread_.joinable()) {
-    if (cmd_ring_ != nullptr) {
-      auto cmd = new NoFConnCmdCtx();
-      cmd->cmd_type_ = NoFInitiatorCMDType::Shutdown;
-      if (!spdk_ring_enqueue(cmd_ring_, reinterpret_cast<void**>(&cmd), 1,
-                             nullptr)) {
-        delete cmd;
-      }
-    }
-    polling_thread_.join();
-  }
-  NoFSubOp* subop;
-  while (io_ring_queue_.pop(subop)) {
-    subop->cb(NoFSubOpRetCode::InitiatorShutdown);
-  }
-  if (cmd_ring_ != nullptr) {
-    NoFConnCmdCtx* cmd;
-    while (spdk_ring_dequeue(cmd_ring_, reinterpret_cast<void**>(&cmd), 1)) {
-      delete cmd;
-    }
-    assert(spdk_ring_count(cmd_ring_) == 0);
-    spdk_ring_free(cmd_ring_);
-    cmd_ring_ = nullptr;
-  }
   manager_.shutdown();
+  initialized_ = false;
   join_env_thread();
   return ;
 }

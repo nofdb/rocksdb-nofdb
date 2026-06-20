@@ -30,6 +30,78 @@
 typedef uint8_t node_id_t;
 typedef boost::container::small_vector<node_id_t, NOF_SUB_NUM> nof_id_vec;
 
+inline uint64_t NoFMonotonicNowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+struct NoFReplicaLatencySample {
+  node_id_t node_id = 0;
+  bool submitted = false;
+  bool completed = false;
+  uint64_t submit_ns = 0;
+  uint64_t complete_ns = 0;
+
+  uint64_t DurationUs() const {
+    if (!submitted || !completed || complete_ns <= submit_ns) {
+      return 0;
+    }
+    return (complete_ns - submit_ns) / 1000;
+  }
+};
+
+struct NoFReplicaLatencyBreakdown {
+  uint32_t replica_count = 0;
+  NoFReplicaLatencySample replicas[NOF_SUB_NUM];
+
+  void Reset() {
+    replica_count = 0;
+    for (uint32_t i = 0; i < NOF_SUB_NUM; ++i) {
+      replicas[i] = NoFReplicaLatencySample();
+    }
+  }
+
+  uint64_t CriticalUs() const {
+    uint64_t max_us = 0;
+    const uint32_t count = replica_count < NOF_SUB_NUM ? replica_count : NOF_SUB_NUM;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint64_t duration_us = replicas[i].DurationUs();
+      if (duration_us > max_us) {
+        max_us = duration_us;
+      }
+    }
+    return max_us;
+  }
+
+  uint64_t SpreadUs() const {
+    bool have_completed_replica = false;
+    uint64_t min_us = 0;
+    uint64_t max_us = 0;
+    const uint32_t count = replica_count < NOF_SUB_NUM ? replica_count : NOF_SUB_NUM;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!replicas[i].submitted || !replicas[i].completed) {
+        continue;
+      }
+      const uint64_t duration_us = replicas[i].DurationUs();
+      if (!have_completed_replica) {
+        min_us = duration_us;
+        max_us = duration_us;
+        have_completed_replica = true;
+        continue;
+      }
+      if (duration_us < min_us) {
+        min_us = duration_us;
+      }
+      if (duration_us > max_us) {
+        max_us = duration_us;
+      }
+    }
+    return have_completed_replica && max_us >= min_us ? max_us - min_us : 0;
+  }
+};
+
 enum class NoFOpCode {
   Write = 0,
   Read,

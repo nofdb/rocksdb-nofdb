@@ -12,8 +12,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-#define USE_TLKVCACHE
-
 /* Debug flag or perf related flags can be completely be removed from the binary
    if necesssary. */
 // #define TROPICAL_DEBUG
@@ -53,11 +51,16 @@ constexpr static uint8_t aux_initiator_core_ids[aux_initiator_num]{};
 // The initiator foreground path currently busy-polls.
 constexpr static bool initiator_polling_sleep = false;
 
-constexpr static const int shm_id = 100; // 用于 spdk 多进程, 这里需要和本地 nvmf_tgt 配置同一个 id
+// Client SPDK process shm id. The colocated replica is accessed through PCIe in
+// this process; remote nvmf_tgt processes use a separate shm id in the harness.
+constexpr static const int shm_id = 100;
 // SPDK/DPDK hugepage memory budget in MiB. This is the memory pool used by
 // SPDK DMA allocations such as spdk_dma_zmalloc(), not the process heap.
 constexpr static int spdk_env_mem_size_mb = 32768;
-constexpr static uint32_t nof_nvme_io_queue_size = 1024;
+// Keep the runtime queue deep enough for queued owner workers without
+// over-provisioning RDMA target resources. T7 currently exercises QD<=8 per
+// owner, and raw SPDK validation uses queue size 128 as the stable baseline.
+constexpr static uint32_t nof_nvme_io_queue_size = 128;
 constexpr static uint32_t nof_nvme_io_queue_requests = 1024;
 
 /** brpc RDMA */
@@ -65,9 +68,11 @@ constexpr static bool public_use_rdma = false;
 constexpr static bool cluster_use_rdma = false;
 
 /** SPDK Configs */
-//constexpr static const char* server_addrs = "0,trtype:PCIe traddr:0000:c1:00.0|1,trtype:rdma adrfam:IPv4 traddr:10.10.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:10.10.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
 //constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:10.10.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:10.10.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:10.10.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
-constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:192.168.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:192.168.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:192.168.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
+// In the NoFDB smoke topology the client is colocated with target0. Access the
+// colocated replica through local PCIe and keep remote replicas on RDMA; RDMA
+// loopback on the colocated mlx5 device has caused device health recovery.
+constexpr static const char* server_addrs = "0,trtype:PCIe traddr:0000:43:00.0|1,trtype:rdma adrfam:IPv4 traddr:192.168.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:192.168.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
 constexpr static const char* rpc_server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:192.168.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:192.168.1.3 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1|2,trtype:rdma adrfam:IPv4 traddr:192.168.1.4 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:2";
 /** For server rep */
 // constexpr static const char* server_addrs = "0,trtype:rdma adrfam:IPv4 traddr:10.10.1.2 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0";
@@ -115,6 +120,18 @@ constexpr static bool wal_foreground_pipeline_enabled = false;
 constexpr static uint32_t wal_foreground_pipeline_slot_count = 8;
 constexpr static uint64_t wal_foreground_pipeline_slot_size = 128 * 1024;
 constexpr static uint32_t wal_foreground_pipeline_poll_budget = 0;
+// Optional sync=false WAL buffer mode. Keep it opt-in so the default foreground
+// path remains the no-buffer WAL pipeline unless a test/profile explicitly
+// defines NOFDB_WAL_BUFFERED_NVMEOF_MODE at build time.
+#ifdef NOFDB_WAL_BUFFERED_NVMEOF_MODE
+constexpr static bool wal_buffered_nvmeof_enabled = true;
+#else
+constexpr static bool wal_buffered_nvmeof_enabled = false;
+#endif
+constexpr static uint32_t wal_buffer_page_size = 4096;
+constexpr static uint32_t wal_buffer_reserved_pages_per_owner = 256;
+constexpr static uint32_t wal_buffer_max_submitted_pages_per_owner = 128;
+constexpr static uint32_t wal_buffer_idle_poll_threshold = 0;
 constexpr static uint64_t foreground_sequence_block_size = 1024;
 constexpr static uint64_t foreground_max_immutable_memtable_epochs = 4;
 constexpr static uint64_t foreground_max_wal_epochs_per_memtable = 8;
@@ -144,14 +161,12 @@ constexpr static bool background_polling_require_worker_affinity = true;
 constexpr static uint64_t memtable_target_size_bytes = 64 * 1024 * 1024U;
 constexpr static uint64_t batch_processing_multiplier = 1;
 constexpr static uint64_t cache_weight = 1024;
-constexpr static uint64_t sstable_index_cache_weight = 20480;
-// Global key -> value-location cache is disabled by default. It only skips
-// in-memory SSTable candidate traversal, while adding high maintenance cost
-// during flush/compaction/reclaim. Keep it as an explicit experimental knob.
-constexpr static bool enable_global_index_cache = false;
-constexpr static uint64_t index_cache_shard_count = 16;
-constexpr static uint64_t index_cache_l1_capacity = 10000000;
-constexpr static uint64_t index_cache_l2_capacity = 10;
+constexpr static bool enable_read_kv_cache = false;
+constexpr static uint64_t read_kv_cache_capacity_entries_per_owner = 100;
+// Compile-time read-path aggregate latency monitor. Keep this disabled for
+// formal performance runs because it adds one steady-clock read at every
+// instrumented stage.
+constexpr static bool enable_read_path_latency_monitor = false;
 #ifdef NOFDB_CALCULATE_WRITE_AMPLIFICATION
 constexpr static bool calculate_write_amplification = true;
 #else
@@ -176,9 +191,21 @@ constexpr static uint8_t lower_concurrency =
 #else
 constexpr static uint8_t lower_concurrency = 1;
 #endif
+// The persistent LBA layout must reserve WAL space for the maximum foreground
+// owner count that a run may open. This is intentionally separate from
+// lower_concurrency: lower_concurrency controls L0 storage stripes, while T7
+// may compare one and two foreground owner workers on the same one-stripe SST
+// layout. Runtime owner count must not exceed this capacity.
+#ifdef NOFDB_FOREGROUND_STRIPES_MATCH_THREADS
+constexpr static uint8_t foreground_owner_layout_capacity = lower_concurrency;
+#elif defined(NOFDB_LOCAL_PROCESS_PROFILE)
+constexpr static uint8_t foreground_owner_layout_capacity = 2;
+#else
+constexpr static uint8_t foreground_owner_layout_capacity = lower_concurrency;
+#endif
 constexpr static uint64_t lba_space_start =
     metadata_reserved_blocks +
-    (blocks_foreach_wal * wal_count) * lower_concurrency;
+    (blocks_foreach_wal * wal_count) * foreground_owner_layout_capacity;
 /** modify: Amount of concurrent L0 SSTable. Increases parallelism */
 /** modify: Amount of LSM-tree levels L0 up to LN */
 constexpr static uint8_t level_count = 4; 
@@ -244,9 +271,7 @@ constexpr static uint32_t background_flush_io_qd = 16;
 constexpr static uint32_t background_compaction_read_io_qd = 16;
 constexpr static uint32_t background_compaction_write_io_qd = 16;
 constexpr static uint32_t background_metadata_io_qd = 2;
-constexpr static uint32_t background_flush_task_concurrency_per_worker = 2;
 constexpr static uint32_t background_compaction_task_concurrency_per_worker = 3;
-constexpr static uint32_t background_flush_dma_buffers_per_task = 1;
 constexpr static uint32_t background_compaction_read_dma_buffers_per_task = 2;
 constexpr static uint32_t background_compaction_write_dma_buffers_per_task = 1;
 constexpr static uint64_t background_compaction_stream_window_bytes =
@@ -385,10 +410,7 @@ static_assert(background_compaction_stream_buffers_per_input <=
               background_compaction_read_dma_buffers_per_task);
 static_assert(background_compaction_stream_spill_bytes > 0);
 static_assert(max_sstable_encoding > 0);
-static_assert(sstable_index_cache_weight > 0);
-static_assert(index_cache_shard_count > 0);
-static_assert(index_cache_l1_capacity > 0);
-static_assert(index_cache_l2_capacity > 0);
+static_assert(read_kv_cache_capacity_entries_per_owner > 0);
 #ifndef TROPICAL_DEBUG
 static_assert(default_log_level > NoFDBLogLevel::NOFDB_DEBUG_LEVEL,
               "Debug level can not be set to debug when debug is disabled");

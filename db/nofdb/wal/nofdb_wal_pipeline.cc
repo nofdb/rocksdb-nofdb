@@ -101,27 +101,27 @@ Status NoFDBWALPipelineState::SubmitRecord(
     return Status::InvalidArgument(
         "WAL foreground op batch exceeds slot capacity");
   }
-
   Poll(thread_id, poll_budget_);
-  Slot* slot = AcquireSlot(thread_state);
-  if (slot == nullptr) {
-    return Status::Busy("no free WAL foreground pipeline slot");
-  }
   Ticket* ticket = AcquireTicket(thread_state);
   if (ticket == nullptr) {
-    thread_state->free_slots.push_back(slot->pool_index);
     return Status::Busy("no free WAL foreground pipeline slot");
   }
 
-  slot->state = SlotState::Encoding;
   ticket->state = TicketState::Encoding;
   ticket->ticket_id = thread_state->next_ticket_id++;
   ticket->thread_id = thread_id;
   ticket->sequence_nr = sequence_nr;
-  ticket->slot = slot;
   ticket->status = Status::OK();
   ticket->logical_len = logical_len;
   ticket->aligned_len = aligned_len;
+  Slot* slot = nullptr;
+  slot = AcquireSlot(thread_state);
+  if (slot == nullptr) {
+    ReleaseTicket(ticket);
+    return Status::Busy("no free WAL foreground pipeline slot");
+  }
+  slot->state = SlotState::Encoding;
+  ticket->slot = slot;
 
   uint64_t reserved_offset = 0;
   uint64_t wal_generation = 0;
@@ -203,6 +203,20 @@ Status NoFDBWALPipelineState::Check(NoFDBWALAppendTicket* public_ticket,
   return Status::OK();
 }
 
+bool NoFDBWALPipelineState::CopyReplicaLatencyBreakdown(
+    const NoFDBWALAppendTicket* public_ticket,
+    NoFReplicaLatencyBreakdown* out) {
+  if (out != nullptr) {
+    out->Reset();
+  }
+  if (public_ticket == nullptr || public_ticket->impl_ == nullptr ||
+      out == nullptr) {
+    return false;
+  }
+  auto* ticket = reinterpret_cast<const Ticket*>(public_ticket->impl_);
+  return ticket->nof_op.CopyReplicaLatencyBreakdown(out);
+}
+
 void NoFDBWALPipelineState::Reap(NoFDBWALAppendTicket* public_ticket) {
   if (public_ticket == nullptr || public_ticket->impl_ == nullptr) {
     return;
@@ -216,9 +230,18 @@ void NoFDBWALPipelineState::Reap(NoFDBWALAppendTicket* public_ticket) {
   if (!IsReadyToAck(ticket)) {
     return;
   }
+  const bool failed_ticket = ticket->state == TicketState::Failed;
   RemoveFromFrontierQueue(thread_state, ticket);
   if (nof_client_ != nullptr && ticket->nof_handle.impl != nullptr) {
     nof_client_->reap_prepared_local_io(&ticket->nof_handle);
+  }
+  if (failed_ticket) {
+    // A transport error can still deliver late SPDK completions with the
+    // original NoFSubOp pointer after the foreground ticket has been failed.
+    // Do not return the ticket/slot to the hot pool on the fatal path; keeping
+    // the storage stable avoids use-after-reuse while the caller tears down.
+    public_ticket->impl_ = nullptr;
+    return;
   }
   ReleaseTicket(ticket);
   public_ticket->impl_ = nullptr;
@@ -382,9 +405,9 @@ void NoFDBWALPipelineState::ReleaseTicket(Ticket* ticket) {
   if (ticket->slot != nullptr) {
     Slot* slot = ticket->slot;
     const uint32_t slot_pool_index = slot->pool_index;
-    ticket->slot->logical_len = 0;
-    ticket->slot->aligned_len = 0;
-    ticket->slot->state = SlotState::Free;
+    slot->logical_len = 0;
+    slot->aligned_len = 0;
+    slot->state = SlotState::Free;
     if (thread_state != nullptr) {
       thread_state->free_slots.push_back(slot_pool_index);
     }
@@ -442,15 +465,14 @@ void NoFDBWALPipelineState::AdvanceDurableFrontier(ThreadState* state) {
   if (state == nullptr || state->frontier_poisoned) {
     return;
   }
-  const size_t frontier_count = state->frontier_queue.size();
-  for (size_t i = 0; i < frontier_count && !state->frontier_queue.empty();
-       ++i) {
+  while (!state->frontier_queue.empty()) {
     Ticket* ticket = state->frontier_queue.front();
-    state->frontier_queue.pop_front();
     if (ticket == nullptr) {
+      state->frontier_queue.pop_front();
       continue;
     }
     if (ticket->state == TicketState::Persisted) {
+      state->frontier_queue.pop_front();
       ticket->state = TicketState::Durable;
       ticket->in_frontier_queue = false;
       state->durable_ticket_id = ticket->ticket_id;
@@ -458,13 +480,14 @@ void NoFDBWALPipelineState::AdvanceDurableFrontier(ThreadState* state) {
       continue;
     }
     if (ticket->state == TicketState::Failed) {
+      state->frontier_queue.pop_front();
       state->frontier_status =
           ticket->status.ok() ? Status::IOError("WAL foreground append failed")
                               : ticket->status;
       ticket->in_frontier_queue = false;
       continue;
     }
-    state->frontier_queue.push_back(ticket);
+    break;
   }
 }
 
@@ -491,7 +514,8 @@ Status NoFDBWAL::SubmitForegroundOpBatch(
     std::lock_guard<std::mutex> guard(_foreground_pipeline_mu);
     if (_foreground_pipeline == nullptr) {
       _foreground_pipeline.reset(new NoFDBWALPipelineState(
-          _thread_num, _buffsize, NoFDBConfig::wal_foreground_pipeline_slot_size,
+          _thread_num, NoFDBConfig::wal_block_size,
+          NoFDBConfig::wal_foreground_pipeline_slot_size,
           NoFDBConfig::wal_foreground_pipeline_slot_count,
           NoFDBConfig::wal_foreground_pipeline_poll_budget, _nof_client));
     }
@@ -508,11 +532,88 @@ Status NoFDBWAL::CheckForegroundAppend(NoFDBWALAppendTicket* ticket,
   return _foreground_pipeline->Check(ticket, durable);
 }
 
+Status NoFDBWAL::ReserveForegroundBufferedRecord(uint64_t aligned_len,
+                                                 uint64_t* byte_offset,
+                                                 uint64_t* wal_generation,
+                                                 uint64_t* record_index) {
+  return ReserveForegroundRecord(aligned_len, byte_offset, wal_generation,
+                                 record_index);
+}
+
+Status NoFDBWAL::SubmitForegroundBufferedRecord(uint64_t byte_offset,
+                                                void* buffer, uint32_t size,
+                                                NoFSubmitCheckOp* op,
+                                                NoFIOHandle* handle) {
+  if (_nof_client == nullptr || buffer == nullptr || size == 0 ||
+      op == nullptr || handle == nullptr || handle->impl != nullptr) {
+    return Status::InvalidArgument("invalid NoFDB buffered WAL submit");
+  }
+  if (_nof_client->prepare_local_io(
+          NoFDBConfig::wal_buffer_max_submitted_pages_per_owner) != 0) {
+    return Status::IOError("NoFDB buffered WAL prepare_local_io failed");
+  }
+  const int rc = _nof_client->submit_prepared_local_replicated_write(
+      op, byte_offset, size, buffer, handle, NoFIOEngineSource::WAL);
+  if (rc != 0) {
+    if (handle->impl != nullptr) {
+      _nof_client->reap_prepared_local_io(handle);
+    }
+    return Status::IOError("NoFDB buffered WAL submit failed");
+  }
+  return Status::OK();
+}
+
+void NoFDBWAL::RecordForegroundBufferedWriteBytes(uint64_t thread_id,
+                                                  uint64_t client_bytes,
+                                                  uint64_t wal_bytes) {
+  if (!NoFDBConfig::calculate_write_amplification || thread_id >= _thread_num ||
+      _client_write_bytes == nullptr || _wal_write_bytes == nullptr) {
+    return;
+  }
+  _client_write_bytes[thread_id] += client_bytes;
+  _wal_write_bytes[thread_id] += wal_bytes;
+}
+
+uint32_t NoFDBWAL::PollForegroundBufferedRecord(uint64_t thread_id,
+                                                uint32_t budget) {
+  (void)thread_id;
+  if (_nof_client == nullptr) {
+    return 0;
+  }
+  return _nof_client->poll_local_completions(budget);
+}
+
+NoFIOCompletionStatus NoFDBWAL::CheckForegroundBufferedRecord(
+    const NoFIOHandle& handle) {
+  if (_nof_client == nullptr) {
+    return NoFIOCompletionStatus::Invalid;
+  }
+  return _nof_client->check_local_completion(handle);
+}
+
+void NoFDBWAL::ReapForegroundBufferedRecord(NoFIOHandle* handle) {
+  if (_nof_client == nullptr || handle == nullptr) {
+    return;
+  }
+  _nof_client->reap_prepared_local_io(handle);
+}
+
 void NoFDBWAL::ReapForegroundAppend(NoFDBWALAppendTicket* ticket) {
   if (_foreground_pipeline == nullptr) {
     return;
   }
   _foreground_pipeline->Reap(ticket);
+}
+
+bool NoFDBWAL::CopyForegroundAppendReplicaLatency(
+    const NoFDBWALAppendTicket* ticket, NoFReplicaLatencyBreakdown* out) const {
+  if (_foreground_pipeline == nullptr) {
+    if (out != nullptr) {
+      out->Reset();
+    }
+    return false;
+  }
+  return NoFDBWALPipelineState::CopyReplicaLatencyBreakdown(ticket, out);
 }
 
 uint32_t NoFDBWAL::PollForegroundAppend(uint64_t thread_id,
@@ -528,7 +629,12 @@ Status NoFDBWAL::ReserveForegroundRecord(uint64_t aligned_len,
                                          uint64_t* wal_generation,
                                          uint64_t* record_index) {
   _lock->lock();
-  if (!_log.SpaceLeft(aligned_len, true)) {
+  const uint64_t segment_append_offset = append_lba_offset();
+  const bool segment_has_room =
+      aligned_len > 0 && segment_append_offset >= _record_area_start_offset &&
+      segment_append_offset <= _buffsize &&
+      aligned_len <= _buffsize - segment_append_offset;
+  if (!segment_has_room || !_log.SpaceLeft(aligned_len, true)) {
     if (byte_offset != nullptr) {
       *byte_offset = 0;
     }

@@ -34,6 +34,9 @@ public:
   Status Check(NoFDBWALAppendTicket* public_ticket, bool* durable);
   void Reap(NoFDBWALAppendTicket* public_ticket);
   uint32_t Poll(uint64_t thread_id, uint32_t budget);
+  static bool CopyReplicaLatencyBreakdown(
+      const NoFDBWALAppendTicket* public_ticket,
+      NoFReplicaLatencyBreakdown* out);
 
 private:
   enum class SlotState {

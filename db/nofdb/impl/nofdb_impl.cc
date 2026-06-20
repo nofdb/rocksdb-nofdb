@@ -20,6 +20,7 @@
 #include "db/nofdb/index/nofdb_version.h"
 #include "db/nofdb/index/nofdb_version_edit.h"
 #include "db/nofdb/index/nofdb_version_set.h"
+#include "db/nofdb/io/nof_client.h"
 
 #include "db/nofdb/meta/nofdb_manifest.h"
 #include "db/nofdb/wal/nofdb_wal.h"
@@ -69,8 +70,6 @@ NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
       nof_initiator_(NoFInitiator::get_instance()),
       ss_manager_(nullptr),
       manifest_(nullptr),
-      _sstable_index_cache(nullptr),
-      _index_cache(nullptr),
       versions_(nullptr),
       // Thread count (1 HIGH for each flush thread, 1~3 HIGH for each L0 thread
       // and 1~3 LOW for each LN thread)
@@ -106,6 +105,30 @@ NoFDBImpl::~NoFDBImpl()
 {
   NOFDB_LOG_INFO("INFO: Shutting down NoFDB\n");
   StopQueuedForegroundWorkers();
+  if (NoFDBConfig::wal_buffered_nvmeof_enabled) {
+    for (auto& state_holder : owner_runtime_states_) {
+      QueuedForegroundWorkerState* state = state_holder.get();
+      if (state == nullptr || state->wal_buffer_pool == nullptr) {
+        continue;
+      }
+      if (state->wal_buffer_active != nullptr) {
+        Status status =
+            SealActiveBufferedWALPage(state, NoFDBWALPageSealReason::kClose);
+        if (!status.ok()) {
+          state->fatal_status = status;
+        }
+      }
+      while (!state->wal_buffer_sealed.empty() ||
+             !state->wal_buffer_submitted.empty()) {
+        if (!CompleteQueuedBufferedWALPages(state)) {
+          NoFDBForegroundCpuRelax();
+        }
+        if (!state->fatal_status.ok()) {
+          break;
+        }
+      }
+    }
+  }
   if (background_service_ != nullptr) {
     background_service_->DrainAndStop();
   }
@@ -188,8 +211,6 @@ NoFDBImpl::~NoFDBImpl()
     foreground_owners_.clear();
     if (ss_manager_ != nullptr) ss_manager_->Unref();
     if (manifest_ != nullptr) manifest_->Unref();
-    if (_sstable_index_cache != nullptr) delete _sstable_index_cache;
-    if (_index_cache != nullptr) delete _index_cache;
     // MODIFIED: deleted
   }
   NOFDB_LOG_INFO("INFO: Exiting\n");
@@ -241,6 +262,11 @@ Status NoFDBImpl::ValidateOptions(const DBOptions& db_options)
   if (!db_options.use_nofdb_impl) {
     return Status::NotSupported("NoFDB function must be enabled to use NoFDB.");
   }
+  if (db_options.wal_buffer_size <=
+      NoFDBWALSegmentControlCodec::kControlBlockSize) {
+    return Status::InvalidArgument(
+        "NoFDB WAL buffer size must leave space after segment control block");
+  }
   return Status::OK();
 }
 
@@ -265,8 +291,14 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
       this->_nofdb_thread_num > NoFDBConfig::nofdb_thread_num) {
     return Status::InvalidArgument("invalid NoFDB thread count");
   }
+  if (this->_nofdb_thread_num >
+      NoFDBConfig::foreground_owner_layout_capacity) {
+    return Status::InvalidArgument(
+        "NoFDB thread count exceeds foreground owner layout capacity");
+  }
   foreground_read_threads_.resize(this->_nofdb_thread_num);
   queued_foreground_workers_.resize(this->_nofdb_thread_num);
+  owner_runtime_states_.resize(this->_nofdb_thread_num);
   foreground_owner_count_ = static_cast<uint32_t>(this->_nofdb_thread_num);
   foreground_owners_.clear();
   foreground_owners_.reserve(foreground_owner_count_);
@@ -275,6 +307,15 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   for (uint64_t i = 0; i < this->_nofdb_thread_num; ++i) {
     foreground_read_threads_[i].reset(new ForegroundReadThreadState(whoami_));
     queued_foreground_workers_[i].reset(new QueuedForegroundWorkerState(i));
+    owner_runtime_states_[i].reset(new QueuedForegroundWorkerState(i));
+    owner_runtime_states_[i]->outstanding.reserve(
+        NoFDBConfig::foreground_queue_max_outstanding_batches);
+    owner_runtime_states_[i]->pending_write.tickets.reserve(
+        NoFDBConfig::foreground_queue_batch_max_records);
+    owner_runtime_states_[i]->pending_write.records.reserve(
+        NoFDBConfig::foreground_queue_batch_max_records);
+    owner_runtime_states_[i]->read_outstanding.reserve(
+        NoFDBConfig::foreground_queue_max_outstanding_batches);
   }
 
   // Setup info string
@@ -364,31 +405,15 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
                                    owner->active.mem_epoch_id));
       owner->active.published_epoch.store(owner->active.epoch_owner.get(),
                                           std::memory_order_release);
+      if (NoFDBConfig::enable_read_kv_cache) {
+        owner->read_kv_cache.reset(new ReadKVCache(
+            NoFDBConfig::read_kv_cache_capacity_entries_per_owner));
+      }
       foreground_owners_.push_back(std::move(owner));
     }
 
-    this->_sstable_index_cache =
-        new NoFDBSSTableIndexCache(4 * 1024 * 1024);
-    if (_sstable_index_cache == nullptr) {
-      NOFDB_LOG_ERROR("ERROR: Could not initialise SSTable index cache\n");
-      return Status::Corruption();
-    }
-    if (NoFDBConfig::enable_global_index_cache) {
-      this->_index_cache = new NoFDBIndexCache(
-          whoami_, device_info.lba_size, &internal_comparator_,
-          NoFDBConfig::index_cache_shard_count,
-          NoFDBConfig::index_cache_l1_capacity,
-          NoFDBConfig::index_cache_l2_capacity);
-      if (_index_cache == nullptr) {
-        NOFDB_LOG_ERROR("ERROR: Create global index cache fail\n");
-        return Status::Corruption();
-      }
-    }
-
     versions_ = new NoFDBVersionSet(internal_comparator_, ss_manager_,
-                                    manifest_, device_info.lba_size,
-                                    this->_sstable_index_cache,
-                                    this->_index_cache);
+                                    manifest_, device_info.lba_size);
   }
 
   NoFDBBackgroundConfig background_config;
@@ -433,6 +458,10 @@ void NoFDBImpl::RecoverBackgroundFlow()
     const uint64_t active_generation =
         owner->next_wal_epoch_id == 0 ? 0 : owner->next_wal_epoch_id - 1;
     owner->active_wal = owner->wal_manager->GetCurrentWAL(active_generation);
+    if (owner->active_wal == nullptr) {
+      bg_error_ = Status::IOError("NoFDB recover foreground WAL publish failed");
+      return;
+    }
     PublishOwnerForegroundWAL(owner.get(), owner->active_wal);
   }
   // The background polling service discovers sealed MemTable epochs directly
@@ -487,6 +516,14 @@ Status NoFDBImpl::Recover()
   if (!status.ok()) {
     NOFDB_LOG_ERROR("version recover fail\n");
     return status;
+  }
+  {
+    NoFClient runtime_index_client(whoami_);
+    status = versions_->RebuildRuntimeIndexes(&runtime_index_client);
+    if (!status.ok()) {
+      NOFDB_LOG_ERROR("runtime index rebuild fail\n");
+      return status;
+    }
   }
   NOFDB_LOG_INFO("INFO: recover version end\n");
 #ifdef NOFDB_ENABLE_DIAGNOSTICS

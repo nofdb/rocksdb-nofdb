@@ -12,10 +12,13 @@
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 
+class NoFClient;
+
 namespace ROCKSDB_NAMESPACE {
 
 class NoFDBBackgroundIO;
 class NoFDBBackgroundIOHandle;
+class NoFDBRecoveryIO;
 
 enum class NoFDBManifestAsyncCommitKind : uint8_t {
   kNone = 0,
@@ -71,7 +74,8 @@ class NoFDBManifest : public RefCounter {
 
   Status RecoverPublishedMetadata(
       nofdb_metadata::NoFDBMetadataRecoveredState* state);
-  Status WriteInitialCheckpointSync(const Slice& aligned_checkpoint_record);
+  Status WriteInitialCheckpointForFreshOpen(
+      const Slice& aligned_checkpoint_record);
 
   Status Reset();
 
@@ -106,14 +110,16 @@ class NoFDBManifest : public RefCounter {
   void MarkPointerSlotValid(
       uint32_t slot,
       const nofdb_metadata::NoFDBCurrentPointerRecord& pointer);
-  Status ReadCurrentPointerSlot(NOFLOG::NOFLogRecoveryReader* reader,
+  Status ReadCurrentPointerSlot(NoFDBRecoveryIO* reader,
                                 uint32_t slot, void* buffer);
   Status ReadMetadataRange(uint64_t start_lba, uint64_t lba_count,
                            std::string* out);
   Status ValidateMetadataChain(
       const nofdb_metadata::NoFDBCurrentPointerRecord& pointer,
       nofdb_metadata::NoFDBMetadataRecoveredState* state);
-  Status WriteCurrentPointerSync(
+  Status WriteReplicatedRangeForFreshOpen(uint64_t byte_offset, void* buffer,
+                                          uint64_t size);
+  Status WriteCurrentPointerForFreshOpen(
       const nofdb_metadata::NoFDBCurrentPointerRecord& pointer,
       uint32_t slot);
 

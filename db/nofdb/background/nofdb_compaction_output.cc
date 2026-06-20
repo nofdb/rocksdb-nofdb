@@ -242,8 +242,8 @@ Status NoFDBCompactionOutputWriter::CompleteActiveWrite(NoFDBBackgroundIO* io) {
     return s.ok() ? Status::IOError("NoFDB compaction output write failed") : s;
   }
 
-  SSTableIndexCompressed* index = nullptr;
-  s = BuildPendingIndex(&index);
+  std::shared_ptr<SSTableIndexCompressed> index;
+  s = BuildPendingRuntimeIndex(&index);
   if (!s.ok()) {
     ReleaseActiveLba().PermitUncheckedError();
     io->ReleaseIO(active_io_).PermitUncheckedError();
@@ -253,7 +253,7 @@ Status NoFDBCompactionOutputWriter::CompleteActiveWrite(NoFDBBackgroundIO* io) {
   }
   NoFDBCompactionOutputRecord output;
   output.meta = SSMetaData::copy_simple(active_meta_);
-  output.index = index;
+  output.meta.runtime_index = index;
   committed_outputs_.push_back(output);
   builder_.Abandon();
   s = io->ReleaseIO(active_io_);
@@ -318,7 +318,6 @@ Status NoFDBCompactionOutputWriter::TakeCommittedOutputs(
   }
   for (NoFDBCompactionOutputRecord& output : committed_outputs_) {
     outputs->push_back(output);
-    output.index = nullptr;
   }
   committed_outputs_.clear();
   return Status::OK();
@@ -349,12 +348,12 @@ Status NoFDBCompactionOutputWriter::Reset(NoFDBBackgroundIO* io) {
   return Status::OK();
 }
 
-Status NoFDBCompactionOutputWriter::BuildPendingIndex(
-    SSTableIndexCompressed** index) {
+Status NoFDBCompactionOutputWriter::BuildPendingRuntimeIndex(
+    std::shared_ptr<SSTableIndexCompressed>* index) {
   if (index == nullptr) {
     return Status::InvalidArgument("NoFDB compaction index output is null");
   }
-  *index = nullptr;
+  index->reset();
   if (comparator_ == nullptr || allocator_ == nullptr) {
     return Status::InvalidArgument("NoFDB compaction output index state null");
   }
@@ -366,11 +365,10 @@ Status NoFDBCompactionOutputWriter::BuildPendingIndex(
   if (!s.ok()) {
     return s;
   }
-  SSTableIndexCompressed* built = new SSTableIndexCompressed(
+  std::shared_ptr<SSTableIndexCompressed> built(new SSTableIndexCompressed(
       comparator_, view, active_desc_.lba_start * allocator_->GetLbaSize(),
-      allocator_->GetLbaSize());
+      allocator_->GetLbaSize()));
   if (!built->ok()) {
-    delete built;
     return Status::Corruption("NoFDB compaction output index build failed");
   }
   *index = built;
@@ -378,10 +376,6 @@ Status NoFDBCompactionOutputWriter::BuildPendingIndex(
 }
 
 void NoFDBCompactionOutputWriter::ClearCommittedOutputs() {
-  for (NoFDBCompactionOutputRecord& output : committed_outputs_) {
-    delete output.index;
-    output.index = nullptr;
-  }
   committed_outputs_.clear();
 }
 

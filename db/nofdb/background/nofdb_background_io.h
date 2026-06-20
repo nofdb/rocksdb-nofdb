@@ -38,6 +38,7 @@ struct NoFDBBackgroundIOCounter {
   uint64_t failed_ops = 0;
   uint64_t in_flight_ops = 0;
   uint64_t in_flight_bytes = 0;
+  uint64_t busy_count = 0;
 };
 
 struct NoFDBBackgroundIOStats {
@@ -114,6 +115,7 @@ class NoFDBBackgroundIO {
                    NoFIOCompletionStatus* completion_status);
   Status Reap(NoFDBBackgroundIOHandle* handle, NoFIOResult* result);
   Status ReleaseIO(NoFDBBackgroundIOHandle* handle);
+  void SetCompactionSubmissionEnabled(bool enabled);
 
   NoFDBBackgroundIOStats SnapshotStats() const { return stats_; }
 
@@ -142,9 +144,11 @@ class NoFDBBackgroundIO {
   Status Submit(NoFDBBackgroundIOHandle* handle, NoFOpCode op_code,
                 uint64_t offset, uint32_t len, void* buffer,
                 NoFIOEngineSource source);
+  Status CheckSubmitBudget(NoFOpCode op_code, NoFIOEngineSource source);
   void RecordSubmit(NoFOpCode op_code, NoFIOEngineSource source, uint32_t len);
   void RecordComplete(NoFOpCode op_code, NoFIOEngineSource source,
                       uint32_t len, NoFIOResult result);
+  void RecordBusy(NoFOpCode op_code, NoFIOEngineSource source);
   void AssertOwnerThread() const;
 
   const uint8_t nofdb_node_id_;
@@ -159,6 +163,7 @@ class NoFDBBackgroundIO {
       dma_pools_;
   std::vector<uint32_t> free_handle_indices_;
   NoFDBBackgroundIOStats stats_;
+  bool compaction_submission_enabled_ = true;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

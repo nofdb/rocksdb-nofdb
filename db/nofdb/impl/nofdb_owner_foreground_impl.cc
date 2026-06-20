@@ -6,6 +6,7 @@
 
 #include "db/nofdb/background/nofdb_background_service.h"
 #include "db/nofdb/memtable/nofdb_memtable.h"
+#include "db/nofdb/utils/nofdb_diagnostics.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -293,9 +294,18 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
     return Status::InvalidArgument("invalid NoFDB owner seal state");
   }
   if (owner->sealed_epochs.full()) {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    NoFDBDiagnosticsRecordCounter("sealed_queue_full_count", 1);
+    NoFDBDiagnosticsRecordCounter("sealed_queue_max_depth",
+                                  owner->sealed_epochs.size());
+#endif
     return Status::Busy("NoFDB owner sealed MemTable queue is full");
   }
   if (!owner->wal_manager->WALAvailable()) {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    NoFDBDiagnosticsRecordCounter("foreground_wal_unavailable_for_seal_count",
+                                  1);
+#endif
     return Status::Busy("NoFDB owner WAL epoch is unavailable for seal");
   }
   if (owner->active.memtable == nullptr ||
@@ -310,18 +320,9 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
   std::unique_ptr<NoFDBForegroundEpoch> replacement_epoch(
       new NoFDBForegroundEpoch(replacement_mem, owner->next_mem_epoch_id));
 
-  NoFDBForegroundEpoch* old_epoch =
-      owner->active.published_epoch.load(std::memory_order_acquire);
-  if (old_epoch != nullptr) {
-    old_epoch->StopAccepting();
-  }
-
   NoFDBWAL* old_wal = owner->published_wal.load(std::memory_order_acquire);
   Status status = CaptureOwnerWALRefForMemEpoch(owner, old_wal);
   if (!status.ok()) {
-    if (old_epoch != nullptr) {
-      old_epoch->StartAccepting();
-    }
     replacement_mem->Unref();
     return status;
   }
@@ -330,11 +331,28 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
   status = owner->wal_manager->NewThreadWAL(
       old_wal, &replacement_wal, thread_id, owner->next_wal_epoch_id);
   if (!status.ok()) {
+    replacement_mem->Unref();
+    return status;
+  }
+
+  _lock_imm_and_version_ref->lock();
+  NoFDBForegroundEpoch* old_epoch =
+      owner->active.published_epoch.load(std::memory_order_acquire);
+  if (old_epoch != nullptr) {
+    old_epoch->StopAccepting();
+  }
+  if (owner->sealed_epochs.full()) {
     if (old_epoch != nullptr) {
       old_epoch->StartAccepting();
     }
+    _lock_imm_and_version_ref->unlock();
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    NoFDBDiagnosticsRecordCounter("sealed_queue_full_count", 1);
+    NoFDBDiagnosticsRecordCounter("sealed_queue_max_depth",
+                                  owner->sealed_epochs.size());
+#endif
     replacement_mem->Unref();
-    return status;
+    return Status::Busy("NoFDB owner sealed MemTable queue is full");
   }
 
   NoFDBSealedMemtableEpoch sealed;
@@ -347,6 +365,14 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
 
   status = owner->sealed_epochs.ProducerPush(std::move(sealed));
   if (!status.ok()) {
+    owner->active.epoch_owner = std::move(sealed.epoch_state);
+    owner->active.protected_wals = std::move(sealed.protected_wals);
+    sealed.memtable = nullptr;
+    sealed.mem_epoch_id = 0;
+    if (old_epoch != nullptr) {
+      old_epoch->StartAccepting();
+    }
+    _lock_imm_and_version_ref->unlock();
     bg_error_ = status;
     replacement_mem->Unref();
     return status;
@@ -362,6 +388,7 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
                                       std::memory_order_release);
   PublishOwnerForegroundWAL(owner, replacement_wal);
   owner->next_wal_epoch_id++;
+  _lock_imm_and_version_ref->unlock();
   if (background_service_ != nullptr) {
     background_service_->RequestL0Compaction();
   }

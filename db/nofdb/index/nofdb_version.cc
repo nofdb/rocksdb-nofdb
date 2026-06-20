@@ -1,6 +1,7 @@
 #include "db/nofdb/index/nofdb_version.h"
 
 #include "db/nofdb/index/nofdb_version_set.h"
+#include "db/nofdb/table/nofdb_index_compressed.h"
 #include "db/nofdb/table/nofdb_sstable.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_logger.h"
@@ -63,56 +64,43 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
   }
   plan->Clear();
 
-  EntryStatus entry_status = EntryStatus::notfound;
   const Comparator* ucmp = vset_->icmp_.user_comparator();
   Slice key = lkey.user_key();
   Slice internal_key = lkey.internal_key();
 
-  if (vset_->_index_cache != nullptr) {
-    NoFDBReadCandidate candidate;
-    candidate.kind = NoFDBReadCandidateKind::kGlobalIndex;
-    int judge =
-        vset_->_index_cache->LookupValueLocation(internal_key,
-                                                 &candidate.value_location);
-    if (judge == INDEX_CACHE_FIND_VALUE || judge == INDEX_CACHE_DELETED) {
-      if (IsSSTableLive(candidate.value_location.source_level,
-                        candidate.value_location.source_ss_number)) {
-        candidate.has_value_location = true;
-        plan->candidates.push_back(candidate);
-        return Status::OK();
-      }
-      vset_->_index_cache->InvalidateSource(
-          candidate.value_location.source_ss_number);
-    }
-  }
-
   auto add_table_candidate = [&](SSMetaData* meta,
                                  uint8_t level) -> Status {
-    bool cache_hit = false;
     NoFDBReadCandidate candidate;
     candidate.level = level;
     candidate.meta = meta;
+    candidate.kind = NoFDBReadCandidateKind::kSSTRuntimeIndex;
 
-    if (vset_->_sstable_index_cache != nullptr) {
-      candidate.kind = NoFDBReadCandidateKind::kSSTableIndexCache;
-      Status s = vset_->_sstable_index_cache->LookupIfPresent(
-          *meta, level, internal_key, &candidate.value_location,
-          &entry_status, &cache_hit);
-      if (!s.ok()) {
-        return s;
-      }
-      if (cache_hit) {
-        if (entry_status == EntryStatus::notfound) {
-          return Status::OK();
-        }
-        candidate.has_value_location = true;
-        plan->candidates.push_back(candidate);
-        return Status::OK();
-      }
+    if (meta == nullptr || meta->runtime_index == nullptr) {
+      return Status::Corruption("NoFDB live SST missing runtime index");
     }
 
-    candidate.kind = NoFDBReadCandidateKind::kTableCold;
-    candidate.has_value_location = false;
+    IndexValueMap location;
+    int judge = meta->runtime_index->LookupValueLocation(internal_key,
+                                                         &location);
+    if (judge == NOT_FOUND) {
+      return Status::OK();
+    }
+    if (judge == FIND_VALUE) {
+      candidate.value_location.entry_status = EntryStatus::found;
+      candidate.value_location.internal_key = location.str_key;
+      candidate.value_location.value_offset = location.offset_value;
+      candidate.value_location.value_length = location.value_length;
+      candidate.value_location.source_ss_number = meta->version_no;
+      candidate.value_location.source_level = level;
+    } else if (judge == DELETED) {
+      candidate.value_location.entry_status = EntryStatus::deleted;
+      candidate.value_location.internal_key = location.str_key;
+      candidate.value_location.source_ss_number = meta->version_no;
+      candidate.value_location.source_level = level;
+    } else {
+      return Status::Corruption("NoFDB runtime index lookup returned invalid state");
+    }
+    candidate.has_value_location = true;
     plan->candidates.push_back(candidate);
     return Status::OK();
   };

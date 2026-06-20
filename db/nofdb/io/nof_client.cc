@@ -4,6 +4,7 @@
 #include "db/nofdb/nofdb_config_default.h"
 
 #include <algorithm>
+#include <cerrno>
 
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
 #include "db/nofdb/utils/nofdb_diagnostics.h"
@@ -13,135 +14,7 @@ using ROCKSDB_NAMESPACE::NoFDBDiagnosticsRecordStageForRequest;
 #endif
 
 static void
-local_conn_disconnected_cb(struct spdk_nvme_qpair *qpair, void* arg);
-static void
 local_io_conn_disconnected_cb(struct spdk_nvme_qpair *qpair, void* arg);
-
-struct local_cb_ctx {
-  uint32_t num_running = 0;
-  int batch_ok = 0;
-};
-
-void local_cb_fn(struct local_cb_ctx *cb_ctx, NoFOpAck r){
-  cb_ctx->num_running--;
-  if(r != NoFOpAck::Succeeded) cb_ctx->batch_ok = -1;
-}
-
-class LocalConnManager {
-  NoFInitiator* initiator_;
-  std::vector<NoFConn*> nof_conn_vec_;
-  std::vector<spdk_nvme_qpair*> nof_qpair_vec_;
-  spdk_nvme_poll_group* poll_group_;
-  local_cb_ctx* cb_ctx_;
-
-public:
-  uint32_t current_queue_depth = 0;
-  LocalConnManager(NoFInitiator* initiator)
-    : initiator_(initiator)
-  {
-    for(node_id_t node_id: initiator_->get_node_ids()){
-      NoFConn* conn = initiator->get_conn(node_id);
-      if (node_id >= nof_conn_vec_.size()) {
-        nof_conn_vec_.resize(node_id+1, nullptr);
-      }
-      nof_conn_vec_[node_id] = conn;
-      if(!conn->is_connected()) {
-        initiator->connect(node_id); 
-      }
-    }
-    poll_group_ = spdk_nvme_poll_group_create(this, nullptr);
-    for(node_id_t node_id: initiator_->get_node_ids()) {
-      NoFConn* conn = nof_conn_vec_[node_id];
-      while(!conn->is_connected()){
-        // polling, util connnected
-      }
-      struct spdk_nvme_io_qpair_opts qpair_opts;
-      spdk_nvme_ctrlr_get_default_io_qpair_opts(conn->ctrlr_, &qpair_opts, sizeof(qpair_opts));
-      qpair_opts.create_only = true;
-      qpair_opts.async_mode = true;
-      qpair_opts.io_queue_size = ROCKSDB_NAMESPACE::NoFDBConfig::nof_nvme_io_queue_size;
-      qpair_opts.io_queue_requests = ROCKSDB_NAMESPACE::NoFDBConfig::nof_nvme_io_queue_requests;
-      // create qp
-      spdk_nvme_qpair* qpair = spdk_nvme_ctrlr_alloc_io_qpair(conn->ctrlr_, &qpair_opts, sizeof(qpair_opts));
-      assert(qpair != NULL);
-      if (node_id >= nof_qpair_vec_.size()) {
-        nof_qpair_vec_.resize(node_id+1, nullptr);
-      }
-      int rc = 0;
-      // add to poll_group
-      rc = spdk_nvme_poll_group_add(poll_group_, qpair);
-      if (0 != rc) {
-        std::cerr << "failed to add qpair to group, node " << static_cast<unsigned int>(conn->node_id_) << ", rc " << rc  << std::endl;
-        spdk_nvme_ctrlr_free_io_qpair(qpair);
-        exit(-1);
-      }
-      // connect qpair
-      rc = spdk_nvme_ctrlr_connect_io_qpair(conn->ctrlr_, qpair); 
-      if (0 != rc) {
-        std::cerr << "failed to connect qpair, node " << static_cast<unsigned int>(conn->node_id_) << ", rc" << rc << std::endl;
-        spdk_nvme_ctrlr_free_io_qpair(qpair);
-        exit(-1);
-      }
-      nof_qpair_vec_[node_id] = qpair;
-    }
-    cb_ctx_ = new local_cb_ctx; // Local Conn Manager 有一个局部唯一的 cb_ctx; 每次轮询完成 reset; 记录当前轮的剩余数量, 是否存在异常 io
-  }
-
-  local_cb_ctx* GetCtx(){ return this->cb_ctx_; }
-
-  int submit(std::vector<NoFSubOp*>& submit_subops){
-    // batch submit
-    for(NoFSubOp* subop: submit_subops) {
-      initiator_->submit_subop_on_qpair(subop, nof_qpair_vec_[subop->node_id_]);
-    }
-    return 0;
-  }
-
-  int poll_completion(){
-    // poll_completion
-    while(cb_ctx_->num_running) {
-      // poll completion, if error, call resubmit: subop->nofcli->local_conn_manager->resubmit
-      int64_t rc = spdk_nvme_poll_group_process_completions(poll_group_, 0, local_conn_disconnected_cb);
-      if (rc < 0) {
-        std::cerr << "NoFClient Local Conn poll completion error: " << rc << std::endl;
-      }
-    }
-    int rc = cb_ctx_->batch_ok;
-    cb_ctx_->batch_ok = 0; // reset 'ok' signal
-    return rc;
-  }
-
-  void resubmit(NoFSubOp* subop, bool qp_failed) {
-    if(qp_failed) { // reconnect
-      for(node_id_t node_id: initiator_->get_node_ids()) {
-        NoFConn* conn = nof_conn_vec_[node_id];
-        while(!conn->is_connected()){
-          // polling, util connnected
-        }
-        int rc = spdk_nvme_poll_group_add(poll_group_, nof_qpair_vec_[node_id]); // add to poll_group
-        if (0 != rc) {
-          std::cerr << "LocalConnManager: failed to add qpair to group, node " << static_cast<unsigned int>(conn->node_id_) << ", rc " << rc  << std::endl;
-        }
-        // connect qpair
-        rc = spdk_nvme_ctrlr_reconnect_io_qpair(nof_qpair_vec_[node_id]); 
-        if (0 != rc) {
-          std::cerr << "LocalConnManager: failed to reconnect qpair, node " << static_cast<unsigned int>(conn->node_id_) << ", rc" << rc << std::endl;
-        }
-      }
-    }
-    initiator_->submit_subop_on_qpair(subop, nof_qpair_vec_[subop->node_id_]);
-  }
-
-  ~LocalConnManager() {
-    for (auto qpair: nof_qpair_vec_){
-      if (qpair) {
-        spdk_nvme_ctrlr_free_io_qpair(qpair);
-      }
-    }
-    spdk_nvme_poll_group_destroy(poll_group_);
-    delete cb_ctx_;
-  }
-};
 
 void NoFSubmitCheckOp::Reset(NoFOpCode op_code, uint64_t offset, uint32_t len,
                              void* buffer, NoFIOEngineSource source) {
@@ -161,6 +34,7 @@ void NoFSubmitCheckOp::Reset(NoFOpCode op_code, uint64_t offset, uint32_t len,
   failed_nodes_ = 0;
   is_canceled_ = false;
   completed_ = false;
+  timeout_reported_ = false;
   ack_ = NoFOpAck::Failed;
 }
 
@@ -175,6 +49,9 @@ void NoFSubmitCheckOp::ResetSubOps(NoFClient* nof_client,
 }
 
 void NoFSubmitCheckOp::finish(NoFOpAck r) {
+  if (completed_) {
+    return;
+  }
   NoFIOEngineRecordCompletion(io_source_, op_code_, len_, r);
   ack_ = r;
   completed_ = true;
@@ -199,6 +76,60 @@ NoFIOCompletionStatus NoFSubmitCheckOp::completion_status() const {
     default:
       return NoFIOCompletionStatus::Failed;
   }
+}
+
+bool NoFSubmitCheckOp::FailIfTimedOut(double timeout_seconds) {
+  if (completed_ || timeout_seconds <= 0) {
+    return false;
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - create_time_;
+  const double elapsed_s = std::chrono::duration<double>(elapsed).count();
+  if (elapsed_s < timeout_seconds) {
+    return false;
+  }
+  if (!timeout_reported_) {
+    std::cerr << "NoF local I/O op timed out after " << elapsed_s
+              << "s, op=" << (op_code_ == NoFOpCode::Read ? "read" : "write")
+              << ", source=" << NoFIOEngineSourceName(io_source_)
+              << ", offset=" << offset_ << ", len=" << len_
+              << ", subops=" << subop_num_ << std::endl;
+    for (unsigned i = 0; i < subop_num_; ++i) {
+      const NoFSubOp& subop = subops_[i];
+      std::cerr << "  subop[" << i << "] node="
+                << static_cast<unsigned int>(subop.node_id_)
+                << " finished=" << (subop.is_finished() ? 1 : 0)
+                << " ret=" << to_string(subop.ret_code_) << std::endl;
+    }
+    timeout_reported_ = true;
+  }
+  for (unsigned i = 0; i < subop_num_; ++i) {
+    NoFSubOp& subop = subops_[i];
+    if (!subop.is_finished()) {
+      subop.finish(NoFSubOpRetCode::Timeout);
+    }
+  }
+  finish(NoFOpAck::Failed);
+  return true;
+}
+
+bool NoFSubmitCheckOp::CopyReplicaLatencyBreakdown(
+    NoFReplicaLatencyBreakdown* out) const {
+  if (out == nullptr) {
+    return false;
+  }
+  out->Reset();
+  const uint32_t count =
+      subop_num_ < NOF_SUB_NUM ? subop_num_ : NOF_SUB_NUM;
+  out->replica_count = count;
+  for (uint32_t i = 0; i < count; ++i) {
+    const NoFSubOp& subop = subops_[i];
+    out->replicas[i].node_id = subop.node_id_;
+    out->replicas[i].submitted = subop.latency_submitted_;
+    out->replicas[i].completed = subop.latency_completed_;
+    out->replicas[i].submit_ns = subop.latency_submit_ns_;
+    out->replicas[i].complete_ns = subop.latency_complete_ns_;
+  }
+  return count > 0;
 }
 
 class NoFLocalIOEngine {
@@ -227,7 +158,15 @@ public:
       outstanding_ops_.reserve(max_outstanding);
     }
 
-    for (node_id_t node_id : initiator_->get_node_ids()) {
+    const nof_id_vec& node_ids = initiator_->get_node_ids();
+    if (node_ids.empty()) {
+      std::cerr << "NoF local I/O engine has no connected replica nodes"
+                << std::endl;
+      cleanup();
+      return -1;
+    }
+
+    for (node_id_t node_id : node_ids) {
       NoFConn* conn = initiator_->get_conn(node_id);
       if (conn == nullptr || !conn->is_connected() || conn->ctrlr_ == nullptr) {
         std::cerr << "NoF local I/O engine target is not connected, node "
@@ -282,6 +221,7 @@ public:
         cleanup();
         return -1;
       }
+
       nof_qpair_vec_[node_id] = qpair;
     }
 
@@ -303,10 +243,16 @@ public:
       return -1;
     }
 
+    const uint64_t subop_num = op->get_subop_num();
+    if (subop_num == 0) {
+      std::cerr << "NoF local I/O submit has no replica subops" << std::endl;
+      op->finish(NoFOpAck::Failed);
+      return -1;
+    }
+
     outstanding_ops_.emplace_back(op, owned_by_engine);
     NoFIOEngineRecordSubmit(op->get_io_source(), op->get_op_code(),
                             op->get_len());
-    const uint64_t subop_num = op->get_subop_num();
     int rc = 0;
     for (unsigned i = 0; i < subop_num; ++i) {
       NoFSubOp* subop = op->get_subop(i);
@@ -329,34 +275,29 @@ public:
     if (!prepared_) {
       return 0;
     }
+    initiator_->poll_ctrlr();
+    if (disconnected_) {
+      drain_failure_once(0);
+      return 0;
+    }
     int64_t rc = spdk_nvme_poll_group_process_completions(
         poll_group_, max_completions, local_io_conn_disconnected_cb);
     if (rc < 0 || disconnected_) {
-      std::cerr << "NoF local I/O engine poll completion failed, rc " << rc
-                << std::endl;
-      fail_all_unfinished();
+      drain_failure_once(rc);
       return 0;
     }
     return static_cast<uint32_t>(rc);
   }
 
-  NoFIOCompletionStatus check(const NoFIOHandle& handle) const {
+  NoFIOCompletionStatus check(const NoFIOHandle& handle) {
     auto op = reinterpret_cast<NoFSubmitCheckOp*>(handle.impl);
     if (op == nullptr) {
       return NoFIOCompletionStatus::Invalid;
     }
+    const double timeout_seconds =
+        op->get_op_code() == NoFOpCode::Read ? 5.0 : 30.0;
+    op->FailIfTimedOut(timeout_seconds);
     return op->completion_status();
-  }
-
-  NoFOpAck wait(NoFIOHandle* handle) {
-    auto op = reinterpret_cast<NoFSubmitCheckOp*>(handle ? handle->impl : nullptr);
-    if (op == nullptr) {
-      return NoFOpAck::Failed;
-    }
-    while (!op->completed()) {
-      poll(0);
-    }
-    return op->ack();
   }
 
   void reap(NoFIOHandle* handle, bool delete_op) {
@@ -376,7 +317,13 @@ public:
     handle->impl = nullptr;
   }
 
-  void mark_disconnected() { disconnected_ = true; }
+  bool mark_disconnected() {
+    if (disconnected_) {
+      return false;
+    }
+    disconnected_ = true;
+    return true;
+  }
 
   int finish_epoch() {
     if (!prepared_) {
@@ -396,6 +343,17 @@ public:
   ~NoFLocalIOEngine() { cleanup(); }
 
 private:
+  void drain_failure_once(int64_t rc) {
+    if (failure_drained_) {
+      return;
+    }
+    std::cerr << "NoF local I/O engine poll completion failed, rc " << rc
+              << std::endl;
+    disconnected_ = true;
+    fail_all_unfinished();
+    failure_drained_ = true;
+  }
+
   void fail_unfinished(NoFOpBase* op) {
     const uint64_t subop_num = op->get_subop_num();
     for (unsigned i = 0; i < subop_num; ++i) {
@@ -416,7 +374,10 @@ private:
   }
 
   void cleanup() {
-    fail_all_unfinished();
+    if (!failure_drained_) {
+      fail_all_unfinished();
+      failure_drained_ = true;
+    }
     for (auto& item : outstanding_ops_) {
       if (item.second) {
         delete item.first;
@@ -428,6 +389,7 @@ private:
         if (poll_group_ != nullptr) {
           spdk_nvme_poll_group_remove(poll_group_, qpair);
         }
+        spdk_nvme_ctrlr_disconnect_io_qpair(qpair);
         spdk_nvme_ctrlr_free_io_qpair(qpair);
       }
     }
@@ -437,6 +399,8 @@ private:
       spdk_nvme_poll_group_destroy(poll_group_);
       poll_group_ = nullptr;
     }
+    disconnected_ = false;
+    failure_drained_ = false;
     prepared_ = false;
   }
 
@@ -447,45 +411,27 @@ private:
   spdk_nvme_poll_group* poll_group_ = nullptr;
   bool prepared_ = false;
   bool disconnected_ = false;
+  bool failure_drained_ = false;
 };
-
-static LocalConnManager* get_local_conn_mananger(NoFInitiator* initiator){
-  thread_local LocalConnManager local_conn_manager(initiator);
-  return &local_conn_manager;
-}
 
 static NoFLocalIOEngine* get_local_io_engine(NoFInitiator* initiator){
   thread_local NoFLocalIOEngine local_io_engine(initiator);
   return &local_io_engine;
 }
 
-void local_conn_disconnected_cb(struct spdk_nvme_qpair *qpair, void* arg)
-{
-  (void)qpair;
-  (void)arg;
-  std::cerr << "NoFClient Local Conn poll completion error: disconnected" <<  std::endl;
-}
-
 void local_io_conn_disconnected_cb(struct spdk_nvme_qpair *qpair, void* arg)
 {
   (void)qpair;
   auto local_io_engine = reinterpret_cast<NoFLocalIOEngine*>(arg);
-  std::cerr << "NoFClient local I/O poll completion error: disconnected"
-            << std::endl;
-  local_io_engine->mark_disconnected();
+  if (local_io_engine->mark_disconnected()) {
+    std::cerr << "NoFClient local I/O poll completion error: disconnected"
+              << std::endl;
+  }
 }
 
 NoFClient::NoFClient(node_id_t whoami, bool is_flush_compaction) : whoami_(whoami), is_flush_compaction_(is_flush_compaction)
 { 
   initiator_ = NoFInitiator::get_instance(); 
-  node_ids_ = initiator_->get_node_ids();  
-}
-
-void NoFClient::send_subops_to_initiator(NoFOpBase* nof_op) {
-  uint64_t subop_num = nof_op->get_subop_num(); //极端情况下，nofop_num会先一步完成并由回调函数调用finish释放，导致最后一次for循环引用空指针，因此这里将subop_num提前赋值给变量
-  for(unsigned i = 0; i < subop_num; ++i) {
-    initiator_->enqueue_subop_to_background(nof_op->get_subop(i));
-  }
 }
 
 int NoFClient::prepare_local_io(uint32_t max_outstanding){
@@ -519,8 +465,15 @@ int NoFClient::submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
     return -1;
   }
 
+  const nof_id_vec& node_ids = initiator_->get_node_ids();
+  if (node_ids.empty()) {
+    std::cerr << "NoFClient::submit_prepared_local_replicated_write has no "
+              << "connected replica nodes" << std::endl;
+    return -1;
+  }
+
   op->Reset(NoFOpCode::Write, offset, len, buffer, source);
-  op->ResetSubOps(this, node_ids_);
+  op->ResetSubOps(this, node_ids);
   handle->impl = op;
   int rc = local_engine->submit(op, false);
   if (rc != 0) {
@@ -573,30 +526,20 @@ NoFIOCompletionStatus NoFClient::check_local_completion(
   return local_engine->check(handle);
 }
 
-NoFIOResult NoFClient::wait_local_completion(NoFIOHandle* handle){
-  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
-  return local_engine->wait(handle);
-}
-
 void NoFClient::reap_prepared_local_io(NoFIOHandle* handle){
   NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
   local_engine->reap(handle, false);
 }
 
 void NoFClient::resubmit(NoFSubOp* subop, bool qp_failed){
+  (void)qp_failed;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
-  NoFDBDiagnosticsRecordCounter("replica_resubmit_count");
+  NoFDBDiagnosticsRecordCounter("replica_resubmit_rejected_count");
 #endif
-  if(subop->is_local) {
-    LocalConnManager* local_conn_manager = get_local_conn_mananger(initiator_);
-    local_conn_manager->resubmit(subop, qp_failed);
-  } else {
-    initiator_->enqueue_subop_to_background(subop);
+  if (subop != nullptr) {
+    subop->retry_policy_ = NoFSubOpRetryPolicy::NoRetry;
+    subop->cb(NoFSubOpRetCode::InternalError);
   }
-}
-
-void NoFClient::send_subop_to_initiator(NoFSubOp* subop) {
-  initiator_->enqueue_subop_to_background(subop);
 }
 
 void NoFClient::connect(node_id_t node_id, bool qp_failed) { 

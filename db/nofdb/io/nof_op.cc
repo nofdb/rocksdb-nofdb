@@ -4,17 +4,32 @@
 
 void NoFSubOp::cb(NoFSubOpRetCode r) 
 {
+  if (finished_) {
+    return;
+  }
+  MarkLatencyCompleted();
+  if (nofcli_ == nullptr || nof_op_ == nullptr) {
+    ret_code_ = r;
+    finished_ = true;
+    return;
+  }
   ret_code_ = r;
   nofcli_->nof_subop_cb(this, ret_code_);
 }
 
 void NoFSubOp::finish(NoFSubOpRetCode r)
 {
+  if (finished_ || nof_op_ == nullptr) {
+    return;
+  }
+  MarkLatencyCompleted();
   bool qp_failed = false;
+  bool terminal = false;
   switch(r) {
     case NoFSubOpRetCode::Succeeded:
       nof_op_->add_succeeded_nodes();
       finished_ = true;
+      terminal = true;
       break;
     case NoFSubOpRetCode::QPairFailed:
     case NoFSubOpRetCode::ConnMiss:
@@ -22,6 +37,7 @@ void NoFSubOp::finish(NoFSubOpRetCode r)
       if (retry_policy_ == NoFSubOpRetryPolicy::NoRetry) {
         nof_op_->add_failed_nodes();
         finished_ = true;
+        terminal = true;
         break;
       }
       qp_failed = true;
@@ -33,6 +49,7 @@ void NoFSubOp::finish(NoFSubOpRetCode r)
       if (retry_policy_ == NoFSubOpRetryPolicy::NoRetry) {
         nof_op_->add_failed_nodes();
         finished_ = true;
+        terminal = true;
         break;
       }
       nofcli_->resubmit(this, qp_failed); // resubmit;
@@ -47,12 +64,34 @@ void NoFSubOp::finish(NoFSubOpRetCode r)
     case NoFSubOpRetCode::IOError:
       nof_op_->add_failed_nodes();
       finished_ = true;
+      terminal = true;
       break;
     default:
       assert(0 == "unsupported ret code");
       break;
   }
+  if (terminal) {
+    nof_op_ = nullptr;
+    nofcli_ = nullptr;
+  }
   return ;
+}
+
+void NoFSubOp::MarkLatencySubmitted()
+{
+  latency_submitted_ = true;
+  latency_completed_ = false;
+  latency_submit_ns_ = NoFMonotonicNowNs();
+  latency_complete_ns_ = 0;
+}
+
+void NoFSubOp::MarkLatencyCompleted()
+{
+  if (latency_completed_) {
+    return;
+  }
+  latency_completed_ = true;
+  latency_complete_ns_ = NoFMonotonicNowNs();
 }
 
 //------------------------------------------LOG_COMPLETTION-----------------------------------------------------------------

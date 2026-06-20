@@ -17,12 +17,16 @@ public:
   bool is_local = false;
   NoFSubOpRetryPolicy retry_policy_ = NoFSubOpRetryPolicy::AsyncRetry;
   bool finished_ = false;
+  bool latency_submitted_ = false;
+  bool latency_completed_ = false;
+  uint64_t latency_submit_ns_ = 0;
+  uint64_t latency_complete_ns_ = 0;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   std::chrono::steady_clock::time_point submit_time_;
   uint64_t submit_count_ = 0;
 #endif
 
-  NoFSubOpRetCode ret_code_;
+  NoFSubOpRetCode ret_code_ = NoFSubOpRetCode::UnknownError;
   NoFSubOp(NoFClient* nofcli, node_id_t node_id, NoFOpBase* nof_op,
            bool is_local=false,
            NoFSubOpRetryPolicy retry_policy=NoFSubOpRetryPolicy::AsyncRetry)
@@ -34,6 +38,8 @@ public:
 
   void cb(NoFSubOpRetCode r);
   void finish(NoFSubOpRetCode r);
+  void MarkLatencySubmitted();
+  void MarkLatencyCompleted();
   bool is_finished() const { return finished_; }
 };
 

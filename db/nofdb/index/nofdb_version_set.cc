@@ -1,7 +1,9 @@
 #include "db/nofdb/index/nofdb_version_set.h"
 
-#include <memory>
+#include <algorithm>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -9,13 +11,18 @@
 #include "db/nofdb/index/nofdb_compaction.h"
 #include "db/nofdb/index/nofdb_version.h"
 #include "db/nofdb/index/nofdb_version_edit.h"
+#include "db/nofdb/io/nof_initiator.h"
+#include "db/nofdb/io/nof_recovery_io.h"
 #include "db/nofdb/meta/nofdb_metadata_codec.h"
-#include "db/nofdb/table/nofdb_sstable.h"
 #include "db/nofdb/nofdb_config_default.h"
+#include "db/nofdb/table/nofdb_index_compressed.h"
+#include "db/nofdb/table/nofdb_sstable.h"
+#include "db/nofdb/table/nofdb_sstable_format.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "port/port.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "spdk/env.h"
 
 namespace ROCKSDB_NAMESPACE {
 void NoFDBVersionSetAsyncCommitContext::Reset() {
@@ -256,9 +263,7 @@ Status DecodeOwnerWALStatePayload(const Slice& payload,
 NoFDBVersionSet::NoFDBVersionSet(const InternalKeyComparator& icmp,
                                  NoFDBSSTableManager* sst_mgr,
                                  NoFDBManifest* manifest,
-                                 const uint64_t lba_size, 
-                                 NoFDBSSTableIndexCache* sstable_index_cache,
-                                 NoFDBIndexCache* index_cache)
+                                 const uint64_t lba_size)
     : dummy_versions_(this),
       current_(nullptr),
       icmp_(icmp),
@@ -269,8 +274,6 @@ NoFDBVersionSet::NoFDBVersionSet(const InternalKeyComparator& icmp,
       ss_number_(0),
       ss_number_l0_(0),
       logged_(false),
-      _sstable_index_cache(sstable_index_cache),
-      _index_cache(index_cache),
       recovered_wal_state_(),
       compact_pointer_(){
   AppendVersion(new NoFDBVersion(this));
@@ -1157,28 +1160,110 @@ NoFDBCompaction* NoFDBVersionSet::PickCompaction(uint8_t level, const std::array
 }
 
 Status NoFDBVersionSet::RemoveObsoleteZones(NoFDBVersionEdit* edit) {
-  Status s = Status::OK();
-  for (const auto& deleted : edit->deleted_ss_) {
-    s = RemoveIndexCacheBySSNumber(deleted.second);
-    if (!s.ok()) {
-      return s;
-    }
-  }
-  return s;
+  (void)edit;
+  return Status::OK();
 }
 
 Status NoFDBVersionSet::RemoveObsoleteZonesBySSNumber(const uint64_t ss_number){
-  return RemoveIndexCacheBySSNumber(ss_number);
+  (void)ss_number;
+  return Status::OK();
 }
 
-Status NoFDBVersionSet::RemoveIndexCacheBySSNumber(const uint64_t ss_number){
-  if (_sstable_index_cache != nullptr) {
-    _sstable_index_cache->Evict(ss_number);
+Status NoFDBVersionSet::BuildRuntimeIndexForMeta(SSMetaData* meta,
+                                                 NoFDBRecoveryIO* reader) {
+  if (meta == nullptr || reader == nullptr) {
+    return Status::InvalidArgument("NoFDB runtime index rebuild input null");
   }
-  if (_index_cache != nullptr) {
-    _index_cache->InvalidateSource(ss_number);
+  if (meta->runtime_index != nullptr) {
+    return Status::OK();
   }
+  if (lba_size_ == 0 || meta->LBAInfo.lba_offset_ == 0) {
+    return Status::Corruption("NoFDB runtime index rebuild invalid SST size");
+  }
+  if (meta->LBAInfo.lba_offset_ >
+      std::numeric_limits<uint64_t>::max() / lba_size_) {
+    return Status::InvalidArgument("NoFDB runtime index rebuild size overflow");
+  }
+  if (meta->LBAInfo.lba_start_ >
+      std::numeric_limits<uint64_t>::max() / lba_size_) {
+    return Status::InvalidArgument(
+        "NoFDB runtime index rebuild offset overflow");
+  }
+
+  const uint64_t table_bytes = meta->LBAInfo.lba_offset_ * lba_size_;
+  const uint64_t table_offset = meta->LBAInfo.lba_start_ * lba_size_;
+  void* buffer = spdk_dma_zmalloc(table_bytes, lba_size_, nullptr);
+  if (buffer == nullptr) {
+    return Status::IOError("NoFDB runtime index rebuild DMA allocation failed");
+  }
+
+  ::NoFClient* nof_client = reader->nof_client();
+  uint32_t max_read = 0;
+  if (nof_client != nullptr && nof_client->get_nof_initiator() != nullptr) {
+    max_read = nof_client->get_nof_initiator()->max_xfer_size();
+  }
+  if (max_read == 0 || max_read > table_bytes) {
+    max_read = static_cast<uint32_t>(
+        std::min<uint64_t>(table_bytes,
+                           std::numeric_limits<uint32_t>::max()));
+  }
+  max_read = static_cast<uint32_t>((max_read / lba_size_) * lba_size_);
+  if (max_read == 0) {
+    spdk_dma_free(buffer);
+    return Status::InvalidArgument("NoFDB runtime index rebuild chunk invalid");
+  }
+
+  char* out = static_cast<char*>(buffer);
+  uint64_t copied = 0;
+  Status status = Status::OK();
+  while (copied < table_bytes) {
+    const uint64_t remaining = table_bytes - copied;
+    const uint32_t chunk =
+        static_cast<uint32_t>(std::min<uint64_t>(remaining, max_read));
+    status = reader->ReadRange(table_offset + copied, out + copied, chunk,
+                               NoFIOEngineSource::Other);
+    if (!status.ok()) {
+      spdk_dma_free(buffer);
+      return status;
+    }
+    copied += chunk;
+  }
+
+  NoFDBSSTableView view;
+  status = NoFDBSSTableFormat::Decode(
+      static_cast<char*>(buffer), table_bytes, &view,
+      NoFDBSSTableBufferOwner::kSpdkDma);
+  if (!status.ok()) {
+    NoFDBSSTableFormat::ReleaseOwnedBuffer(&view);
+    return status;
+  }
+  std::shared_ptr<SSTableIndexCompressed> index(new SSTableIndexCompressed(
+      icmp_.user_comparator(), view, table_offset, lba_size_));
+  if (!index->ok()) {
+    return Status::Corruption("NoFDB runtime index rebuild failed");
+  }
+  meta->runtime_index = index;
   return Status::OK();
+}
+
+Status NoFDBVersionSet::RebuildRuntimeIndexes(::NoFClient* nof_client) {
+  if (nof_client == nullptr) {
+    return Status::InvalidArgument("NoFDB runtime index rebuild client null");
+  }
+  NoFDBRecoveryIO reader(nof_client);
+  Status status = reader.Prepare(1);
+  if (!status.ok()) {
+    return status;
+  }
+  for (uint8_t level = 0; level < NoFDBConfig::level_count; ++level) {
+    for (SSMetaData* meta : current_->ss_[level]) {
+      status = BuildRuntimeIndexForMeta(meta, &reader);
+      if (!status.ok()) {
+        return status;
+      }
+    }
+  }
+  return reader.Finish();
 }
 
 Status NoFDBVersionSet::Recover() {
@@ -1205,7 +1290,7 @@ Status NoFDBVersionSet::InitializeFreshMetadata(
     return s;
   }
   metadata_delta_count_since_checkpoint_ = 0;
-  return manifest_->WriteInitialCheckpointSync(Slice(checkpoint_record));
+  return manifest_->WriteInitialCheckpointForFreshOpen(Slice(checkpoint_record));
 }
 
 Status NoFDBVersionSet::RecoverReadOnly(

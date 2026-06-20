@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <limits>
 
 #include "db/nofdb/background/nofdb_background_io.h"
@@ -13,11 +14,10 @@
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/nofdb_impl.h"
 #include "db/nofdb/space/nofdb_sstable_allocator.h"
-#include "db/nofdb/table/nofdb_index_cache.h"
 #include "db/nofdb/table/nofdb_index_compressed.h"
-#include "db/nofdb/table/nofdb_sstable_index_cache.h"
 #include "db/nofdb/table/nofdb_sstable_format.h"
 #include "db/nofdb/table/nofdb_sstable_manager.h"
+#include "db/nofdb/utils/nofdb_diagnostics.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "rocksdb/slice.h"
 #include "table/internal_iterator.h"
@@ -26,18 +26,32 @@ namespace ROCKSDB_NAMESPACE {
 
 namespace {
 
+constexpr uint32_t kFlushReadyQueueLimit = 2;
+constexpr uint32_t kFlushMaxAdmittedEpochs =
+    NoFDBConfig::foreground_max_immutable_memtable_epochs;
+
 uint32_t ClampSSTableWriteBytes(uint64_t bytes) {
   return bytes > std::numeric_limits<uint32_t>::max()
              ? std::numeric_limits<uint32_t>::max()
              : static_cast<uint32_t>(bytes);
 }
 
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+uint64_t NoFDBFlushNowMicros() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+void RecordFlushTiming(const char* counter, uint64_t value) {
+  NoFDBDiagnosticsRecordCounter(counter, value);
+}
+#endif
+
 }  // namespace
 
-NoFDBFlushEpochTask::NoFDBFlushEpochTask() {
-  committed_metas_.reserve(8);
-  pending_cache_installs_.reserve(8);
-}
+NoFDBFlushEpochTask::NoFDBFlushEpochTask() = default;
 
 NoFDBFlushEpochTask::~NoFDBFlushEpochTask() { Reset(); }
 
@@ -55,11 +69,6 @@ bool NoFDBFlushEpochTask::owns_owner(uint32_t owner_id) const {
 uint32_t NoFDBFlushEpochTask::owner_id() const {
   return owner_ == nullptr ? std::numeric_limits<uint32_t>::max()
                            : owner_->owner_id;
-}
-
-bool NoFDBFlushEpochTask::needs_l0_space_compaction() const {
-  return active() &&
-         (state_ == State::kWaitingL0Space || compaction_requested_for_space_);
 }
 
 bool NoFDBFlushEpochTask::TryStart(uint32_t owner_id, NoFDBBackgroundIO* io) {
@@ -92,41 +101,18 @@ bool NoFDBFlushEpochTask::TryStart(uint32_t owner_id, NoFDBBackgroundIO* io) {
 Status NoFDBFlushEpochTask::StartForOwner(
     NoFDBForegroundOwnerState* owner) {
   assert(owner != nullptr);
-  NoFDBBackgroundTask* task = nullptr;
-  Status s = service_->AllocateTask(NoFDBBackgroundTaskKind::kFlushEpoch,
-                                    NoFDBBackgroundTaskPriority::kNormal,
-                                    &task);
+  owner_ = owner;
+  status_ = Status::OK();
+  state_ = State::kActive;
+  last_sst_complete_time_us_ = 0;
+
+  Status s = AdmitEpochs();
   if (!s.ok()) {
     return s;
   }
-
-  NoFDBSealedMemtableEpoch* sealed = owner->sealed_epochs.ConsumerFront();
-  if (sealed == nullptr || sealed->memtable == nullptr) {
-    service_->CompleteTask(task, Status::OK());
+  if (epochs_.empty()) {
     return Status::Busy("NoFDB owner has no sealed MemTable epoch");
   }
-
-  task->assigned_worker = worker_id_;
-  task->owner_id = owner->owner_id;
-  task->epoch_id = sealed->mem_epoch_id;
-  task->state = NoFDBBackgroundTaskState::kRunning;
-
-  owner_ = owner;
-  sealed_ = sealed;
-  control_task_ = task;
-  status_ = Status::OK();
-  state_ = State::kQueued;
-  committed_metas_.clear();
-  for (NoFDBPendingCacheInstall& pending : pending_cache_installs_) {
-    delete pending.index;
-    pending.index = nullptr;
-  }
-  pending_cache_installs_.clear();
-  edit_.Clear();
-  l0_version_no_ = 0;
-  l0_version_assigned_ = false;
-  iterator_exhausted_ = false;
-  compaction_requested_for_space_ = false;
   return Status::OK();
 }
 
@@ -138,233 +124,336 @@ bool NoFDBFlushEpochTask::Advance(NoFDBBackgroundIO* io) {
 }
 
 bool NoFDBFlushEpochTask::AdvanceActive(NoFDBBackgroundIO* io) {
-  const bool needs_sealed_epoch =
-      state_ != State::kEnqueueWALReclaim &&
-      state_ != State::kWaitingWALReclaim &&
-      state_ != State::kDone &&
-      state_ != State::kFailed;
+  if (state_ == State::kIdle || state_ == State::kFailed) {
+    return false;
+  }
   if (io == nullptr || service_ == nullptr || db_ == nullptr ||
-      control_task_ == nullptr || owner_ == nullptr ||
-      (needs_sealed_epoch && sealed_ == nullptr)) {
+      owner_ == nullptr) {
     Fail(Status::InvalidArgument("invalid NoFDB flush task state"));
     return true;
   }
+  io_owner_ = io;
 
-  switch (state_) {
-    case State::kIdle:
-    case State::kDone:
-    case State::kFailed:
-      return false;
-
-    case State::kQueued:
-      state_ = State::kWaitingForegroundDrain;
-      return true;
-
-    case State::kWaitingForegroundDrain:
-      if (sealed_->epoch_state != nullptr &&
-          sealed_->epoch_state->in_flight() != 0) {
-        return false;
-      }
-      state_ = State::kWaitingL0Space;
-      return true;
-
-    case State::kWaitingL0Space:
-      if (!HasL0Space()) {
-        RequestL0Compaction();
-        return false;
-      }
-      state_ = State::kBuildingSSTable;
-      return true;
-
-    case State::kBuildingSSTable: {
-      Status s = BuildAndMaybeSubmit(io);
-      if (!s.ok()) {
-        if (s.IsBusy()) {
-          return false;
-        }
-        ReleaseActiveIO(io);
-        Fail(s);
-      }
-      return true;
-    }
-
-    case State::kSubmittingSSTableIO:
-      state_ = State::kWaitingSSTableIO;
-      return true;
-
-    case State::kWaitingSSTableIO: {
-      Status s = CompleteActiveSSTableIO(io);
-      if (s.IsBusy()) {
-        return false;
-      }
-      if (!s.ok()) {
-        ReleaseActiveIO(io);
-        Fail(s);
-      }
-      return true;
-    }
-
-    case State::kReadyToCommit: {
-      Status s = SubmitMetadataCommit();
-      if (!s.ok()) {
-        if (s.IsBusy()) {
-          return false;
-        }
-        Fail(s);
-      }
-      return true;
-    }
-
-    case State::kCommitting:
-      if (control_task_->state == NoFDBBackgroundTaskState::kDone) {
-        state_ = State::kCommitted;
-        return true;
-      }
-      if (control_task_->state == NoFDBBackgroundTaskState::kFailed) {
-        Fail(control_task_->status);
-        return true;
-      }
-      return false;
-
-    case State::kCommitted: {
-      Status s = FinishCommittedEpoch();
-      if (!s.ok()) {
-        Fail(s);
-      }
-      return true;
-    }
-
-    case State::kEnqueueWALReclaim: {
-      Status s = reclaim_task_.Start(db_, owner_, control_task_->epoch_id);
-      if (s.IsBusy()) {
-        return false;
-      }
-      if (!s.ok()) {
-        Fail(s);
-        return true;
-      }
-      state_ = State::kWaitingWALReclaim;
-      return true;
-    }
-
-    case State::kWaitingWALReclaim:
-      if (reclaim_task_.Advance(io) || reclaim_task_.done()) {
-        if (!reclaim_task_.status().ok()) {
-          Fail(reclaim_task_.status());
-          return true;
-        }
-        if (!reclaim_task_.done()) {
-          return true;
-        }
-        reclaim_task_.Reset();
-        status_ = Status::OK();
-        state_ = State::kDone;
-        CompleteControlTask(Status::OK());
-        ResetWorkingState();
-        state_ = State::kIdle;
-        return true;
-      }
-      return false;
+  bool progress = false;
+  Status s = AdmitEpochs();
+  if (!s.ok() && !s.IsBusy()) {
+    Fail(s);
+    return true;
   }
+  progress = s.ok() || progress;
 
-  return false;
+  s = AdvanceFlushPipeline(io);
+  if (!s.ok() && !s.IsBusy()) {
+    Fail(s);
+    return true;
+  }
+  progress = s.ok() || progress;
+
+  s = AdvancePostPipeline(io);
+  if (!s.ok() && !s.IsBusy()) {
+    Fail(s);
+    return true;
+  }
+  progress = s.ok() || progress;
+
+  s = AdvanceReclaimPipeline(io);
+  if (!s.ok() && !s.IsBusy()) {
+    Fail(s);
+    return true;
+  }
+  progress = s.ok() || progress;
+
+  s = AdmitEpochs();
+  if (!s.ok() && !s.IsBusy()) {
+    Fail(s);
+    return true;
+  }
+  progress = s.ok() || progress;
+
+  if (PipelineDrained()) {
+    status_ = Status::OK();
+    ResetWorkingState();
+    state_ = State::kIdle;
+    return true;
+  }
+  return progress;
 }
 
-Status NoFDBFlushEpochTask::EnsureIterator() {
-  if (iterator_ != nullptr) {
-    return Status::OK();
+Status NoFDBFlushEpochTask::AdmitEpochs() {
+  if (service_ == nullptr || owner_ == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB flush admission state");
   }
-  if (sealed_ == nullptr || sealed_->memtable == nullptr) {
-    return Status::InvalidArgument("NoFDB flush MemTable is null");
+  bool admitted = false;
+  while (epochs_.size() < kFlushMaxAdmittedEpochs) {
+    const uint32_t offset = static_cast<uint32_t>(epochs_.size());
+    NoFDBSealedMemtableEpoch* sealed =
+        owner_->sealed_epochs.ConsumerPeek(offset);
+    if (sealed == nullptr) {
+      break;
+    }
+    Status s = AdmitOneEpoch(offset);
+    if (!s.ok()) {
+      return admitted ? Status::OK() : s;
+    }
+    admitted = true;
   }
-  iterator_ = sealed_->memtable->NewIterator();
-  if (iterator_ == nullptr) {
-    return Status::IOError("NoFDB flush MemTable iterator allocation failed");
-  }
-  iterator_->SeekToFirst();
-  return Status::OK();
+  return admitted ? Status::OK()
+                  : Status::Busy("NoFDB flush has no epoch to admit");
 }
 
-Status NoFDBFlushEpochTask::StartNewSSTable(NoFDBBackgroundIO* io) {
-  if (io == nullptr || db_ == nullptr || db_->ss_manager_ == nullptr) {
-    return Status::InvalidArgument("invalid NoFDB flush SSTable builder input");
+Status NoFDBFlushEpochTask::AdmitOneEpoch(uint32_t offset) {
+  if (service_ == nullptr || owner_ == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB flush epoch admission");
   }
-  if (active_io_ != nullptr) {
-    return Status::InvalidArgument("NoFDB flush SSTable I/O already active");
+  NoFDBSealedMemtableEpoch* sealed =
+      owner_->sealed_epochs.ConsumerPeek(offset);
+  if (sealed == nullptr) {
+    return Status::Busy("NoFDB sealed epoch offset is empty");
+  }
+  if (sealed->memtable == nullptr) {
+    return Status::InvalidArgument("NoFDB sealed MemTable is null");
   }
 
-  const uint64_t max_bytes = NoFDBConfig::level_sstable_max_size_in_bytes[0];
-  Status s = io->AllocateOutputSSTIO(max_bytes, &active_io_);
+  NoFDBBackgroundTask* task = nullptr;
+  Status s = service_->AllocateTask(NoFDBBackgroundTaskKind::kFlushEpoch,
+                                    NoFDBBackgroundTaskPriority::kNormal,
+                                    &task);
   if (!s.ok()) {
     return s;
   }
 
-  active_meta_ = SSMetaData();
-  active_meta_.level = 0;
-  active_meta_.L0.parallel_no = sealed_->storage_stripe;
-  active_desc_ = NoFDBSSTableWriteDescriptor();
-  active_lba_range_ = {0, 0};
-  active_lba_allocated_ = false;
+  task->assigned_worker = worker_id_;
+  task->owner_id = owner_->owner_id;
+  task->epoch_id = sealed->mem_epoch_id;
+  task->state = NoFDBBackgroundTaskState::kRunning;
+
+  epochs_.emplace_back();
+  NoFDBFlushEpochContext& epoch = epochs_.back();
+  epoch.control_task = task;
+  epoch.sealed = sealed;
+  epoch.mem_epoch_id = sealed->mem_epoch_id;
+  epoch.edit.reset(new NoFDBVersionEdit());
+  epoch.committed_metas.reserve(8);
+  return Status::OK();
+}
+
+Status NoFDBFlushEpochTask::EnsureIterator(
+    NoFDBFlushEpochContext* epoch) {
+  if (epoch == nullptr) {
+    return Status::InvalidArgument("NoFDB flush epoch is null");
+  }
+  if (epoch->iterator != nullptr) {
+    return Status::OK();
+  }
+  if (epoch->sealed == nullptr || epoch->sealed->memtable == nullptr) {
+    return Status::InvalidArgument("NoFDB flush MemTable is null");
+  }
+  epoch->iterator = epoch->sealed->memtable->NewIterator();
+  if (epoch->iterator == nullptr) {
+    return Status::IOError("NoFDB flush MemTable iterator allocation failed");
+  }
+  epoch->iterator->SeekToFirst();
+  return Status::OK();
+}
+
+Status NoFDBFlushEpochTask::AdvanceFlushPipeline(NoFDBBackgroundIO* io) {
+  if (io == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB flush pipeline I/O");
+  }
+
+  bool progress = false;
+  Status s = CompleteInflightSSTableIO(io);
+  if (!s.ok() && !s.IsBusy()) {
+    return s;
+  }
+  progress = s.ok() || progress;
+
+  s = SubmitReadySSTable(io);
+  if (!s.ok() && !s.IsBusy()) {
+    return s;
+  }
+  progress = s.ok() || progress;
+
+  s = BuildReadySSTableIfPossible(io);
+  if (!s.ok() && !s.IsBusy()) {
+    return s;
+  }
+  progress = s.ok() || progress;
+
+  s = SubmitReadySSTable(io);
+  if (!s.ok() && !s.IsBusy()) {
+    return s;
+  }
+  progress = s.ok() || progress;
+
+  UpdateCompletedEpochs();
+  return progress ? Status::OK()
+                  : Status::Busy("NoFDB flush pipeline has no progress");
+}
+
+NoFDBFlushEpochContext* NoFDBFlushEpochTask::FindBuildableEpoch() {
+  for (NoFDBFlushEpochContext& epoch : epochs_) {
+    if (epoch.iterator_exhausted) {
+      continue;
+    }
+    if (epoch.sealed == nullptr) {
+      return nullptr;
+    }
+    if (epoch.sealed->epoch_state != nullptr &&
+        epoch.sealed->epoch_state->in_flight() != 0) {
+      return nullptr;
+    }
+    return &epoch;
+  }
+  return nullptr;
+}
+
+Status NoFDBFlushEpochTask::StartBuildSlot(
+    NoFDBBackgroundIO* io, NoFDBFlushEpochContext* epoch) {
+  if (io == nullptr || db_ == nullptr || db_->ss_manager_ == nullptr ||
+      epoch == nullptr || epoch->sealed == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB flush SSTable builder input");
+  }
+  if (build_slot_.valid || build_slot_.io != nullptr) {
+    return Status::InvalidArgument("NoFDB flush build slot already active");
+  }
+
+  const uint64_t max_bytes = NoFDBConfig::level_sstable_max_size_in_bytes[0];
+  Status s = io->AllocateOutputSSTIO(max_bytes, &build_slot_.io);
+  if (!s.ok()) {
+    return s;
+  }
+
+  build_slot_.epoch = epoch;
+  build_slot_.meta = SSMetaData();
+  build_slot_.meta.level = 0;
+  build_slot_.meta.L0.parallel_no = epoch->sealed->storage_stripe;
+  build_slot_.desc = NoFDBSSTableWriteDescriptor();
+  build_slot_.lba_range = {0, 0};
+  build_slot_.lba_allocated = false;
+  build_slot_.valid = true;
 
   NoFDBSSTableAllocator* allocator = db_->ss_manager_->GetSSTableAllocator();
   if (allocator == nullptr) {
-    io->ReleaseIO(active_io_);
-    active_io_ = nullptr;
+    ResetSlot(io, &build_slot_);
     return Status::InvalidArgument("NoFDB SSTable allocator is null");
   }
-  s = builder_.Reset(&active_meta_, static_cast<char*>(active_io_->buffer()),
-                     active_io_->buffer_capacity(), allocator->GetLbaSize(),
-                     NoFIOEngineSource::Flush);
+  s = build_slot_.builder.Reset(
+      &build_slot_.meta, static_cast<char*>(build_slot_.io->buffer()),
+      build_slot_.io->buffer_capacity(), allocator->GetLbaSize(),
+      NoFIOEngineSource::Flush);
   if (!s.ok()) {
-    io->ReleaseIO(active_io_);
-    active_io_ = nullptr;
+    ResetSlot(io, &build_slot_);
   }
   return s;
 }
 
-Status NoFDBFlushEpochTask::BuildAndMaybeSubmit(NoFDBBackgroundIO* io) {
-  Status s = EnsureIterator();
+Status NoFDBFlushEpochTask::BuildReadySSTableIfPossible(
+    NoFDBBackgroundIO* io) {
+  if (ready_slots_.size() >= kFlushReadyQueueLimit) {
+    return Status::Busy("NoFDB flush ready queue is full");
+  }
+  NoFDBFlushEpochContext* epoch = FindBuildableEpoch();
+  if (epoch == nullptr) {
+    return Status::Busy("NoFDB flush has no buildable epoch");
+  }
+  Status s = EnsureIterator(epoch);
   if (!s.ok()) {
     return s;
   }
-  if (iterator_exhausted_) {
-    state_ = State::kReadyToCommit;
+  if (!epoch->iterator->Valid()) {
+    epoch->iterator_exhausted = true;
     return Status::OK();
   }
-  if (active_io_ == nullptr) {
-    s = StartNewSSTable(io);
+  if (!build_slot_.valid) {
+    s = StartBuildSlot(io, epoch);
     if (!s.ok()) {
       return s;
     }
+  } else if (build_slot_.epoch != epoch) {
+    return Status::Busy("NoFDB flush build slot belongs to another epoch");
   }
 
   const uint64_t max_bytes = NoFDBConfig::level_sstable_max_size_in_bytes[0];
-  while (iterator_->Valid()) {
-    const Slice key = iterator_->key();
-    const Slice value = iterator_->value();
-    if (builder_.kv_count() > 0 &&
-        builder_.WouldExceed(key, value, max_bytes)) {
-      return FinalizeAndSubmitActiveSSTable(io);
+  while (epoch->iterator->Valid()) {
+    const Slice key = epoch->iterator->key();
+    const Slice value = epoch->iterator->value();
+    if (build_slot_.builder.kv_count() > 0 &&
+        build_slot_.builder.WouldExceed(key, value, max_bytes)) {
+      return FinalizeBuildSlot();
     }
-    s = builder_.Apply(key, value);
+    s = build_slot_.builder.Apply(key, value);
     if (!s.ok()) {
       return s;
     }
-    iterator_->Next();
+    epoch->iterator->Next();
   }
 
-  iterator_exhausted_ = true;
-  if (builder_.kv_count() > 0) {
-    return FinalizeAndSubmitActiveSSTable(io);
+  epoch->iterator_exhausted = true;
+  if (build_slot_.builder.kv_count() > 0) {
+    return FinalizeBuildSlot();
   }
-  state_ = State::kReadyToCommit;
+  ResetSlot(io, &build_slot_);
   return Status::OK();
 }
 
-Status NoFDBFlushEpochTask::FinalizeAndSubmitActiveSSTable(
-    NoFDBBackgroundIO* io) {
-  if (io == nullptr || active_io_ == nullptr || db_ == nullptr ||
-      db_->ss_manager_ == nullptr) {
+Status NoFDBFlushEpochTask::FinalizeBuildSlot() {
+  if (!build_slot_.valid || build_slot_.io == nullptr || db_ == nullptr ||
+      db_->ss_manager_ == nullptr || build_slot_.epoch == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB flush SSTable build state");
+  }
+  if (ready_slots_.size() >= kFlushReadyQueueLimit) {
+    return Status::Busy("NoFDB flush ready queue is full");
+  }
+  NoFDBSSTableAllocator* allocator = db_->ss_manager_->GetSSTableAllocator();
+  if (allocator == nullptr) {
+    return Status::InvalidArgument("NoFDB SSTable allocator is null");
+  }
+
+  Status s = build_slot_.builder.Finalize(&build_slot_.desc);
+  if (!s.ok()) {
+    return s;
+  }
+  s = build_slot_.desc.Validate(allocator->GetLbaSize());
+  if (!s.ok()) {
+    return s;
+  }
+  s = allocator->AllocateSSTableAddr(0, build_slot_.lba_range);
+  if (!s.ok()) {
+    return s;
+  }
+  build_slot_.lba_allocated = true;
+  build_slot_.desc.lba_start = build_slot_.lba_range.first;
+  build_slot_.desc.lba_end = build_slot_.lba_range.second;
+  SSMetaData::SetLBAInfo(build_slot_.desc.meta, build_slot_.desc.lba_start,
+                         build_slot_.desc.lba_end);
+  SSMetaData::SetLBAOffset(build_slot_.desc.meta,
+                           build_slot_.desc.lba_offset_blocks);
+
+  if (build_slot_.meta.version_no == 0) {
+    build_slot_.meta.version_no = db_->versions_->NewSSNumber();
+  }
+  s = BuildRuntimeIndexForSlot(&build_slot_);
+  if (!s.ok()) {
+    ReturnSlotLBA(&build_slot_);
+    return s;
+  }
+
+  ready_slots_.push_back(std::move(build_slot_));
+  build_slot_ = NoFDBFlushSSTableSlot();
+  return Status::OK();
+}
+
+Status NoFDBFlushEpochTask::SubmitReadySSTable(NoFDBBackgroundIO* io) {
+  if (ready_slots_.empty()) {
+    return Status::Busy("NoFDB flush ready queue is empty");
+  }
+  if (inflight_slot_.valid) {
+    return Status::Busy("NoFDB flush I/O lane is occupied");
+  }
+  NoFDBFlushSSTableSlot& slot = ready_slots_.front();
+  if (!slot.valid || slot.epoch == nullptr || io == nullptr ||
+      slot.io == nullptr || db_ == nullptr || db_->ss_manager_ == nullptr) {
     return Status::InvalidArgument("invalid NoFDB flush SSTable submit state");
   }
   NoFDBSSTableAllocator* allocator = db_->ss_manager_->GetSSTableAllocator();
@@ -372,47 +461,39 @@ Status NoFDBFlushEpochTask::FinalizeAndSubmitActiveSSTable(
     return Status::InvalidArgument("NoFDB SSTable allocator is null");
   }
 
-  Status s = builder_.Finalize(&active_desc_);
+  const uint64_t offset = slot.desc.lba_start * allocator->GetLbaSize();
+  Status s = io->SubmitWrite(slot.io, offset,
+                             ClampSSTableWriteBytes(slot.desc.bytes),
+                             NoFIOEngineSource::Flush);
   if (!s.ok()) {
     return s;
   }
-  s = active_desc_.Validate(allocator->GetLbaSize());
-  if (!s.ok()) {
-    return s;
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  const uint64_t now_us = NoFDBFlushNowMicros();
+  if (last_sst_complete_time_us_ != 0 && now_us >= last_sst_complete_time_us_) {
+    RecordFlushTiming("sst_complete_to_next_submit_us",
+                      now_us - last_sst_complete_time_us_);
   }
-  s = allocator->AllocateSSTableAddr(0, active_lba_range_);
-  if (!s.ok()) {
-    return s;
-  }
-  active_lba_allocated_ = true;
-  active_desc_.lba_start = active_lba_range_.first;
-  active_desc_.lba_end = active_lba_range_.second;
-  SSMetaData::SetLBAInfo(active_desc_.meta, active_desc_.lba_start,
-                         active_desc_.lba_end);
-  SSMetaData::SetLBAOffset(active_desc_.meta,
-                           active_desc_.lba_offset_blocks);
-
-  const uint64_t offset = active_desc_.lba_start * allocator->GetLbaSize();
-  s = io->SubmitWrite(active_io_, offset,
-                      ClampSSTableWriteBytes(active_desc_.bytes),
-                      NoFIOEngineSource::Flush);
-  if (!s.ok()) {
-    ReturnActiveLBA();
-    return s;
-  }
-  active_desc_.io_handle = active_io_;
-  state_ = State::kSubmittingSSTableIO;
+  slot.submit_time_us = now_us;
+#endif
+  slot.desc.io_handle = slot.io;
+  inflight_slot_ = std::move(slot);
+  ready_slots_.pop_front();
   return Status::OK();
 }
 
-Status NoFDBFlushEpochTask::CompleteActiveSSTableIO(NoFDBBackgroundIO* io) {
-  if (io == nullptr || active_io_ == nullptr || db_ == nullptr ||
-      db_->ss_manager_ == nullptr) {
+Status NoFDBFlushEpochTask::CompleteInflightSSTableIO(
+    NoFDBBackgroundIO* io) {
+  if (!inflight_slot_.valid) {
+    return Status::Busy("NoFDB flush SSTable I/O lane is empty");
+  }
+  if (io == nullptr || inflight_slot_.io == nullptr ||
+      inflight_slot_.epoch == nullptr) {
     return Status::InvalidArgument("invalid NoFDB flush SSTable completion");
   }
 
   NoFIOCompletionStatus completion = NoFIOCompletionStatus::Invalid;
-  Status s = io->CheckDone(active_io_, &completion);
+  Status s = io->CheckDone(inflight_slot_.io, &completion);
   if (!s.ok()) {
     return s;
   }
@@ -421,40 +502,153 @@ Status NoFDBFlushEpochTask::CompleteActiveSSTableIO(NoFDBBackgroundIO* io) {
   }
 
   NoFIOResult result = NoFOpAck::Failed;
-  s = io->Reap(active_io_, &result);
+  s = io->Reap(inflight_slot_.io, &result);
   if (!s.ok()) {
-    ReturnActiveLBA();
-    ReleaseActiveIO(io);
+    ReturnSlotLBA(&inflight_slot_);
+    ResetSlot(io, &inflight_slot_);
     return s;
   }
   if (result != NoFOpAck::Succeeded) {
-    ReturnActiveLBA();
-    ReleaseActiveIO(io);
+    ReturnSlotLBA(&inflight_slot_);
+    ResetSlot(io, &inflight_slot_);
     return Status::IOError("NoFDB flush SSTable I/O failed");
   }
 
-  if (active_meta_.version_no == 0) {
-    active_meta_.version_no = db_->versions_->NewSSNumber();
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  const uint64_t complete_us = NoFDBFlushNowMicros();
+  inflight_slot_.complete_time_us = complete_us;
+  if (inflight_slot_.submit_time_us != 0 &&
+      complete_us >= inflight_slot_.submit_time_us) {
+    const uint64_t io_us = complete_us - inflight_slot_.submit_time_us;
+    RecordFlushTiming("sst_submit_to_complete_us", io_us);
+    RecordFlushTiming("flush_io_inflight_time_us", io_us);
   }
-  s = BuildPendingIndexCacheInstall();
-  if (!s.ok()) {
-    ReturnActiveLBA();
-    ReleaseActiveIO(io);
-    return s;
-  }
-  committed_metas_.push_back(active_meta_);
-  active_lba_allocated_ = false;
-  ReleaseActiveIO(io);
-  builder_.Abandon();
-  state_ = iterator_exhausted_ ? State::kReadyToCommit
-                              : State::kWaitingL0Space;
+  last_sst_complete_time_us_ = complete_us;
+  inflight_slot_.epoch->last_sst_io_complete_time_us = complete_us;
+#endif
+  NoFDBFlushEpochContext* epoch = inflight_slot_.epoch;
+  epoch->committed_metas.push_back(inflight_slot_.meta);
+  inflight_slot_.lba_allocated = false;
+  ResetSlot(io, &inflight_slot_);
+  UpdateCompletedEpochs();
   return Status::OK();
 }
 
-Status NoFDBFlushEpochTask::BuildPendingIndexCacheInstall() {
+bool NoFDBFlushEpochTask::HasPendingSSTableForEpoch(
+    const NoFDBFlushEpochContext* epoch) const {
+  if (epoch == nullptr) {
+    return false;
+  }
+  if (build_slot_.valid && build_slot_.epoch == epoch) {
+    return true;
+  }
+  if (inflight_slot_.valid && inflight_slot_.epoch == epoch) {
+    return true;
+  }
+  for (const NoFDBFlushSSTableSlot& slot : ready_slots_) {
+    if (slot.valid && slot.epoch == epoch) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void NoFDBFlushEpochTask::UpdateCompletedEpochs() {
+  for (NoFDBFlushEpochContext& epoch : epochs_) {
+    if (!epoch.sst_io_done && epoch.iterator_exhausted &&
+        !HasPendingSSTableForEpoch(&epoch)) {
+      epoch.sst_io_done = true;
+    }
+  }
+}
+
+Status NoFDBFlushEpochTask::AdvancePostPipeline(NoFDBBackgroundIO* io) {
+  (void)io;
+  if (epochs_.empty()) {
+    return Status::Busy("NoFDB flush has no post epoch");
+  }
+  return AdvanceFrontPostEpoch();
+}
+
+Status NoFDBFlushEpochTask::AdvanceFrontPostEpoch() {
+  if (epochs_.empty()) {
+    return Status::Busy("NoFDB flush post queue is empty");
+  }
+  NoFDBFlushEpochContext& epoch = epochs_.front();
+  if (!epoch.sst_io_done) {
+    return Status::Busy("NoFDB flush front epoch still has SST I/O");
+  }
+
+  if (!epoch.metadata_submitted) {
+    return SubmitMetadataCommit(&epoch);
+  }
+
+  if (epoch.control_task == nullptr) {
+    return Status::InvalidArgument("NoFDB flush control task missing");
+  }
+  if (epoch.control_task->state == NoFDBBackgroundTaskState::kFailed) {
+    return epoch.control_task->status.ok()
+               ? Status::IOError("NoFDB flush metadata commit failed")
+               : epoch.control_task->status;
+  }
+  if (epoch.control_task->state != NoFDBBackgroundTaskState::kDone) {
+    return Status::Busy("NoFDB flush metadata commit in progress");
+  }
+
+  Status s = FinishCommittedEpoch(&epoch);
+  if (!s.ok()) {
+    return s;
+  }
+
+  NoFDBPendingWALReclaim reclaim;
+  reclaim.control_task = epoch.control_task;
+  reclaim.epoch_id = epoch.mem_epoch_id;
+  epoch.control_task = nullptr;
+  pending_reclaims_.push_back(reclaim);
+  ReleaseEpochResources(&epoch);
+  epochs_.pop_front();
+  return Status::OK();
+}
+
+Status NoFDBFlushEpochTask::AdvanceReclaimPipeline(NoFDBBackgroundIO* io) {
+  if (pending_reclaims_.empty()) {
+    return Status::Busy("NoFDB flush reclaim backlog is empty");
+  }
+  NoFDBPendingWALReclaim& reclaim = pending_reclaims_.front();
+  if (!reclaim.started) {
+    Status s = reclaim_task_.Start(db_, owner_, reclaim.epoch_id);
+    if (!s.ok()) {
+      return s;
+    }
+    reclaim.started = true;
+    return Status::OK();
+  }
+
+  if (reclaim_task_.Advance(io) || reclaim_task_.done()) {
+    if (!reclaim_task_.status().ok()) {
+      Status s = reclaim_task_.status();
+      reclaim_task_.Reset();
+      return s;
+    }
+    if (!reclaim_task_.done()) {
+      return Status::OK();
+    }
+    reclaim_task_.Reset();
+    CompleteControlTask(&reclaim.control_task, Status::OK());
+    pending_reclaims_.pop_front();
+    return Status::OK();
+  }
+  return Status::Busy("NoFDB WAL reclaim in progress");
+}
+
+Status NoFDBFlushEpochTask::BuildRuntimeIndexForSlot(
+    NoFDBFlushSSTableSlot* slot) {
   if (db_ == nullptr || db_->versions_ == nullptr ||
       db_->ss_manager_ == nullptr) {
-    return Status::InvalidArgument("invalid NoFDB flush index cache state");
+    return Status::InvalidArgument("invalid NoFDB flush runtime index state");
+  }
+  if (slot == nullptr || !slot->valid || slot->meta.runtime_index != nullptr) {
+    return Status::InvalidArgument("invalid NoFDB flush runtime index slot");
   }
   NoFDBSSTableAllocator* allocator = db_->ss_manager_->GetSSTableAllocator();
   if (allocator == nullptr) {
@@ -463,45 +657,47 @@ Status NoFDBFlushEpochTask::BuildPendingIndexCacheInstall() {
 
   NoFDBSSTableView view;
   Status s = NoFDBSSTableFormat::Decode(
-      active_desc_.data, active_desc_.bytes, &view,
+      slot->desc.data, slot->desc.bytes, &view,
       NoFDBSSTableBufferOwner::kNone);
   if (!s.ok()) {
     return s;
   }
 
-  SSTableIndexCompressed* iterator = new SSTableIndexCompressed(
+  std::shared_ptr<SSTableIndexCompressed> iterator(new SSTableIndexCompressed(
       db_->versions_->icmp_.user_comparator(), view,
-      active_desc_.lba_start * allocator->GetLbaSize(), allocator->GetLbaSize());
+      slot->desc.lba_start * allocator->GetLbaSize(),
+      allocator->GetLbaSize()));
   if (!iterator->ok()) {
-    delete iterator;
     return Status::Corruption("NoFDB flush index build failed");
   }
 
-  pending_cache_installs_.push_back({active_meta_, iterator});
+  slot->meta.runtime_index = iterator;
   return Status::OK();
 }
 
-Status NoFDBFlushEpochTask::SubmitMetadataCommit() {
+Status NoFDBFlushEpochTask::SubmitMetadataCommit(
+    NoFDBFlushEpochContext* epoch) {
   if (service_ == nullptr || db_ == nullptr || db_->versions_ == nullptr ||
-      control_task_ == nullptr) {
+      epoch == nullptr || epoch->control_task == nullptr ||
+      epoch->sealed == nullptr || epoch->edit == nullptr) {
     return Status::InvalidArgument("invalid NoFDB flush metadata commit state");
   }
-  edit_.Clear();
-  if (!l0_version_assigned_) {
-    l0_version_no_ = db_->versions_->NewSSNumberL0();
-    l0_version_assigned_ = true;
+  epoch->edit->Clear();
+  if (!epoch->l0_version_assigned) {
+    epoch->l0_version_no = db_->versions_->NewSSNumberL0();
+    epoch->l0_version_assigned = true;
   }
-  for (auto& meta : committed_metas_) {
+  for (auto& meta : epoch->committed_metas) {
     if (meta.LBAInfo.lba_offset_ == 0) {
       continue;
     }
     if (meta.version_no == 0) {
       meta.version_no = db_->versions_->NewSSNumber();
     }
-    meta.L0.version_no = l0_version_no_;
-    edit_.AddSSDefinition(0, meta);
+    meta.L0.version_no = epoch->l0_version_no;
+    epoch->edit->AddSSDefinition(0, meta);
   }
-  Status s = db_->CaptureOwnerWALStateForMetadata(&edit_);
+  Status s = db_->CaptureOwnerWALStateForMetadata(epoch->edit.get());
   if (!s.ok()) {
     return s;
   }
@@ -515,115 +711,117 @@ Status NoFDBFlushEpochTask::SubmitMetadataCommit() {
   }
   commit_task->assigned_worker = worker_id_;
   commit_task->owner_id = owner_->owner_id;
-  commit_task->epoch_id = sealed_->mem_epoch_id;
+  commit_task->epoch_id = epoch->mem_epoch_id;
   commit_task->commit.versions = db_->versions_;
-  commit_task->commit.edit = &edit_;
+  commit_task->commit.edit = epoch->edit.get();
   commit_task->commit.version_ref_lock = db_->_lock_imm_and_version_ref;
-  commit_task->commit.owner_task = control_task_;
+  commit_task->commit.owner_task = epoch->control_task;
   commit_task->commit.source_kind = NoFDBBackgroundTaskKind::kFlushEpoch;
   s = service_->SubmitMetadataCommit(worker_id_, commit_task);
   if (!s.ok()) {
     service_->CompleteTask(commit_task, s);
     return s;
   }
-  control_task_->state = NoFDBBackgroundTaskState::kWaitingCommit;
-  state_ = State::kCommitting;
+  epoch->control_task->state = NoFDBBackgroundTaskState::kWaitingCommit;
+  epoch->metadata_submitted = true;
   return Status::OK();
 }
 
-Status NoFDBFlushEpochTask::FinishCommittedEpoch() {
-  if (owner_ == nullptr || sealed_ == nullptr) {
+Status NoFDBFlushEpochTask::FinishCommittedEpoch(
+    NoFDBFlushEpochContext* epoch) {
+  if (owner_ == nullptr || epoch == nullptr || epoch->sealed == nullptr) {
     return Status::InvalidArgument("invalid NoFDB committed flush state");
   }
-  Status s = PublishPendingCacheInstalls();
-  if (!s.ok()) {
-    return s;
+  if (epoch->iterator != nullptr) {
+    epoch->iterator->~InternalIterator();
+    epoch->iterator = nullptr;
   }
-  ReleaseIterator();
+  db_->_lock_imm_and_version_ref->lock();
   owner_->sealed_epochs.ConsumerPopFrontAfterCommit();
-  sealed_ = nullptr;
-  state_ = State::kEnqueueWALReclaim;
+  db_->_lock_imm_and_version_ref->unlock();
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  if (epoch->last_sst_io_complete_time_us != 0) {
+    const uint64_t now_us = NoFDBFlushNowMicros();
+    if (now_us >= epoch->last_sst_io_complete_time_us) {
+      RecordFlushTiming("sst_complete_to_epoch_pop_us",
+                        now_us - epoch->last_sst_io_complete_time_us);
+    }
+  }
+#endif
+  epoch->sealed = nullptr;
   return Status::OK();
 }
 
-Status NoFDBFlushEpochTask::PublishPendingCacheInstalls() {
-  if (db_ == nullptr || db_->versions_ == nullptr) {
-    return Status::InvalidArgument("invalid NoFDB cache publish state");
-  }
-  for (NoFDBPendingCacheInstall& pending : pending_cache_installs_) {
-    if (pending.index == nullptr) {
-      continue;
-    }
-    Status s = Status::OK();
-    if (db_->versions_->_index_cache != nullptr) {
-      s = db_->versions_->_index_cache->InsertCache(
-          pending.meta, 0, *pending.index);
-      if (!s.ok()) {
-        return s;
-      }
-    }
-    if (db_->versions_->_sstable_index_cache != nullptr) {
-      s = db_->versions_->_sstable_index_cache->InsertCache(
-          pending.meta, pending.index);
-      if (!s.ok()) {
-        pending.index = nullptr;
-        return s;
-      }
-      pending.index = nullptr;
-    } else {
-      delete pending.index;
-      pending.index = nullptr;
-    }
-  }
-  pending_cache_installs_.clear();
-  return Status::OK();
-}
-
-bool NoFDBFlushEpochTask::HasL0Space() const {
-  return db_ != nullptr && db_->ss_manager_ != nullptr &&
-         db_->ss_manager_->GetSSTableAllocator() != nullptr &&
-         db_->ss_manager_->GetSSTableAllocator()->GetSpaceAvailableInFiles(0) >
-             0;
-}
-
-void NoFDBFlushEpochTask::RequestL0Compaction() {
-  if (service_ == nullptr) {
-    return;
-  }
-  service_->RequestL0Compaction();
-  compaction_requested_for_space_ = true;
-}
-
-void NoFDBFlushEpochTask::ReleaseActiveIO(NoFDBBackgroundIO* io) {
-  if (io != nullptr && active_io_ != nullptr) {
-    Status release_status = io->ReleaseIO(active_io_);
+void NoFDBFlushEpochTask::ReleaseSlotIO(NoFDBBackgroundIO* io,
+                                        NoFDBFlushSSTableSlot* slot) {
+  if (io != nullptr && slot != nullptr && slot->io != nullptr) {
+    Status release_status = io->ReleaseIO(slot->io);
     if (!release_status.ok() && service_ != nullptr) {
       service_->SetFatalError(release_status);
     }
   }
-  active_io_ = nullptr;
-  active_desc_ = NoFDBSSTableWriteDescriptor();
+  if (slot != nullptr) {
+    slot->io = nullptr;
+    slot->desc = NoFDBSSTableWriteDescriptor();
+  }
 }
 
-void NoFDBFlushEpochTask::ReturnActiveLBA() {
-  if (!active_lba_allocated_ || db_ == nullptr || db_->ss_manager_ == nullptr ||
+void NoFDBFlushEpochTask::ReturnSlotLBA(NoFDBFlushSSTableSlot* slot) {
+  if (slot == nullptr || !slot->lba_allocated || db_ == nullptr ||
+      db_->ss_manager_ == nullptr ||
       db_->ss_manager_->GetSSTableAllocator() == nullptr) {
     return;
   }
   Status s = db_->ss_manager_->GetSSTableAllocator()->CollectSSTableAddr(
-      0, active_lba_range_);
+      0, slot->lba_range);
   if (!s.ok() && service_ != nullptr) {
     service_->SetFatalError(s);
   }
-  active_lba_allocated_ = false;
-  active_lba_range_ = {0, 0};
+  slot->lba_allocated = false;
+  slot->lba_range = {0, 0};
 }
 
-void NoFDBFlushEpochTask::CompleteControlTask(const Status& status) {
-  if (service_ != nullptr && control_task_ != nullptr) {
-    service_->CompleteTask(control_task_, status);
+void NoFDBFlushEpochTask::ResetSlot(NoFDBBackgroundIO* io,
+                                    NoFDBFlushSSTableSlot* slot) {
+  if (slot == nullptr) {
+    return;
   }
-  control_task_ = nullptr;
+  if (slot->lba_allocated) {
+    ReturnSlotLBA(slot);
+  }
+  slot->builder.Abandon();
+  ReleaseSlotIO(io, slot);
+  *slot = NoFDBFlushSSTableSlot();
+}
+
+void NoFDBFlushEpochTask::CompleteControlTask(
+    NoFDBBackgroundTask** task, const Status& status) {
+  if (task != nullptr && *task != nullptr && service_ != nullptr) {
+    service_->CompleteTask(*task, status);
+    *task = nullptr;
+  }
+}
+
+void NoFDBFlushEpochTask::ReleaseEpochResources(
+    NoFDBFlushEpochContext* epoch) {
+  if (epoch == nullptr) {
+    return;
+  }
+  if (epoch->iterator != nullptr) {
+    epoch->iterator->~InternalIterator();
+    epoch->iterator = nullptr;
+  }
+  epoch->committed_metas.clear();
+  if (epoch->control_task != nullptr &&
+      epoch->control_task->state == NoFDBBackgroundTaskState::kWaitingCommit) {
+    // The metadata commit lane may still hold commit.edit.  Do not free it on
+    // the fatal/reset path; a bounded leak is safer than a dangling edit.
+    (void)epoch->edit.release();
+  } else if (epoch->edit != nullptr) {
+    epoch->edit->Clear();
+    epoch->edit.reset();
+  }
+  epoch->sealed = nullptr;
 }
 
 void NoFDBFlushEpochTask::Fail(const Status& status) {
@@ -631,55 +829,49 @@ void NoFDBFlushEpochTask::Fail(const Status& status) {
   if (service_ != nullptr) {
     service_->SetFatalError(status_);
   }
-  if (control_task_ != nullptr &&
-      control_task_->state != NoFDBBackgroundTaskState::kWaitingCommit) {
-    CompleteControlTask(status_);
-  }
   state_ = State::kFailed;
   ResetWorkingState();
   state_ = State::kIdle;
 }
 
-void NoFDBFlushEpochTask::ReleaseIterator() {
-  if (iterator_ != nullptr) {
-    iterator_->~InternalIterator();
-    iterator_ = nullptr;
+void NoFDBFlushEpochTask::ResetWorkingState() {
+  ResetSlot(io_owner_, &build_slot_);
+  for (NoFDBFlushSSTableSlot& slot : ready_slots_) {
+    ResetSlot(io_owner_, &slot);
   }
+  ready_slots_.clear();
+  ResetSlot(io_owner_, &inflight_slot_);
+
+  for (NoFDBFlushEpochContext& epoch : epochs_) {
+    if (epoch.control_task != nullptr &&
+        epoch.control_task->state != NoFDBBackgroundTaskState::kWaitingCommit) {
+      CompleteControlTask(&epoch.control_task,
+                          Status::Aborted("NoFDB flush reset"));
+    }
+    ReleaseEpochResources(&epoch);
+  }
+  epochs_.clear();
+
+  for (NoFDBPendingWALReclaim& reclaim : pending_reclaims_) {
+    CompleteControlTask(&reclaim.control_task,
+                        Status::Aborted("NoFDB flush reclaim reset"));
+  }
+  pending_reclaims_.clear();
+  reclaim_task_.Reset();
+
+  last_sst_complete_time_us_ = 0;
+  owner_ = nullptr;
+  io_owner_ = nullptr;
+  db_ = nullptr;
 }
 
-void NoFDBFlushEpochTask::ResetWorkingState() {
-  ReleaseIterator();
-  if (active_lba_allocated_) {
-    ReturnActiveLBA();
-  }
-  active_io_ = nullptr;
-  active_meta_ = SSMetaData();
-  active_desc_ = NoFDBSSTableWriteDescriptor();
-  active_lba_range_ = {0, 0};
-  active_lba_allocated_ = false;
-  builder_.Abandon();
-  committed_metas_.clear();
-  for (NoFDBPendingCacheInstall& pending : pending_cache_installs_) {
-    delete pending.index;
-    pending.index = nullptr;
-  }
-  pending_cache_installs_.clear();
-  edit_.Clear();
-  l0_version_no_ = 0;
-  l0_version_assigned_ = false;
-  iterator_exhausted_ = false;
-  compaction_requested_for_space_ = false;
-  owner_ = nullptr;
-  sealed_ = nullptr;
-  db_ = nullptr;
-  reclaim_task_.Reset();
+bool NoFDBFlushEpochTask::PipelineDrained() const {
+  return epochs_.empty() && ready_slots_.empty() && !build_slot_.valid &&
+         !inflight_slot_.valid && pending_reclaims_.empty() &&
+         !reclaim_task_.active();
 }
 
 void NoFDBFlushEpochTask::Reset() {
-  if (control_task_ != nullptr && service_ != nullptr) {
-    service_->CompleteTask(control_task_, Status::Aborted("NoFDB flush reset"));
-  }
-  control_task_ = nullptr;
   ResetWorkingState();
   status_ = Status::OK();
   state_ = State::kIdle;

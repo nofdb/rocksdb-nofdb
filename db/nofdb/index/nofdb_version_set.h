@@ -10,8 +10,6 @@
 #include "db/nofdb/index/nofdb_version.h"
 #include "db/nofdb/index/nofdb_version_edit.h"
 #include "db/nofdb/meta/nofdb_metadata_record.h"
-#include "db/nofdb/table/nofdb_index_cache.h"
-#include "db/nofdb/table/nofdb_sstable_index_cache.h"
 
 #include "db/nofdb/meta/nofdb_manifest.h"
 #include "db/nofdb/ref_counter.h"
@@ -22,6 +20,8 @@
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 
+class NoFClient;
+
 namespace ROCKSDB_NAMESPACE {
 class NoFDBBackgroundIO;
 class NoFDBCompactionPlan;
@@ -30,6 +30,7 @@ class NoFDBL0CompactionTask;
 class NoFDBL0ReclaimTask;
 class NoFDBLNCompactionTask;
 class NoFDBLNReclaimTask;
+class NoFDBRecoveryIO;
 
 enum class NoFDBVersionSetAsyncCommitState : uint8_t {
   kFree = 0,
@@ -69,9 +70,7 @@ class NoFDBVersionSet {
  public:
   NoFDBVersionSet(const InternalKeyComparator& icmp,
                 NoFDBSSTableManager* sst_mgr, NoFDBManifest* manifest,
-                const uint64_t lba_size,
-                NoFDBSSTableIndexCache* sstable_index_cache,
-                NoFDBIndexCache* index_cache);
+                const uint64_t lba_size);
   NoFDBVersionSet(const NoFDBVersionSet&) = delete;
   NoFDBVersionSet& operator=(const NoFDBVersionSet&) = delete;
   ~NoFDBVersionSet();
@@ -89,12 +88,12 @@ class NoFDBVersionSet {
       const NoFDBWALRecoveredState* owner_wal_state = nullptr);
   Status RecoverReadOnly(
       const nofdb_metadata::NoFDBMetadataRecoveredState& state);
+  Status RebuildRuntimeIndexes(::NoFClient* nof_client);
   const NoFDBWALRecoveredState& recovered_wal_state() const {
     return recovered_wal_state_;
   }
 
   Status RemoveObsoleteZonesBySSNumber(const uint64_t ss_number);
-  Status RemoveIndexCacheBySSNumber(const uint64_t ss_number);
 
   void GetLiveZones(const uint8_t level, std::set<uint64_t>& live);
   void GetSaveDeleteRange(const uint8_t level,
@@ -205,6 +204,7 @@ class NoFDBVersionSet {
                                   uint64_t* next_l0_ss_number,
                                   uint64_t owner_state_epoch,
                                   NoFDBWALRecoveredState* owner_wal_state);
+  Status BuildRuntimeIndexForMeta(SSMetaData* meta, NoFDBRecoveryIO* reader);
   NoFDBVersion dummy_versions_;
   NoFDBVersion* current_;
   const InternalKeyComparator icmp_;
@@ -215,8 +215,6 @@ class NoFDBVersionSet {
   std::atomic<uint64_t> ss_number_;
   std::atomic<uint64_t> ss_number_l0_;
   bool logged_;
-  NoFDBSSTableIndexCache* _sstable_index_cache;
-  NoFDBIndexCache* _index_cache;
   NoFDBWALRecoveredState recovered_wal_state_;
   uint64_t metadata_delta_count_since_checkpoint_ = 0;
 

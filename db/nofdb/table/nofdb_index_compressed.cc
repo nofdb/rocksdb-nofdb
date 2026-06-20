@@ -46,7 +46,7 @@ SSTableIndexCompressed::SSTableIndexCompressed(
         _data_size(view.body_size),
         _addr_start(addr_start),
         _lba_size(lba_size){
-    this->_index.reserve(100000);
+    this->_index.reserve(static_cast<size_t>(view.kv_count));
     if (_num_restarts == 0 || _data == nullptr ||
         _restart_array_data == nullptr || _data_size == 0) {
       CorruptionError();
@@ -276,9 +276,6 @@ bool SSTableIndexCompressed::ParseNextKey() {
     const uint64_t value_offset = static_cast<uint64_t>(p + non_shared - _data) + this->_addr_start;
     value.offset_value = value_offset;
     value.value_length = value_length;
-#ifdef USE_TLKVCACHE
-    value.str_value.clear();
-#endif
     this->_index.insert(ExtractUserKey(_key).ToString(), value);
     _value = Slice(p + non_shared, value_length);
     while (_restart_index + 1 < _num_restarts &&

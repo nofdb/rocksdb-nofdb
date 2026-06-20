@@ -6,8 +6,6 @@
 
 class NoFSubOp;
 
-#define NOF_OP_QUEUE_SIZE 8192
-
 using NoFIOResult = NoFOpAck;
 
 enum class NoFIOCompletionStatus {
@@ -62,6 +60,8 @@ public:
   bool completed() const { return completed_; }
   NoFOpAck ack() const { return ack_; }
   NoFIOCompletionStatus completion_status() const;
+  bool FailIfTimedOut(double timeout_seconds);
+  bool CopyReplicaLatencyBreakdown(NoFReplicaLatencyBreakdown* out) const;
 
 private:
   NoFOpCode op_code_ = NoFOpCode::Write;
@@ -80,57 +80,12 @@ private:
   unsigned failed_nodes_ = 0;
   bool is_canceled_ = false;
   bool completed_ = false;
+  bool timeout_reported_ = false;
   NoFOpAck ack_ = NoFOpAck::Failed;
 };
 
 class NoFClient {
 public:
-  // Interface
-  template <typename callback_t, typename ctx_t>
-  int submit_background_replicated_write(uint64_t offset, uint32_t len,
-                                         void* buffer, callback_t cb_fn,
-                                         ctx_t cb_ctx,
-                                         NoFIOEngineSource source =
-                                             NoFIOEngineSource::Unknown){
-    NoFOpBase* nof_op = new NoFOp<callback_t, ctx_t>(NoFOpCode::Write, offset, len, buffer,
-                                                     std::forward<callback_t>(cb_fn), std::forward<ctx_t>(cb_ctx),
-                                                     source);
-    nof_subop_vec nof_subops;
-    for (node_id_t node_id: node_ids_) {
-#ifdef NOFDB_LOCAL_PROCESS_PROFILE
-      nof_subops.emplace_back(this, node_id, nof_op, false,
-                              NoFSubOpRetryPolicy::NoRetry);
-#else
-      nof_subops.emplace_back(this, node_id, nof_op);
-#endif
-    }
-    nof_op->set_subops(std::move(nof_subops));
-    NoFIOEngineRecordSubmit(source, NoFOpCode::Write, len);
-    send_subops_to_initiator(nof_op);
-    return 0;
-  }
-
-  template <typename callback_t, typename ctx_t>
-  int submit_background_read(uint64_t offset, uint32_t len, void* buffer,
-                             callback_t cb_fn, ctx_t cb_ctx,
-                             NoFIOEngineSource source =
-                                 NoFIOEngineSource::Unknown){
-    NoFOpBase* nof_op = new NoFOp<callback_t, ctx_t>(NoFOpCode::Read, offset, len, buffer,
-                                                     std::forward<callback_t>(cb_fn), std::forward<ctx_t>(cb_ctx),
-                                                     source);
-    nof_subop_vec nof_subops;
-#ifdef NOFDB_LOCAL_PROCESS_PROFILE
-    nof_subops.emplace_back(this, whoami_, nof_op, false,
-                            NoFSubOpRetryPolicy::NoRetry); // FUP-001: target selection.
-#else
-    nof_subops.emplace_back(this, whoami_, nof_op); // FUP-001: target selection.
-#endif
-    nof_op->set_subops(std::move(nof_subops));
-    NoFIOEngineRecordSubmit(source, NoFOpCode::Read, len);
-    send_subops_to_initiator(nof_op);
-    return 0;
-  }
-
   void resubmit(NoFSubOp* subop, bool qp_failed);
 
   int prepare_local_io(uint32_t max_outstanding = 0);
@@ -149,7 +104,6 @@ public:
                                      NoFIOEngineSource::Unknown);
   uint32_t poll_local_completions(uint32_t max_completions = 0);
   NoFIOCompletionStatus check_local_completion(const NoFIOHandle& handle);
-  NoFIOResult wait_local_completion(NoFIOHandle* handle);
   void reap_prepared_local_io(NoFIOHandle* handle);
 
   void nof_subop_cb(NoFSubOp* subop, NoFSubOpRetCode rc);
@@ -161,12 +115,8 @@ public:
   void connect(node_id_t node_id, bool qp_failed=false);
 
 private:
-  void send_subops_to_initiator(NoFOpBase* nof_op);
-  void send_subop_to_initiator(NoFSubOp* subop);
-
   node_id_t whoami_;
   NoFInitiator* initiator_ = nullptr;
-  nof_id_vec node_ids_;
   bool is_flush_compaction_ = false;
 };
 

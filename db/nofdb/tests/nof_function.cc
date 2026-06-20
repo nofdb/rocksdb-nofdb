@@ -1,18 +1,7 @@
 #include "../io/nof_client.h"
 #include "../io/nof_initiator.h"
-#include <atomic>
 #include <spdk/string.h>
 #include <spdk/env.h>
-
-typedef struct{
-   std::atomic<bool> finished;
-   uint64_t error_code;
-} LogOperationCompletion;
-
-void LogCompleteFunction(void* ctx, NoFOpAck ack) {
-  LogOperationCompletion* completion = (LogOperationCompletion*)ctx;
-  completion->finished.store(true, std::memory_order_release);
-}
 
 int main()
 {
@@ -37,21 +26,43 @@ int main()
   }
   ((char*)buffer)[alligned_size - 1] = '\0';
   printf("%s\n", (char*)buffer);
-  LogOperationCompletion completion;
-  completion.finished = false;
-  completion.error_code = 0;
-  nof_client->submit_background_replicated_write(0, alligned_size, buffer,
-                                                 LogCompleteFunction,
-                                                 &completion);
-  while(!completion.finished.load(std::memory_order_acquire)){
+  rc = nof_client->prepare_local_io(2);
+  if (rc != 0) {
+    fprintf(stderr, "Unable to prepare local nof io\n");
+    return rc;
   }
+
+  NoFSubmitCheckOp write_op;
+  NoFIOHandle write_handle;
+  rc = nof_client->submit_prepared_local_replicated_write(
+      &write_op, 0, alligned_size, buffer, &write_handle,
+      NoFIOEngineSource::User);
+  if (rc != 0) {
+    fprintf(stderr, "Unable to submit local replicated write\n");
+    return rc;
+  }
+  while (nof_client->check_local_completion(write_handle) ==
+         NoFIOCompletionStatus::InProgress) {
+    nof_client->poll_local_completions(0);
+  }
+  nof_client->reap_prepared_local_io(&write_handle);
+
   memset(buffer, 0, alligned_size);
-  completion.finished = false;
-  completion.error_code = 0;
-  nof_client->submit_background_read(0, alligned_size, buffer,
-                                     LogCompleteFunction, &completion);
-  while(!completion.finished.load(std::memory_order_acquire)){
+
+  NoFSubmitCheckOp read_op;
+  NoFIOHandle read_handle;
+  rc = nof_client->submit_prepared_local_read(
+      &read_op, 0, alligned_size, buffer, &read_handle,
+      NoFIOEngineSource::User);
+  if (rc != 0) {
+    fprintf(stderr, "Unable to submit local read\n");
+    return rc;
   }
+  while (nof_client->check_local_completion(read_handle) ==
+         NoFIOCompletionStatus::InProgress) {
+    nof_client->poll_local_completions(0);
+  }
+  nof_client->reap_prepared_local_io(&read_handle);
   for(uint64_t i = 0; i < alligned_size; i++){
     printf("%c", ((char*)buffer)[i]);
   }

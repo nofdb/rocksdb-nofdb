@@ -2,6 +2,7 @@
 #define NOFDB_COMPACTION_OUTPUT_H
 
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -21,7 +22,6 @@ class SSTableIndexCompressed;
 
 struct NoFDBCompactionOutputRecord {
   SSMetaData meta;
-  SSTableIndexCompressed* index = nullptr;
 };
 
 class NoFDBCompactionOutputWriter {
@@ -58,7 +58,8 @@ class NoFDBCompactionOutputWriter {
   Status StartBuilder(NoFDBBackgroundIO* io);
   Status SubmitActiveBuilder(NoFDBBackgroundIO* io);
   Status CompleteActiveWrite(NoFDBBackgroundIO* io);
-  Status BuildPendingIndex(SSTableIndexCompressed** index);
+  Status BuildPendingRuntimeIndex(
+      std::shared_ptr<SSTableIndexCompressed>* index);
   void ClearCommittedOutputs();
   void ClearActiveState();
   Status ReleaseActiveLba();

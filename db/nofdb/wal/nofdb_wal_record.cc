@@ -137,11 +137,15 @@ Status EncodePointBatchWALRecord(char* out, uint64_t capacity,
     EncodeFixed32(cursor + 13, static_cast<uint32_t>(value.size()));
     cursor += kPointBatchEntryHeaderSize;
     if (key.size() != 0) {
-      std::memcpy(cursor, key.data(), key.size());
+      if (cursor != key.data()) {
+        std::memmove(cursor, key.data(), key.size());
+      }
       cursor += key.size();
     }
     if (value.size() != 0) {
-      std::memcpy(cursor, value.data(), value.size());
+      if (cursor != value.data()) {
+        std::memmove(cursor, value.data(), value.size());
+      }
       cursor += value.size();
     }
   }

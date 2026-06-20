@@ -166,7 +166,8 @@ struct ProgramOptions {
   std::string subtest = "t6a";
   std::string db_path = "/tmp/nofdb_t6_background_module";
   uint64_t thread_num = 1;
-  uint64_t wal_buffer_size = 4096;
+  uint64_t wal_buffer_size =
+      NoFDBConfig::blocks_foreach_wal * NoFDBConfig::wal_block_size;
   uint64_t whoami = 0;
   uint64_t memtable_target_size_bytes =
       NoFDBConfig::level_sstable_max_size_in_bytes[0];

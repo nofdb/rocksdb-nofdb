@@ -9,6 +9,7 @@
 
 #include "db/nofdb/foreground/nofdb_foreground_epoch.h"
 #include "db/nofdb/nofdb_config_default.h"
+#include "db/nofdb/read/nofdb_read_kv_cache.h"
 #include "db/nofdb/wal/nofdb_wal_manager.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
@@ -77,6 +78,8 @@ class NoFDBSealedEpochRing {
   Status ProducerPush(NoFDBSealedMemtableEpoch&& epoch);
   NoFDBSealedMemtableEpoch* ConsumerFront();
   const NoFDBSealedMemtableEpoch* ConsumerFront() const;
+  NoFDBSealedMemtableEpoch* ConsumerPeek(uint32_t offset);
+  const NoFDBSealedMemtableEpoch* ConsumerPeek(uint32_t offset) const;
   void RefMemtables(std::vector<NoFDBMemtable*>* memtables) const;
   void ConsumerPopFrontAfterCommit();
   void ReleaseAll();
@@ -121,6 +124,7 @@ struct NoFDBForegroundOwnerState {
   NoFDBDefaultWALManager* wal_manager = nullptr;
   NoFDBWAL* active_wal = nullptr;
   std::atomic<NoFDBWAL*> published_wal{nullptr};
+  std::unique_ptr<ReadKVCache> read_kv_cache;
 
   uint64_t next_mem_epoch_id = 2;
   uint64_t next_wal_epoch_id = 2;

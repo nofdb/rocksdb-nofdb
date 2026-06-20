@@ -2,6 +2,8 @@
 
 #include <cassert>
 
+#include "db/nofdb/nofdb_config_default.h"
+
 namespace ROCKSDB_NAMESPACE {
 
 namespace {
@@ -65,6 +67,38 @@ uint64_t NoFDBBackgroundIOBufferSize(
     default:
       return 0;
   }
+}
+
+uint32_t NoFDBBackgroundIOSourceBudget(NoFOpCode op_code,
+                                       NoFIOEngineSource source) {
+  switch (source) {
+    case NoFIOEngineSource::Flush:
+      return NoFDBConfig::background_flush_io_qd;
+    case NoFIOEngineSource::Compaction:
+      return op_code == NoFOpCode::Read
+                 ? NoFDBConfig::background_compaction_read_io_qd
+                 : NoFDBConfig::background_compaction_write_io_qd;
+    case NoFIOEngineSource::Metadata:
+      return NoFDBConfig::background_metadata_io_qd;
+    case NoFIOEngineSource::WAL:
+    case NoFIOEngineSource::User:
+    case NoFIOEngineSource::Other:
+    case NoFIOEngineSource::Unknown:
+    case NoFIOEngineSource::Count:
+    default:
+      return NoFDBConfig::background_total_io_qd;
+  }
+}
+
+uint64_t NoFDBBackgroundIOTotalInflight(
+    const NoFDBBackgroundIOStats& stats) {
+  uint64_t total = 0;
+  for (const auto& direction : stats.counters) {
+    for (const auto& counter : direction) {
+      total += counter.in_flight_ops;
+    }
+  }
+  return total;
 }
 
 }  // namespace
@@ -372,6 +406,11 @@ Status NoFDBBackgroundIO::Submit(NoFDBBackgroundIOHandle* handle,
     return Status::InvalidArgument("NoFDB background NoF handle is active");
   }
 
+  Status budget_status = CheckSubmitBudget(op_code, source);
+  if (!budget_status.ok()) {
+    return budget_status;
+  }
+
   int rc = 0;
   if (op_code == NoFOpCode::Read) {
     rc = nof_client_.submit_prepared_local_read(
@@ -390,6 +429,40 @@ Status NoFDBBackgroundIO::Submit(NoFDBBackgroundIOHandle* handle,
   handle->source_ = source;
   handle->state_ = NoFDBBackgroundIOHandle::State::kSubmitted;
   RecordSubmit(op_code, source, len);
+  return Status::OK();
+}
+
+void NoFDBBackgroundIO::SetCompactionSubmissionEnabled(bool enabled) {
+  if (!prepared_) {
+    compaction_submission_enabled_ = enabled;
+    return;
+  }
+  AssertOwnerThread();
+  compaction_submission_enabled_ = enabled;
+}
+
+Status NoFDBBackgroundIO::CheckSubmitBudget(NoFOpCode op_code,
+                                            NoFIOEngineSource source) {
+  const size_t direction = NoFDBBackgroundIODirectionIndex(op_code);
+  const size_t source_index = NoFDBBackgroundIOSourceIndex(source);
+  if (source == NoFIOEngineSource::Compaction &&
+      !compaction_submission_enabled_) {
+    RecordBusy(op_code, source);
+    return Status::Busy("NoFDB compaction I/O submission is gated by flush");
+  }
+  const uint32_t source_budget =
+      NoFDBBackgroundIOSourceBudget(op_code, source);
+  const NoFDBBackgroundIOCounter& source_counter =
+      stats_.counters[direction][source_index];
+  if (source_budget > 0 && source_counter.in_flight_ops >= source_budget) {
+    RecordBusy(op_code, source);
+    return Status::Busy("NoFDB background source I/O budget exhausted");
+  }
+  if (NoFDBBackgroundIOTotalInflight(stats_) >=
+      NoFDBConfig::background_total_io_qd) {
+    RecordBusy(op_code, source);
+    return Status::Busy("NoFDB background total I/O budget exhausted");
+  }
   return Status::OK();
 }
 
@@ -518,6 +591,14 @@ void NoFDBBackgroundIO::RecordComplete(NoFOpCode op_code,
   if (result != NoFOpAck::Succeeded) {
     ++counter.failed_ops;
   }
+}
+
+void NoFDBBackgroundIO::RecordBusy(NoFOpCode op_code,
+                                   NoFIOEngineSource source) {
+  NoFDBBackgroundIOCounter& counter =
+      stats_.counters[NoFDBBackgroundIODirectionIndex(op_code)]
+                     [NoFDBBackgroundIOSourceIndex(source)];
+  ++counter.busy_count;
 }
 
 void NoFDBBackgroundIO::AssertOwnerThread() const {

@@ -477,7 +477,12 @@ cleanup_nof_client_worker_ctx(struct nof_client_worker_ctx *nofcli_ctx)
 
 	for(auto local_io_task: nofcli_ctx->local_io_tasks){
 		if (local_io_task->in_flight) {
-			nofcli_ctx->entry->nofcli->wait_local_completion(&local_io_task->nof_handle);
+			while (nofcli_ctx->entry->nofcli->check_local_completion(
+			           local_io_task->nof_handle) ==
+			       NoFIOCompletionStatus::InProgress) {
+				nofcli_ctx->entry->nofcli->poll_local_completions(
+				    g_max_completions);
+			}
 			nofcli_ctx->entry->nofcli->reap_prepared_local_io(&local_io_task->nof_handle);
 			local_io_task->in_flight = false;
 		}

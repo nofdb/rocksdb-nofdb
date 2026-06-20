@@ -46,6 +46,7 @@ void NoFDBVersionEdit::AddSSDefinition(const uint8_t level,
   SSMetaData::SetLBAOffset(&f, meta.LBAInfo.lba_offset_);
   f.smallest = meta.smallest;
   f.largest = meta.largest;
+  f.runtime_index = meta.runtime_index;
   //NOFDB_LOG_DEBUG("DEBUG: Adding SSTable %lu %lu %lu \n", f.version_no, f.LBAInfo.lba_start_, f.LBAInfo.lba_offset_);
   new_ss_.push_back(std::make_pair(level, f));
 }
@@ -53,7 +54,9 @@ void NoFDBVersionEdit::AddSSDefinition(const uint8_t level,
 void NoFDBVersionEdit::RemoveSSDefinition(const uint8_t level,
                                           const SSMetaData& meta) {
   deleted_ss_.insert(std::make_pair(level, meta.version_no));
-  deleted_ss_pers_.push_back(std::make_pair(level, meta));
+  SSMetaData deleted = meta;
+  deleted.runtime_index.reset();
+  deleted_ss_pers_.push_back(std::make_pair(level, deleted));
 }
 
 void NoFDBVersionEdit::RemoveSSDefinitionOnlyMeta(const uint8_t level,

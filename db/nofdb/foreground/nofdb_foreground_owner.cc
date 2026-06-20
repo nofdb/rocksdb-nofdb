@@ -129,17 +129,33 @@ Status NoFDBSealedEpochRing::ProducerPush(NoFDBSealedMemtableEpoch&& epoch) {
 }
 
 NoFDBSealedMemtableEpoch* NoFDBSealedEpochRing::ConsumerFront() {
-  if (empty()) {
-    return nullptr;
-  }
-  return &entries_[head_.load(std::memory_order_relaxed)];
+  return ConsumerPeek(0);
 }
 
 const NoFDBSealedMemtableEpoch* NoFDBSealedEpochRing::ConsumerFront() const {
-  if (empty()) {
+  return ConsumerPeek(0);
+}
+
+NoFDBSealedMemtableEpoch* NoFDBSealedEpochRing::ConsumerPeek(
+    uint32_t offset) {
+  const uint32_t head = head_.load(std::memory_order_acquire);
+  const uint32_t tail = tail_.load(std::memory_order_acquire);
+  const uint32_t depth = tail >= head ? tail - head : kCapacity - head + tail;
+  if (offset >= depth) {
     return nullptr;
   }
-  return &entries_[head_.load(std::memory_order_relaxed)];
+  return &entries_[(head + offset) % kCapacity];
+}
+
+const NoFDBSealedMemtableEpoch* NoFDBSealedEpochRing::ConsumerPeek(
+    uint32_t offset) const {
+  const uint32_t head = head_.load(std::memory_order_acquire);
+  const uint32_t tail = tail_.load(std::memory_order_acquire);
+  const uint32_t depth = tail >= head ? tail - head : kCapacity - head + tail;
+  if (offset >= depth) {
+    return nullptr;
+  }
+  return &entries_[(head + offset) % kCapacity];
 }
 
 void NoFDBSealedEpochRing::RefMemtables(

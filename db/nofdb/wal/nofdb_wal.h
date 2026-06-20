@@ -5,9 +5,12 @@
 #include <mutex>
 
 #include "db/nofdb/foreground/nofdb_foreground_record.h"
+#include "db/nofdb/io/nof_common.h"
+#include "db/nofdb/io/nof_client.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_diagnostics.h"
 #include "db/nofdb/wal/nofdb_wal_record.h"
+#include "db/nofdb/wal/nofdb_wal_segment_control.h"
 #include "db/nofdb/wal/nofdb_wal_spinlock.h"
 #include "db/nofdb/space/nof_append_log.h"
 #include "db/nofdb/space/nof_log_common.h"
@@ -18,6 +21,8 @@
 #include "rocksdb/types.h"
 
 #include "db/nofdb/space/nof_append_log.h"
+
+class NoFClient;
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -55,10 +60,29 @@ public:
                                  uint32_t record_count,
                                  uint64_t thread_id,
                                  NoFDBWALAppendTicket* ticket);
+  Status ReserveForegroundBufferedRecord(uint64_t aligned_len,
+                                         uint64_t* byte_offset,
+                                         uint64_t* wal_generation,
+                                         uint64_t* record_index);
+  Status SubmitForegroundBufferedRecord(uint64_t byte_offset, void* buffer,
+                                        uint32_t size,
+                                        NoFSubmitCheckOp* op,
+                                        NoFIOHandle* handle);
+  void RecordForegroundBufferedWriteBytes(uint64_t thread_id,
+                                          uint64_t client_bytes,
+                                          uint64_t wal_bytes);
+  uint32_t PollForegroundBufferedRecord(uint64_t thread_id,
+                                        uint32_t budget = 0);
+  NoFIOCompletionStatus CheckForegroundBufferedRecord(
+      const NoFIOHandle& handle);
+  void ReapForegroundBufferedRecord(NoFIOHandle* handle);
   Status CheckForegroundAppend(NoFDBWALAppendTicket* ticket,
                                bool* durable);
   void ReapForegroundAppend(NoFDBWALAppendTicket* ticket);
   uint32_t PollForegroundAppend(uint64_t thread_id, uint32_t budget = 0);
+  bool CopyForegroundAppendReplicaLatency(
+      const NoFDBWALAppendTicket* ticket,
+      NoFReplicaLatencyBreakdown* out) const;
   // Replay all changes present in this WAL to the memtable
   Status Replay(NoFDBMemtable* mem, SequenceNumber* seq);
   // Closes the WAL gracefully. Foreground append tickets must be reaped by the
@@ -90,7 +114,8 @@ public:
                                       uint64_t* aligned_len) {
     uint64_t logical_len = 0;
     return nofdb_wal_record::PointBatchWALSize(
-        records, record_count, _buffsize, &logical_len, aligned_len);
+        records, record_count, NoFDBConfig::wal_block_size, &logical_len,
+        aligned_len);
   }
   inline bool SpaceLeftForegroundAligned(const size_t aligned_len) {
     _lock->lock();
@@ -112,12 +137,7 @@ public:
     _is_inactive = true;
     return Status::OK();
   }
-  inline Status MarkActiveAndSetGeneration(uint64_t generation){
-    _generation = generation;
-    _next_record_index = 1;
-    _is_inactive = false;
-    return Status::OK();
-  }
+  Status MarkActiveAndSetGeneration(uint64_t generation);
   inline bool IsInactive() { return _is_inactive; }
   inline uint64_t generation() const { return _generation; }
   inline uint64_t wal_id() const { return _wal_id; }
@@ -125,6 +145,9 @@ public:
     return (_log.GetWriteHead() - _min_lba) * _lba_size;
   }
   inline uint64_t next_record_index() const { return _next_record_index; }
+  inline uint64_t record_area_start_offset() const {
+    return _record_area_start_offset;
+  }
 
   // Timing
   inline TimingCounter GetReplayPerfCounter() { return replay_perf_counter_; }
@@ -152,7 +175,15 @@ public:
   Status ReserveForegroundRecord(uint64_t aligned_len, uint64_t* byte_offset,
                                  uint64_t* wal_generation,
                                  uint64_t* record_index);
+  Status WriteReplicatedRangeAndWait(uint64_t byte_offset, void* buffer,
+                                     uint64_t size,
+                                     NoFIOEngineSource source);
   Status ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq);
+  Status ReadSegmentControl(NoFDBWALSegmentControl* control);
+  Status WriteSegmentControl(NoFDBWALSegmentState state,
+                             uint64_t durable_end_offset);
+  uint64_t RecoverScanEndOffset(
+      const NoFDBWALSegmentControl& control) const;
 
   NOFLOG::NOFAppendLog _log;
   bool _is_inactive = false;
@@ -160,6 +191,7 @@ public:
   uint64_t _min_lba;
 
   const size_t _buffsize;
+  const uint64_t _record_area_start_offset;
 
   uint64_t _thread_num;
   uint64_t _generation;

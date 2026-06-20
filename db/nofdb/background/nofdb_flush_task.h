@@ -2,6 +2,8 @@
 #define NOFDB_FLUSH_TASK_H
 
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -19,15 +21,45 @@ namespace ROCKSDB_NAMESPACE {
 class NoFDBBackgroundIO;
 class NoFDBBackgroundIOHandle;
 class NoFDBBackgroundService;
-class NoFDBBackgroundTask;
-class NoFDBForegroundOwnerState;
+struct NoFDBBackgroundTask;
+struct NoFDBForegroundOwnerState;
 class SSTableIndexCompressed;
 struct NoFDBSealedMemtableEpoch;
 class NoFDBImpl;
+struct NoFDBFlushEpochContext;
 
-struct NoFDBPendingCacheInstall {
+struct NoFDBFlushSSTableSlot {
+  NoFDBFlushEpochContext* epoch = nullptr;
+  NoFDBBackgroundIOHandle* io = nullptr;
   SSMetaData meta;
-  SSTableIndexCompressed* index = nullptr;
+  NoFDBSSTableBuildContext builder;
+  NoFDBSSTableWriteDescriptor desc;
+  std::pair<uint64_t, uint64_t> lba_range{0, 0};
+  uint64_t submit_time_us = 0;
+  uint64_t complete_time_us = 0;
+  bool lba_allocated = false;
+  bool valid = false;
+};
+
+struct NoFDBPendingWALReclaim {
+  NoFDBBackgroundTask* control_task = nullptr;
+  uint64_t epoch_id = 0;
+  bool started = false;
+};
+
+struct NoFDBFlushEpochContext {
+  NoFDBBackgroundTask* control_task = nullptr;
+  NoFDBSealedMemtableEpoch* sealed = nullptr;
+  InternalIterator* iterator = nullptr;
+  std::vector<SSMetaData> committed_metas;
+  std::unique_ptr<NoFDBVersionEdit> edit;
+  uint64_t l0_version_no = 0;
+  uint64_t mem_epoch_id = 0;
+  uint64_t last_sst_io_complete_time_us = 0;
+  bool l0_version_assigned = false;
+  bool iterator_exhausted = false;
+  bool sst_io_done = false;
+  bool metadata_submitted = false;
 };
 
 class NoFDBFlushEpochTask {
@@ -43,72 +75,61 @@ class NoFDBFlushEpochTask {
   bool active() const { return state_ != State::kIdle; }
   bool owns_owner(uint32_t owner_id) const;
   uint32_t owner_id() const;
-  bool needs_l0_space_compaction() const;
   Status status() const { return status_; }
   void Reset();
 
  private:
   enum class State : uint8_t {
     kIdle = 0,
-    kQueued,
-    kWaitingForegroundDrain,
-    kWaitingL0Space,
-    kBuildingSSTable,
-    kSubmittingSSTableIO,
-    kWaitingSSTableIO,
-    kReadyToCommit,
-    kCommitting,
-    kCommitted,
-    kEnqueueWALReclaim,
-    kWaitingWALReclaim,
-    kDone,
+    kActive,
     kFailed,
   };
 
   Status StartForOwner(NoFDBForegroundOwnerState* owner);
   bool AdvanceActive(NoFDBBackgroundIO* io);
-  Status EnsureIterator();
-  Status StartNewSSTable(NoFDBBackgroundIO* io);
-  Status BuildAndMaybeSubmit(NoFDBBackgroundIO* io);
-  Status FinalizeAndSubmitActiveSSTable(NoFDBBackgroundIO* io);
-  Status CompleteActiveSSTableIO(NoFDBBackgroundIO* io);
-  Status BuildPendingIndexCacheInstall();
-  Status SubmitMetadataCommit();
-  Status PublishPendingCacheInstalls();
-  Status FinishCommittedEpoch();
-  bool HasL0Space() const;
-  void RequestL0Compaction();
-  void ReleaseActiveIO(NoFDBBackgroundIO* io);
-  void ReturnActiveLBA();
-  void CompleteControlTask(const Status& status);
+  Status AdmitEpochs();
+  Status AdmitOneEpoch(uint32_t offset);
+  Status EnsureIterator(NoFDBFlushEpochContext* epoch);
+  Status AdvanceFlushPipeline(NoFDBBackgroundIO* io);
+  NoFDBFlushEpochContext* FindBuildableEpoch();
+  Status StartBuildSlot(NoFDBBackgroundIO* io, NoFDBFlushEpochContext* epoch);
+  Status BuildReadySSTableIfPossible(NoFDBBackgroundIO* io);
+  Status FinalizeBuildSlot();
+  Status SubmitReadySSTable(NoFDBBackgroundIO* io);
+  Status CompleteInflightSSTableIO(NoFDBBackgroundIO* io);
+  bool HasPendingSSTableForEpoch(
+      const NoFDBFlushEpochContext* epoch) const;
+  void UpdateCompletedEpochs();
+  Status AdvancePostPipeline(NoFDBBackgroundIO* io);
+  Status AdvanceFrontPostEpoch();
+  Status AdvanceReclaimPipeline(NoFDBBackgroundIO* io);
+  Status BuildRuntimeIndexForSlot(NoFDBFlushSSTableSlot* slot);
+  Status SubmitMetadataCommit(NoFDBFlushEpochContext* epoch);
+  Status FinishCommittedEpoch(NoFDBFlushEpochContext* epoch);
+  void ReleaseSlotIO(NoFDBBackgroundIO* io, NoFDBFlushSSTableSlot* slot);
+  void ReturnSlotLBA(NoFDBFlushSSTableSlot* slot);
+  void ResetSlot(NoFDBBackgroundIO* io, NoFDBFlushSSTableSlot* slot);
+  void CompleteControlTask(NoFDBBackgroundTask** task, const Status& status);
+  void ReleaseEpochResources(NoFDBFlushEpochContext* epoch);
   void Fail(const Status& status);
-  void ReleaseIterator();
   void ResetWorkingState();
+  bool PipelineDrained() const;
 
   uint32_t worker_id_ = 0;
   NoFDBBackgroundService* service_ = nullptr;
   NoFDBImpl* db_ = nullptr;
-  NoFDBBackgroundTask* control_task_ = nullptr;
   NoFDBForegroundOwnerState* owner_ = nullptr;
-  NoFDBSealedMemtableEpoch* sealed_ = nullptr;
-  InternalIterator* iterator_ = nullptr;
+  NoFDBBackgroundIO* io_owner_ = nullptr;
   State state_ = State::kIdle;
   Status status_;
 
-  NoFDBBackgroundIOHandle* active_io_ = nullptr;
-  SSMetaData active_meta_;
-  NoFDBSSTableBuildContext builder_;
-  NoFDBSSTableWriteDescriptor active_desc_;
-  std::pair<uint64_t, uint64_t> active_lba_range_{0, 0};
-  bool active_lba_allocated_ = false;
+  NoFDBFlushSSTableSlot build_slot_;
+  std::deque<NoFDBFlushSSTableSlot> ready_slots_;
+  NoFDBFlushSSTableSlot inflight_slot_;
 
-  std::vector<SSMetaData> committed_metas_;
-  std::vector<NoFDBPendingCacheInstall> pending_cache_installs_;
-  NoFDBVersionEdit edit_;
-  uint64_t l0_version_no_ = 0;
-  bool l0_version_assigned_ = false;
-  bool iterator_exhausted_ = false;
-  bool compaction_requested_for_space_ = false;
+  std::deque<NoFDBFlushEpochContext> epochs_;
+  std::deque<NoFDBPendingWALReclaim> pending_reclaims_;
+  uint64_t last_sst_complete_time_us_ = 0;
   NoFDBWALReclaimTask reclaim_task_;
 };
 

@@ -23,7 +23,7 @@ template <std::size_t N> // actually, N - 1 is the number of WALs
 class NoFDBWALManager : public RefCounter {
  public:
   NoFDBWALManager(const NOFLOG::DeviceInfo& info, const uint64_t min_lba,
-                const uint64_t max_lba, NoFClient* nof_client, uint64_t thread_num, uint8_t whoami, uint32_t version = 0, uint64_t wal_buffer_size = 4096,
+                const uint64_t max_lba, NoFClient* nof_client, uint64_t thread_num, uint8_t whoami, uint32_t version = 0, uint64_t wal_buffer_size = NoFDBConfig::blocks_foreach_wal * NoFDBConfig::wal_block_size,
                 uint64_t is_degraded_service = false, uint64_t whoami_of_current_process = 0);
   // No copying or implicits
   NoFDBWALManager(const NoFDBWALManager&) = delete;

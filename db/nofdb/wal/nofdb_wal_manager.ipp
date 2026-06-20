@@ -107,6 +107,7 @@ Status NoFDBWALManager<N>::NewWAL(NoFDBWAL* before_wal, NoFDBWAL** wal, uint64_t
       before_wal->MarkInactive();
     }
   }
+  const size_t previous_head = wal_head_;
   current_wal_ = wals_[wal_head_];
   wal_head_++;
   if (wal_head_ == N) {
@@ -114,7 +115,14 @@ Status NoFDBWALManager<N>::NewWAL(NoFDBWAL* before_wal, NoFDBWAL** wal, uint64_t
   }
   *wal = current_wal_;
   current_wal_->Ref();
-  current_wal_->MarkActiveAndSetGeneration(version);
+  Status active_status = current_wal_->MarkActiveAndSetGeneration(version);
+  if (!active_status.ok()) {
+    current_wal_->Unref();
+    current_wal_ = nullptr;
+    wal_head_ = previous_head;
+    lock->unlock();
+    return active_status;
+  }
   next_generation_ = std::max<uint64_t>(next_generation_, version + 1);
   lock->unlock();
   return Status::OK();
@@ -155,7 +163,12 @@ Status NoFDBWALManager<N>::NewThreadWAL(NoFDBWAL* before_wal, NoFDBWAL** wal,
     wal_head_ = 0;
   }
 
-  next_wal->MarkActiveAndSetGeneration(version);
+  Status active_status = next_wal->MarkActiveAndSetGeneration(version);
+  if (!active_status.ok()) {
+    wal_head_ = wal_head_ == 0 ? N - 1 : wal_head_ - 1;
+    lock->unlock();
+    return active_status;
+  }
   next_generation_ = std::max<uint64_t>(next_generation_, version + 1);
   next_wal->Ref();
   *wal = next_wal;
@@ -180,6 +193,8 @@ NoFDBWAL* NoFDBWALManager<N>::GetCurrentWAL(uint64_t version) {
     lock->unlock();
     return current_wal_;
   }
+  const size_t previous_head = wal_head_;
+  bool advanced_head = false;
   if ((wal_head_ == 0 && wal_tail_ == N - 1) ||
       (wal_head_ != 0 && wal_head_ - 1 == wal_tail_)) {
     current_wal_ = wals_[wal_head_];
@@ -187,10 +202,19 @@ NoFDBWAL* NoFDBWALManager<N>::GetCurrentWAL(uint64_t version) {
     if (wal_head_ == N) {
       wal_head_ = 0;
     }
+    advanced_head = true;
   } else {
     current_wal_ = wals_[wal_head_ == 0 ? N - 1 : wal_head_ - 1];
   }
-  current_wal_->MarkActiveAndSetGeneration(version);
+  Status active_status = current_wal_->MarkActiveAndSetGeneration(version);
+  if (!active_status.ok()) {
+    current_wal_ = nullptr;
+    if (advanced_head) {
+      wal_head_ = previous_head;
+    }
+    lock->unlock();
+    return nullptr;
+  }
   next_generation_ = std::max<uint64_t>(next_generation_, version + 1);
   current_wal_->Ref();
   lock->unlock();
@@ -345,7 +369,6 @@ Status NoFDBWALManager<N>::RecoverFromMetadataState(
   wal_head_ = (state.active_segment_id + 1) % N;
   wal_tail_ = state.reclaim_segment_id;
   next_generation_ = state.active_generation + 1;
-  current_wal_->MarkActiveAndSetGeneration(state.active_generation);
   lock->unlock();
 
   Status s = Status::OK();

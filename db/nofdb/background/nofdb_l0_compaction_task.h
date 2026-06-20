@@ -107,7 +107,6 @@ class NoFDBL0CompactionTask {
   Status AdvanceMergeAndWrite(NoFDBBackgroundIO* io, bool* made_progress);
   Status FinishOutputs(NoFDBBackgroundIO* io, bool* done);
   Status SubmitMetadataCommit();
-  Status PublishPendingCacheInstalls();
   Status ApplyPendingLevelTransfers();
   Status MarkInputsDead(bool physical_reclaim);
   Status ShouldDropCurrentEntry(const Slice& key, bool* drop);

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "db/dbformat.h"
+#include "db/nofdb/wal/nofdb_wal_spinlock.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 
@@ -40,6 +41,7 @@ class NoFDBCompactionPlan {
   void SetLevels(uint8_t source_level);
   void SetBusy(bool busy) { busy_ = busy; }
   void SetTrivialMove(bool trivial_move) { trivial_move_ = trivial_move; }
+  void SetVersionRefLock(SpinLock* lock) { version_ref_lock_ = lock; }
   void SetVersionRef(NoFDBVersion* version);
   void SetRange(const InternalKey& smallest, const InternalKey& largest);
   std::vector<SSMetaData*>* mutable_inputs(uint8_t input_index);
@@ -53,6 +55,7 @@ class NoFDBCompactionPlan {
   bool busy_ = false;
   bool trivial_move_ = false;
   NoFDBVersion* version_ = nullptr;
+  SpinLock* version_ref_lock_ = nullptr;
   std::array<std::vector<SSMetaData*>, 2> inputs_;
   std::vector<SSMetaData*> grandparents_;
   InternalKey smallest_;

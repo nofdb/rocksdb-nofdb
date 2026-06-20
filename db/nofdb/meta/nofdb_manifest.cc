@@ -9,11 +9,14 @@
 #include <spdk/env.h>
 
 #include "db/nofdb/background/nofdb_background_io.h"
+#include "db/nofdb/io/nof_recovery_io.h"
 #include "db/nofdb/meta/nofdb_current_pointer.h"
 #include "db/nofdb/meta/nofdb_metadata_codec.h"
+#include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "port/port.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -36,7 +39,7 @@ NoFDBManifest::NoFDBManifest(const NOFLOG::DeviceInfo& info,
     : _metadata_log_min_lba(min_lba + 2),
       _metadata_log_max_lba(max_lba),
       _nof_client(nof_client),
-      _log(nof_client, info, min_lba + 2, max_lba),
+      _log(info, min_lba + 2, max_lba),
       _min_lba(min_lba),
       _max_lba(max_lba),
       _lba_size(info.lba_size) {
@@ -64,14 +67,13 @@ void NoFDBManifest::MarkPointerSlotValid(
 }
 
 Status NoFDBManifest::ReadCurrentPointerSlot(
-    NOFLOG::NOFLogRecoveryReader* reader, uint32_t slot, void* buffer) {
+    NoFDBRecoveryIO* reader, uint32_t slot, void* buffer) {
   if (reader == nullptr || buffer == nullptr) {
     return Status::InvalidArgument("NoFDB current pointer read argument null");
   }
-  NOFLOG::NOFLOGStatus read_status = reader->Read(
+  return reader->ReadRange(
       CurrentPointerSlotLBA(slot) * _lba_size, buffer, _lba_size,
       NoFIOEngineSource::Metadata);
-  return FromStatus(read_status);
 }
 
 bool NoFDBManifest::PointerCheckpointRange(
@@ -440,10 +442,10 @@ Status NoFDBManifest::ReadMetadataRange(uint64_t start_lba,
   const uint64_t bytes = lba_count * _lba_size;
   out->assign(bytes, '\0');
 
-  NOFLOG::NOFLogRecoveryReader reader(_nof_client);
-  NOFLOG::NOFLOGStatus prepare_status = reader.Prepare(1);
-  if (prepare_status != NOFLOG::NOFLOGStatus::Success) {
-    return FromStatus(prepare_status);
+  NoFDBRecoveryIO reader(_nof_client);
+  Status prepare_status = reader.Prepare(1);
+  if (!prepare_status.ok()) {
+    return prepare_status;
   }
   const uint64_t scratch_bytes =
       std::min<uint64_t>(bytes, NoFDBConfig::metadata_record_dma_buffer_size);
@@ -465,10 +467,9 @@ Status NoFDBManifest::ReadMetadataRange(uint64_t start_lba,
     const uint64_t step_lbas =
         std::min(std::min(remaining_lbas, lbas_until_end), scratch_lbas);
     const uint64_t step_bytes = step_lbas * _lba_size;
-    NOFLOG::NOFLOGStatus read_status =
-        _log.ReadWithRecoveryReader(&reader, current_lba, scratch, step_bytes);
-    if (read_status != NOFLOG::NOFLOGStatus::Success) {
-      status = FromStatus(read_status);
+    status = reader.ReadRange(current_lba * _lba_size, scratch, step_bytes,
+                              NoFIOEngineSource::Metadata);
+    if (!status.ok()) {
       break;
     }
     std::memcpy(&(*out)[buffer_offset], scratch, step_bytes);
@@ -578,10 +579,10 @@ Status NoFDBManifest::RecoverPublishedMetadata(
 
   std::vector<std::pair<nofdb_metadata::NoFDBCurrentPointerRecord, uint32_t>>
       candidates;
-  NOFLOG::NOFLogRecoveryReader reader(_nof_client);
-  NOFLOG::NOFLOGStatus prepare_status = reader.Prepare(1);
-  if (prepare_status != NOFLOG::NOFLOGStatus::Success) {
-    return FromStatus(prepare_status);
+  NoFDBRecoveryIO reader(_nof_client);
+  Status prepare_status = reader.Prepare(1);
+  if (!prepare_status.ok()) {
+    return prepare_status;
   }
   void* slot_buffer = spdk_dma_zmalloc(_lba_size, _lba_size, nullptr);
   if (slot_buffer == nullptr) {
@@ -638,17 +639,57 @@ Status NoFDBManifest::RecoverPublishedMetadata(
   return Status::OK();
 }
 
-Status NoFDBManifest::WriteCurrentPointerSync(
+Status NoFDBManifest::WriteReplicatedRangeForFreshOpen(uint64_t byte_offset,
+                                                       void* buffer,
+                                                       uint64_t size) {
+  if (_nof_client == nullptr || buffer == nullptr || size == 0 ||
+      size > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    return Status::InvalidArgument("invalid NoFDB metadata local write range");
+  }
+  if (_nof_client->prepare_local_io(1) != 0) {
+    return Status::IOError("NoFDB metadata prepare_local_io failed");
+  }
+
+  NoFSubmitCheckOp op;
+  NoFIOHandle handle;
+  int rc = _nof_client->submit_prepared_local_replicated_write(
+      &op, byte_offset, static_cast<uint32_t>(size), buffer, &handle,
+      NoFIOEngineSource::Metadata);
+  if (rc != 0) {
+    _nof_client->finish_local_io_epoch();
+    return Status::IOError("NoFDB metadata local write submit failed");
+  }
+
+  NoFIOCompletionStatus completion = NoFIOCompletionStatus::Invalid;
+  for (;;) {
+    _nof_client->poll_local_completions(0);
+    completion = _nof_client->check_local_completion(handle);
+    if (completion != NoFIOCompletionStatus::InProgress) {
+      break;
+    }
+    port::AsmVolatilePause();
+  }
+  _nof_client->reap_prepared_local_io(&handle);
+  if (_nof_client->finish_local_io_epoch() != 0) {
+    return Status::IOError("NoFDB metadata local write epoch not idle");
+  }
+  if (completion != NoFIOCompletionStatus::Succeeded) {
+    return Status::IOError("NoFDB metadata local write failed");
+  }
+  return Status::OK();
+}
+
+Status NoFDBManifest::WriteCurrentPointerForFreshOpen(
     const nofdb_metadata::NoFDBCurrentPointerRecord& pointer, uint32_t slot) {
   void* buffer = spdk_dma_zmalloc(_lba_size, _lba_size, nullptr);
   if (buffer == nullptr) {
-    return Status::IOError("NoFDB current pointer sync DMA allocation failed");
+    return Status::IOError("NoFDB current pointer DMA allocation failed");
   }
   Status s = nofdb_metadata::EncodeCurrentPointerSlot(
       pointer, _lba_size, static_cast<char*>(buffer), _lba_size);
   if (s.ok()) {
-    uint64_t lba = CurrentPointerSlotLBA(slot);
-    s = FromStatus(_log.WriteToSPDKDirect(&lba, buffer, _lba_size, true));
+    s = WriteReplicatedRangeForFreshOpen(CurrentPointerSlotLBA(slot) * _lba_size,
+                                         buffer, _lba_size);
   }
   spdk_dma_free(buffer);
   if (s.ok()) {
@@ -659,7 +700,7 @@ Status NoFDBManifest::WriteCurrentPointerSync(
   return s;
 }
 
-Status NoFDBManifest::WriteInitialCheckpointSync(
+Status NoFDBManifest::WriteInitialCheckpointForFreshOpen(
     const Slice& aligned_checkpoint_record) {
   if (aligned_checkpoint_record.empty() ||
       aligned_checkpoint_record.size() % _lba_size != 0) {
@@ -686,14 +727,14 @@ Status NoFDBManifest::WriteInitialCheckpointSync(
   }
   for (uint32_t i = 0; i < plan.segment_count; ++i) {
     const NOFLOG::NOFCircleLogAsyncAppendSegment& segment = plan.segments[i];
-    uint64_t lba = segment.lba;
     void* buffer = spdk_dma_zmalloc(segment.size, _lba_size, nullptr);
     if (buffer == nullptr) {
       return Status::IOError("NoFDB initial checkpoint DMA allocation failed");
     }
     std::memcpy(buffer, aligned_checkpoint_record.data() + segment.buffer_offset,
                 segment.size);
-    s = FromStatus(_log.WriteToSPDKDirect(&lba, buffer, segment.size, true));
+    s = WriteReplicatedRangeForFreshOpen(segment.lba * _lba_size, buffer,
+                                         segment.size);
     spdk_dma_free(buffer);
     if (!s.ok()) {
       return s;
@@ -711,7 +752,7 @@ Status NoFDBManifest::WriteInitialCheckpointSync(
   if (!s.ok()) {
     return s;
   }
-  return WriteCurrentPointerSync(pointer, 0);
+  return WriteCurrentPointerForFreshOpen(pointer, 0);
 }
 
 Status NoFDBManifest::Reset() {

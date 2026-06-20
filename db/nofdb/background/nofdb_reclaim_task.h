@@ -9,9 +9,9 @@
 namespace ROCKSDB_NAMESPACE {
 
 class NoFDBBackgroundService;
-class NoFDBBackgroundTask;
+struct NoFDBBackgroundTask;
 class NoFDBBackgroundIO;
-class NoFDBForegroundOwnerState;
+struct NoFDBForegroundOwnerState;
 class NoFDBImpl;
 class NoFDBWAL;
 

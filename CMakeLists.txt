@@ -103,6 +103,8 @@ option(NOFDB_CALCULATE_WRITE_AMPLIFICATION
   "Enable low-overhead NoFDB WAL/flush/compaction write byte counters" OFF)
 option(NOFDB_IO_ENGINE_BREAKDOWN_STATS
   "Enable source-aware NoFDB io engine traffic counters" OFF)
+option(NOFDB_WAL_BUFFERED_NVMEOF_MODE
+  "Build NoFDB with the WAL buffered NVMe-oF replication path enabled" OFF)
 set(NOFDB_DEPS_PREFIX "" CACHE PATH "Optional install prefix for NoFDB dependencies")
 set(NOFDB_SPDK_ROOT "" CACHE PATH "SPDK source root for NoFDB plugin")
 set(NOFDB_BRPC_ROOT "" CACHE PATH "brpc-nofdb source root for NoFDB plugin")
@@ -126,6 +128,9 @@ if(NOFDB_PLUGIN)
   endif()
   if(NOFDB_IO_ENGINE_BREAKDOWN_STATS)
     add_definitions(-DNOFDB_IO_ENGINE_BREAKDOWN_STATS)
+  endif()
+  if(NOFDB_WAL_BUFFERED_NVMEOF_MODE)
+    add_definitions(-DNOFDB_WAL_BUFFERED_NVMEOF_MODE)
   endif()
   include("${CMAKE_CURRENT_LIST_DIR}/db/nofdb/table/cmake/FindSPDK.cmake")
   include_directories(${SPDK_INCLUDE_DIRS})
@@ -1120,6 +1125,7 @@ set(NOFDB_SOURCES
   db/nofdb/io/nof_client.cc
   db/nofdb/io/nof_io_engine_stats.cc
   db/nofdb/io/nof_initiator.cc
+  db/nofdb/io/nof_recovery_io.cc
   db/nofdb/io/nof_conn.cc
   db/nofdb/io/nof_op.cc
   db/nofdb/space/nof_log.cc
@@ -1145,6 +1151,7 @@ set(NOFDB_SOURCES
   db/nofdb/impl/nofdb_impl_diagnostics.cc
   db/nofdb/read/nofdb_owner_read.cc
   db/nofdb/read/nofdb_foreground_read.cc
+  db/nofdb/read/nofdb_read_kv_cache.cc
   db/nofdb/read/nofdb_read_value_io.cc
   db/nofdb/memtable/nofdb_memtable.cc
   db/nofdb/table/nofdb_ln_sstable.cc
@@ -1160,11 +1167,11 @@ set(NOFDB_SOURCES
 	  db/nofdb/wal/nofdb_wal.cc
 	  db/nofdb/wal/nofdb_wal_pipeline.cc
 	  db/nofdb/wal/nofdb_wal_record.cc
+	  db/nofdb/wal/nofdb_wal_segment_control.cc
+  db/nofdb/wal_buffer/nofdb_wal_buffer_page.cc
   db/nofdb/utils/nofdb_diagnostics.cc
   db/nofdb/utils/nofdb_logger.cc
   db/impl_change/impl_change.cc
-  db/nofdb/table/nofdb_index_cache.cc
-  db/nofdb/table/nofdb_sstable_index_cache.cc
   db/nofdb/table/nofdb_index_compressed.cc
 )
 

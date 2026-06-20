@@ -96,14 +96,8 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
   ln_reclaim_task_.reset(new NoFDBLNReclaimTask());
   ln_reclaim_task_->Init(worker_id_, service_);
 
-  flush_tasks_.clear();
-  flush_tasks_.reserve(NoFDBConfig::background_flush_task_concurrency_per_worker);
-  for (uint32_t i = 0;
-       i < NoFDBConfig::background_flush_task_concurrency_per_worker; ++i) {
-    std::unique_ptr<NoFDBFlushEpochTask> task(new NoFDBFlushEpochTask());
-    task->Init(worker_id_, service_);
-    flush_tasks_.push_back(std::move(task));
-  }
+  flush_task_.reset(new NoFDBFlushEpochTask());
+  flush_task_->Init(worker_id_, service_);
 
   running_.store(true, std::memory_order_release);
   start_status.set_value(Status::OK());
@@ -135,13 +129,14 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
     progress |= AdvanceMetadataCommitTasks(4);
 
     const bool foreground_pressure = HasForegroundDrainWork();
-    const bool flush_needs_l0_space = HasFlushTaskWaitingForL0Space();
-    if (!foreground_pressure || flush_needs_l0_space) {
-      progress |= AdvanceL0Tasks(service_ok);
-    }
-    if (!foreground_pressure) {
-      progress |= AdvanceLNTasks(service_ok);
-    }
+    io_->SetCompactionSubmissionEnabled(!foreground_pressure);
+    // Existing compaction/reclaim state machines may keep advancing, but new
+    // background range work is not admitted while foreground-visible flush or
+    // metadata drain work exists.
+    const bool allow_background_range_start =
+        service_ok && !foreground_pressure;
+    progress |= AdvanceL0Tasks(allow_background_range_start);
+    progress |= AdvanceLNTasks(allow_background_range_start);
     progress |= AdvanceMetadataCommitTasks(4);
 
     if (!progress) {
@@ -153,7 +148,7 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
   }
 
   running_.store(false, std::memory_order_release);
-  flush_tasks_.clear();
+  flush_task_.reset();
   ln_compaction_task_.reset();
   ln_reclaim_task_.reset();
   l0_compaction_task_.reset();
@@ -253,12 +248,10 @@ bool NoFDBBackgroundWorker::AdvanceFlushTasks(bool allow_start) {
   }
 
   bool progress = false;
-  for (auto& task : flush_tasks_) {
-    if (task != nullptr && task->Advance(io_.get())) {
-      progress = true;
-      if (stats_ != nullptr) {
-        stats_->RecordWorkerTaskStep();
-      }
+  if (flush_task_ != nullptr && flush_task_->Advance(io_.get())) {
+    progress = true;
+    if (stats_ != nullptr) {
+      stats_->RecordWorkerTaskStep();
     }
   }
 
@@ -271,29 +264,18 @@ bool NoFDBBackgroundWorker::AdvanceFlushTasks(bool allow_start) {
     return progress;
   }
 
-  for (auto& task : flush_tasks_) {
-    if (task == nullptr || task->active()) {
-      continue;
-    }
-    for (uint32_t owner_id = worker_id_; owner_id < db->foreground_owner_count_;
-         owner_id += service_->worker_count()) {
-      bool owner_already_active = false;
-      for (const auto& existing : flush_tasks_) {
-        if (existing != nullptr && existing->owns_owner(owner_id)) {
-          owner_already_active = true;
-          break;
-        }
+  if (flush_task_ == nullptr || flush_task_->active()) {
+    return progress;
+  }
+
+  for (uint32_t owner_id = worker_id_; owner_id < db->foreground_owner_count_;
+       owner_id += service_->worker_count()) {
+    if (flush_task_->TryStart(owner_id, io_.get())) {
+      progress = true;
+      if (stats_ != nullptr) {
+        stats_->RecordWorkerTaskStep();
       }
-      if (owner_already_active) {
-        continue;
-      }
-      if (task->TryStart(owner_id, io_.get())) {
-        progress = true;
-        if (stats_ != nullptr) {
-          stats_->RecordWorkerTaskStep();
-        }
-        break;
-      }
+      break;
     }
   }
   return progress;
@@ -318,21 +300,7 @@ bool NoFDBBackgroundWorker::AdvanceMetadataCommitTasks(uint32_t budget) {
 }
 
 bool NoFDBBackgroundWorker::HasLocalFlushWork() const {
-  for (const auto& task : flush_tasks_) {
-    if (task != nullptr && task->active()) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool NoFDBBackgroundWorker::HasFlushTaskWaitingForL0Space() const {
-  for (const auto& task : flush_tasks_) {
-    if (task != nullptr && task->needs_l0_space_compaction()) {
-      return true;
-    }
-  }
-  return false;
+  return flush_task_ != nullptr && flush_task_->active();
 }
 
 bool NoFDBBackgroundWorker::HasAssignedSealedEpochs() const {

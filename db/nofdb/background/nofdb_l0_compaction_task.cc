@@ -11,8 +11,6 @@
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/nofdb_impl.h"
 #include "db/nofdb/space/nofdb_sstable_allocator.h"
-#include "db/nofdb/table/nofdb_index_cache.h"
-#include "db/nofdb/table/nofdb_sstable_index_cache.h"
 #include "db/nofdb/table/nofdb_sstable_manager.h"
 #include "port/port.h"
 
@@ -167,10 +165,6 @@ Status NoFDBL0ReclaimTask::ReleasePhysicalSlots() {
   for (SSMetaData* meta : reclaimable_) {
     if (meta == nullptr) {
       continue;
-    }
-    s = db_->versions_->RemoveIndexCacheBySSNumber(meta->version_no);
-    if (!s.ok()) {
-      return s;
     }
     edit_.RemoveDeletedSSTable(0, *meta);
   }
@@ -417,10 +411,7 @@ bool NoFDBL0CompactionTask::Advance(NoFDBBackgroundIO* io) {
       return false;
 
     case State::kCommitted: {
-      Status s = PublishPendingCacheInstalls();
-      if (s.ok()) {
-        s = ApplyPendingLevelTransfers();
-      }
+      Status s = ApplyPendingLevelTransfers();
       if (!s.ok()) {
         Fail(s, io);
         return true;
@@ -443,6 +434,8 @@ Status NoFDBL0CompactionTask::PickAndReservePlan() {
   }
 
   Status s;
+  plan_.Reset();
+  plan_.SetVersionRefLock(nullptr);
   {
     MutexLock lock(&db_->mutex_);
     if (!db_->bg_error_.ok() || db_->shutdown_) {
@@ -455,12 +448,17 @@ Status NoFDBL0CompactionTask::PickAndReservePlan() {
         !db_->versions_->NeedsL0Compaction()) {
       return Status::Busy("NoFDB L0 compaction not needed");
     }
+    db_->_lock_imm_and_version_ref->lock();
     s = db_->versions_->PickCompactionPlan(0, &plan_);
+    db_->_lock_imm_and_version_ref->unlock();
   }
+  plan_.SetVersionRefLock(db_->_lock_imm_and_version_ref);
   if (!s.ok()) {
+    plan_.Reset();
     return s;
   }
   if (!plan_.valid()) {
+    plan_.Reset();
     return Status::Busy("NoFDB L0 compaction plan invalid");
   }
 
@@ -699,39 +697,6 @@ Status NoFDBL0CompactionTask::SubmitMetadataCommit() {
   return Status::OK();
 }
 
-Status NoFDBL0CompactionTask::PublishPendingCacheInstalls() {
-  if (db_ == nullptr || db_->versions_ == nullptr) {
-    return Status::InvalidArgument("invalid NoFDB L0 cache publish state");
-  }
-  for (NoFDBCompactionOutputRecord& output : pending_outputs_) {
-    if (output.index == nullptr) {
-      continue;
-    }
-    Status s = Status::OK();
-    if (db_->versions_->_index_cache != nullptr) {
-      s = db_->versions_->_index_cache->InsertCache(
-          output.meta, plan_.output_level(), *output.index);
-      if (!s.ok()) {
-        return s;
-      }
-    }
-    if (db_->versions_->_sstable_index_cache != nullptr) {
-      s = db_->versions_->_sstable_index_cache->InsertCache(output.meta,
-                                                            output.index);
-      if (!s.ok()) {
-        output.index = nullptr;
-        return s;
-      }
-      output.index = nullptr;
-    } else {
-      delete output.index;
-      output.index = nullptr;
-    }
-  }
-  pending_outputs_.clear();
-  return Status::OK();
-}
-
 Status NoFDBL0CompactionTask::ApplyPendingLevelTransfers() {
   if (!pending_level_transfer_) {
     return Status::OK();
@@ -884,10 +849,6 @@ void NoFDBL0CompactionTask::ReleaseStreamInputs(NoFDBBackgroundIO* io) {
 }
 
 void NoFDBL0CompactionTask::DeletePendingIndexes() {
-  for (NoFDBCompactionOutputRecord& output : pending_outputs_) {
-    delete output.index;
-    output.index = nullptr;
-  }
   pending_outputs_.clear();
 }
 

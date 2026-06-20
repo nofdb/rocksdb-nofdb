@@ -7,6 +7,7 @@
 #include <vector>
 #include <iostream>
 
+#include "db/nofdb/io/nof_recovery_io.h"
 #include "db/nofdb/memtable/nofdb_memtable.h"
 #include "db/nofdb/wal/nofdb_wal_pipeline.h"
 #include "db/nofdb/wal/nofdb_wal_record.h"
@@ -16,6 +17,7 @@
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/types.h"
+#include "port/port.h"
 #include "util/coding.h"
 #include "nofdb_wal.h"
 
@@ -50,10 +52,11 @@ NoFDBWAL::NoFDBWAL(const NOFLOG::DeviceInfo& info, const uint64_t min_lba,
                    const uint64_t max_lba, NoFClient* nof_client,
                    uint64_t thread_num, uint32_t version,
                    uint64_t wal_id, uint64_t wal_buffer_size)
-    : _log(nof_client, info, min_lba, max_lba),
+    : _log(info, min_lba, max_lba),
       _lba_size(info.lba_size),
       _min_lba(min_lba),
       _buffsize(wal_buffer_size),
+      _record_area_start_offset(NoFDBWALSegmentControlCodec::kControlBlockSize),
       _thread_num(thread_num),
       _generation(version),
       _wal_id(wal_id),
@@ -91,11 +94,51 @@ NoFDBWAL::~NoFDBWAL() noexcept
   delete _lock;
 }
 
+Status NoFDBWAL::WriteReplicatedRangeAndWait(uint64_t byte_offset,
+                                             void* buffer, uint64_t size,
+                                             NoFIOEngineSource source) {
+  if (_nof_client == nullptr || buffer == nullptr || size == 0 ||
+      size > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    return Status::InvalidArgument("invalid NoFDB WAL local write range");
+  }
+  if (_nof_client->prepare_local_io(1) != 0) {
+    return Status::IOError("NoFDB WAL prepare_local_io failed");
+  }
+
+  NoFSubmitCheckOp op;
+  NoFIOHandle handle;
+  int rc = _nof_client->submit_prepared_local_replicated_write(
+      &op, byte_offset, static_cast<uint32_t>(size), buffer, &handle, source);
+  if (rc != 0) {
+    if (handle.impl != nullptr) {
+      _nof_client->reap_prepared_local_io(&handle);
+    }
+    return Status::IOError("NoFDB WAL local write submit failed");
+  }
+
+  NoFIOCompletionStatus completion = NoFIOCompletionStatus::Invalid;
+  for (;;) {
+    _nof_client->poll_local_completions(0);
+    completion = _nof_client->check_local_completion(handle);
+    if (completion != NoFIOCompletionStatus::InProgress) {
+      break;
+    }
+    port::AsmVolatilePause();
+  }
+  _nof_client->reap_prepared_local_io(&handle);
+  if (completion != NoFIOCompletionStatus::Succeeded) {
+    return Status::IOError("NoFDB WAL local write failed");
+  }
+  return Status::OK();
+}
+
 Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq) 
 {
   NOFDB_LOG_INFO("INFO: WAL: Replaying unordered WAL\n");
   Status status = Status::OK();
-  if (_log.Empty()) {
+  const uint64_t replay_end = std::min<uint64_t>(_buffsize,
+                                                 append_lba_offset());
+  if (replay_end <= _record_area_start_offset) {
     NOFDB_LOG_INFO("INFO: WAL: <EMPTY> unoredered replayed\n");
     return status;
   }
@@ -110,8 +153,8 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
   std::vector<ReplayEntry> entries;
 
   const uint64_t block_size = NoFDBConfig::wal_block_size;
-  NOFLOG::NOFLogRecoveryReader reader(_nof_client);
-  status = FromStatus(reader.Prepare(1));
+  NoFDBRecoveryIO reader(_nof_client);
+  status = reader.Prepare(1);
   if (!status.ok()) {
     return status;
   }
@@ -123,11 +166,11 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
     return status;
   }
 
-  for (uint64_t offset = 0;
-       offset + nofdb_wal_record::kPointBatchRecordHeaderSize <= _buffsize;) {
-    status = FromStatus(_log.ReadWithRecoveryReader(
-        &reader, _log.GetLbaMin() + offset / _lba_size, record_buffer,
-        block_size));
+  for (uint64_t offset = _record_area_start_offset;
+       offset + nofdb_wal_record::kPointBatchRecordHeaderSize <= replay_end;) {
+    status = reader.ReadRange(
+        (_log.GetLbaMin() * _lba_size) + offset, record_buffer, block_size,
+        NoFIOEngineSource::WAL);
     if (!status.ok()) {
       break;
     }
@@ -143,7 +186,7 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
     const uint64_t record_aligned_bytes =
         static_cast<uint64_t>(header.record_lba_count) * block_size;
     if (record_aligned_bytes == 0 ||
-        record_aligned_bytes > _buffsize - offset) {
+        record_aligned_bytes > replay_end - offset) {
       offset += block_size;
       continue;
     }
@@ -157,9 +200,9 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
     if (!status.ok()) {
       break;
     }
-    status = FromStatus(_log.ReadWithRecoveryReader(
-        &reader, _log.GetLbaMin() + offset / _lba_size, record_buffer,
-        record_aligned_bytes));
+    status = reader.ReadRange(
+        (_log.GetLbaMin() * _lba_size) + offset, record_buffer,
+        record_aligned_bytes, NoFIOEngineSource::WAL);
     if (!status.ok()) {
       break;
     }
@@ -261,8 +304,16 @@ Status NoFDBWAL::ReplayUnordered(NoFDBMemtable* mem, SequenceNumber* seq)
 }
 
 Status NoFDBWAL::BeginLocalReuse() {
+  _lock->lock();
   this->MarkInactive();
-  return FromStatus(_log.ResetAll());
+  Status status =
+      WriteSegmentControl(NoFDBWALSegmentState::kFree,
+                          _record_area_start_offset);
+  if (status.ok()) {
+    status = FromStatus(_log.ResetAll());
+  }
+  _lock->unlock();
+  return status;
 }
 
 Status NoFDBWAL::PrepareFreshResetWriteWindow(uint64_t progress_bytes,
@@ -398,9 +449,33 @@ Status NoFDBWAL::RecoverGeneration(uint64_t generation) {
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   uint64_t before = _clock->NowMicros();
 #endif
+  NoFDBWALSegmentControl control;
+  status = ReadSegmentControl(&control);
+  if (!status.ok()) {
+    return status;
+  }
+  if (control.segment_id != _wal_id) {
+    return Status::Corruption("NoFDB WAL control segment id mismatch");
+  }
+  if (control.generation != generation) {
+    return Status::Corruption("NoFDB WAL control generation mismatch");
+  }
+  if (control.state == static_cast<uint32_t>(NoFDBWALSegmentState::kFree)) {
+    return Status::Corruption("NoFDB WAL metadata requires a free segment");
+  }
+  if (control.data_start_offset != _record_area_start_offset ||
+      control.data_start_offset >= _buffsize) {
+    return Status::Corruption("NoFDB WAL control data range is invalid");
+  }
+  _next_record_index = std::max<uint64_t>(1, control.next_record_index);
+  const uint64_t scan_end = RecoverScanEndOffset(control);
+  if (scan_end < control.data_start_offset || scan_end > _buffsize) {
+    return Status::Corruption("NoFDB WAL control replay boundary invalid");
+  }
+
   const uint64_t block_size = NoFDBConfig::wal_block_size;
-  NOFLOG::NOFLogRecoveryReader reader(_nof_client);
-  status = FromStatus(reader.Prepare(1));
+  NoFDBRecoveryIO reader(_nof_client);
+  status = reader.Prepare(1);
   if (!status.ok()) {
     return status;
   }
@@ -412,13 +487,13 @@ Status NoFDBWAL::RecoverGeneration(uint64_t generation) {
     return status;
   }
 
-  uint64_t max_valid_end = 0;
-  for (uint64_t offset = 0;
+  uint64_t max_valid_end = control.data_start_offset;
+  for (uint64_t offset = control.data_start_offset;
        offset + nofdb_wal_record::kPointBatchRecordHeaderSize <=
-       _buffsize;) {
-    status = FromStatus(_log.ReadWithRecoveryReader(
-        &reader, _log.GetLbaMin() + offset / _lba_size, record_buffer,
-        block_size));
+       scan_end;) {
+    status = reader.ReadRange(
+        (_log.GetLbaMin() * _lba_size) + offset, record_buffer, block_size,
+        NoFIOEngineSource::WAL);
     if (!status.ok()) {
       break;
     }
@@ -437,7 +512,7 @@ Status NoFDBWAL::RecoverGeneration(uint64_t generation) {
     }
     const uint64_t aligned_bytes =
         static_cast<uint64_t>(header.record_lba_count) * block_size;
-    if (aligned_bytes == 0 || aligned_bytes > _buffsize - offset) {
+    if (aligned_bytes == 0 || aligned_bytes > scan_end - offset) {
       offset += block_size;
       continue;
     }
@@ -447,9 +522,9 @@ Status NoFDBWAL::RecoverGeneration(uint64_t generation) {
       if (!status.ok()) {
         break;
       }
-      status = FromStatus(_log.ReadWithRecoveryReader(
-          &reader, _log.GetLbaMin() + offset / _lba_size, record_buffer,
-          aligned_bytes));
+      status = reader.ReadRange(
+          (_log.GetLbaMin() * _lba_size) + offset, record_buffer,
+          aligned_bytes, NoFIOEngineSource::WAL);
       if (!status.ok()) {
         break;
       }
@@ -483,7 +558,7 @@ Status NoFDBWAL::RecoverGeneration(uint64_t generation) {
 Status NoFDBWAL::Replay(NoFDBMemtable* mem, SequenceNumber* seq) 
 {
   Status status = Status::OK();
-  if (_log.Empty()) {
+  if (append_lba_offset() <= _record_area_start_offset) {
     return status;
   }
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
@@ -499,7 +574,100 @@ Status NoFDBWAL::Replay(NoFDBMemtable* mem, SequenceNumber* seq)
 Status NoFDBWAL::Close(uint64_t thread_id) 
 {
   (void)thread_id;
-  return Status::OK();
+  _lock->lock();
+  Status status =
+      WriteSegmentControl(NoFDBWALSegmentState::kSealed,
+                          append_lba_offset());
+  _lock->unlock();
+  return status;
+}
+
+Status NoFDBWAL::ReadSegmentControl(NoFDBWALSegmentControl* control) {
+  if (control == nullptr) {
+    return Status::InvalidArgument("invalid NoFDB WAL control output");
+  }
+  void* buffer = spdk_dma_zmalloc(_record_area_start_offset, _lba_size,
+                                  nullptr);
+  if (buffer == nullptr) {
+    return Status::IOError("NoFDB WAL control DMA allocation failed");
+  }
+  NoFDBRecoveryIO reader(_nof_client);
+  Status status = reader.Prepare(1);
+  if (status.ok()) {
+    status = reader.ReadRange(_log.GetLbaMin() * _lba_size, buffer,
+                              _record_area_start_offset,
+                              NoFIOEngineSource::WAL);
+  }
+  if (status.ok()) {
+    status = NoFDBWALSegmentControlCodec::Decode(
+        static_cast<const char*>(buffer), _record_area_start_offset, control);
+  }
+  spdk_dma_free(buffer);
+  return status;
+}
+
+Status NoFDBWAL::WriteSegmentControl(NoFDBWALSegmentState state,
+                                     uint64_t durable_end_offset) {
+  if (_record_area_start_offset == 0 ||
+      _record_area_start_offset % _lba_size != 0 ||
+      _record_area_start_offset >= _buffsize) {
+    return Status::InvalidArgument("NoFDB WAL segment control range invalid");
+  }
+  if (durable_end_offset == 0) {
+    durable_end_offset = _record_area_start_offset;
+  }
+  if (durable_end_offset < _record_area_start_offset ||
+      durable_end_offset > _buffsize ||
+      durable_end_offset % _lba_size != 0) {
+    return Status::InvalidArgument("NoFDB WAL segment control end invalid");
+  }
+
+  void* buffer = spdk_dma_zmalloc(_record_area_start_offset, _lba_size,
+                                  nullptr);
+  if (buffer == nullptr) {
+    return Status::IOError("NoFDB WAL control DMA allocation failed");
+  }
+  NoFDBWALSegmentControl control;
+  control.state = static_cast<uint32_t>(state);
+  control.segment_id = _wal_id;
+  control.generation = _generation;
+  control.data_start_offset = _record_area_start_offset;
+  control.durable_end_offset = durable_end_offset;
+  control.next_record_index = _next_record_index;
+  Status status = NoFDBWALSegmentControlCodec::Encode(
+      control, static_cast<char*>(buffer), _record_area_start_offset);
+  if (status.ok()) {
+    status = WriteReplicatedRangeAndWait(_log.GetLbaMin() * _lba_size, buffer,
+                                         _record_area_start_offset,
+                                         NoFIOEngineSource::WAL);
+  }
+  spdk_dma_free(buffer);
+  return status;
+}
+
+uint64_t NoFDBWAL::RecoverScanEndOffset(
+    const NoFDBWALSegmentControl& control) const {
+  if (control.state == static_cast<uint32_t>(NoFDBWALSegmentState::kSealed)) {
+    return control.durable_end_offset;
+  }
+  return _buffsize;
+}
+
+Status NoFDBWAL::MarkActiveAndSetGeneration(uint64_t generation) {
+  _lock->lock();
+  _generation = generation;
+  _next_record_index = 1;
+  _is_inactive = false;
+  Status status = FromStatus(
+      _log.RecoverPointers(_log.GetLbaMin() +
+                           _record_area_start_offset / _lba_size));
+  if (status.ok()) {
+    status =
+        WriteSegmentControl(NoFDBWALSegmentState::kActive,
+                            _record_area_start_offset);
+  }
+  _lock->unlock();
+  return status;
 }
 
 }  // namespace ROCKSDB_NAMESPACE

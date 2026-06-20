@@ -182,8 +182,6 @@ void NoFConnManager::disconnect(node_id_t node_id)
 
 void NoFConnManager::attach_controller(NoFConn* conn)
 {
-  int rc = 0;
-  struct spdk_nvme_io_qpair_opts qpair_opts;
   conn->ns_ = spdk_nvme_ctrlr_get_ns(conn->ctrlr_, 1);
   if (nullptr == conn->ns_) {
     std::cerr << "failed to get ns for node " << static_cast<unsigned int>(conn->node_id_) << std::endl;
@@ -196,49 +194,9 @@ void NoFConnManager::attach_controller(NoFConn* conn)
   conn->ns_block_size_ = spdk_nvme_ns_get_sector_size(conn->ns_);
   conn->max_xfer_size_ = spdk_nvme_ctrlr_get_max_xfer_size(conn->ctrlr_);
 
-  spdk_nvme_ctrlr_get_default_io_qpair_opts(conn->ctrlr_, &qpair_opts, sizeof(qpair_opts));
-  qpair_opts.create_only = true;
-  qpair_opts.async_mode = true;
-  qpair_opts.io_queue_size = ROCKSDB_NAMESPACE::NoFDBConfig::nof_nvme_io_queue_size;
-  qpair_opts.io_queue_requests = ROCKSDB_NAMESPACE::NoFDBConfig::nof_nvme_io_queue_requests;
-
-  int alloc_qpair_num = 1;
-  for (int i = 0; i < alloc_qpair_num; ++i) {
-    spdk_nvme_qpair* qpair = spdk_nvme_ctrlr_alloc_io_qpair(conn->ctrlr_, &qpair_opts, sizeof(qpair_opts));
-    if (!qpair) {
-      std::cerr << "failed to alloc qpair, node " << static_cast<unsigned int>(conn->node_id_) << ", qpair allocated " << i << std::endl;
-      break;
-    }
-    rc = spdk_nvme_poll_group_add(poll_group_, qpair);
-    if (0 != rc) {
-      std::cerr << "failed to add qpair to group, node " << static_cast<unsigned int>(conn->node_id_) << ", rc " << rc << ", qpair allocated" << i << std::endl;
-      spdk_nvme_ctrlr_free_io_qpair(qpair);
-      break;
-    }
-    rc = spdk_nvme_ctrlr_connect_io_qpair(conn->ctrlr_, qpair); 
-    if (0 != rc) {
-      std::cerr << "failed to connect qpair, node " << static_cast<unsigned int>(conn->node_id_) << ", rc" << rc << ", qpair allocated " << i << std::endl;
-      spdk_nvme_ctrlr_free_io_qpair(qpair);
-      break;
-    }
-    conn->qpairs_.push_back(qpair);
-  }
-
-  if (conn->qpairs_.size() != alloc_qpair_num) {
-    std::cerr << "failed to connect node " << static_cast<unsigned int>(conn->node_id_) << std::endl;
-    for (auto qpair : conn->qpairs_) {
-      spdk_nvme_ctrlr_free_io_qpair(qpair);
-    }
-    conn->qpairs_.clear();
-    spdk_nvme_detach(conn->ctrlr_);
-    conn->ns_ = nullptr;
-    conn->ctrlr_ = nullptr;
-    return ;
-  }
-
   // connect success
   conn->set_connected();
-  conn->num_qpair_ = static_cast<uint16_t>(conn->qpairs_.size());
+  conn->num_qpair_ = 0;
 }
 
 int NoFConnManager::connect(node_id_t node_id, spdk_nvme_transport_id const& trid, bool is_init)
@@ -366,22 +324,67 @@ int NoFConnManager::init(node_id_t whoami)
   return 0;
 }
 
+void NoFConnManager::release_connection_for_shutdown(NoFConn* conn) {
+  if (conn == nullptr) {
+    return;
+  }
+  if (conn->is_connected()) {
+    conn->set_error();
+  } else if (conn->is_connecting()) {
+    std::cerr << "shutdown when connecting node "
+              << static_cast<unsigned int>(conn->node_id_) << std::endl;
+  }
+
+  for (auto qpair : conn->qpairs_) {
+    if (qpair == nullptr) {
+      continue;
+    }
+    if (poll_group_ != nullptr) {
+      int rc = spdk_nvme_poll_group_remove(poll_group_, qpair);
+      if (rc != 0) {
+        std::cerr << "shutdown failed to remove qpair from poll group, node "
+                  << static_cast<unsigned int>(conn->node_id_) << ", rc "
+                  << rc << std::endl;
+      }
+    }
+    spdk_nvme_ctrlr_disconnect_io_qpair(qpair);
+    int rc = spdk_nvme_ctrlr_free_io_qpair(qpair);
+    if (rc != 0) {
+      std::cerr << "shutdown failed to free qpair, node "
+                << static_cast<unsigned int>(conn->node_id_) << ", rc "
+                << rc << std::endl;
+    }
+  }
+  conn->qpairs_.clear();
+  conn->num_qpair_ = 0;
+  conn->qpair_cur_ = 0;
+  conn->ns_ = nullptr;
+
+  if (conn->ctrlr_ != nullptr) {
+    int rc = spdk_nvme_detach(conn->ctrlr_);
+    if (rc != 0) {
+      std::cerr << "shutdown failed to detach ctrlr, node "
+                << static_cast<unsigned int>(conn->node_id_) << ", rc "
+                << rc << std::endl;
+    }
+    conn->ctrlr_ = nullptr;
+  }
+  conn->probe_ctx_ = nullptr;
+  conn->set_error();
+}
+
 void NoFConnManager::shutdown()
 {
   for (auto conn : nof_conn_vec_) {
     if (nullptr == conn) {
       continue;
     }
-    if (conn->is_connected()) {
-      connection_set_failed(conn);
-    } else if (conn->is_connecting()) {
-      std::cerr << "shutdown when connecting node " << static_cast<unsigned int>(conn->node_id_) << std::endl;
-      // FUP-002: define lower I/O connection cleanup for in-progress connects.
-    }
+    release_connection_for_shutdown(conn);
     delete conn;
   }
   nof_conn_vec_.clear();
   proceeding_conns_.clear();
+  failed_qpairs_.clear();
   if (poll_group_ != nullptr) {
     assert(0 == spdk_nvme_poll_group_destroy(poll_group_));
     poll_group_ = nullptr;
@@ -394,13 +397,13 @@ int NoFConnManager::submit_io(NoFSubOp* subop, NoFConn* conn, spdk_nvme_qpair* l
   int rc = 0;
   NoFOpBase* nof_op = subop->nof_op_;
   if (conn->is_connected()) {
-    spdk_nvme_qpair* qpair = nullptr;
-    if (local_qpair != nullptr) { // submit from NoF Client Local Conn
-      qpair = local_qpair;
-    } else { // submit from NoF Initiator, else: 
-      qpair = conn->qpairs_[conn->qpair_cur_];
-      conn->qpair_cur_ = (conn->qpair_cur_ + 1) % conn->num_qpair_;
+    if (local_qpair == nullptr) {
+      std::cerr << "NoF submit requires a prepared local RTC qpair, node "
+                << static_cast<unsigned int>(conn->node_id_) << std::endl;
+      send_failed(subop, false);
+      return 0;
     }
+    spdk_nvme_qpair* qpair = local_qpair;
     uint64_t offset = nof_op->get_offset();
     uint32_t len = nof_op->get_len();
     uint32_t block_size = conn->ns_block_size_;
@@ -418,6 +421,7 @@ int NoFConnManager::submit_io(NoFSubOp* subop, NoFConn* conn, spdk_nvme_qpair* l
     subop->submit_time_ = std::chrono::steady_clock::now();
     subop->submit_count_++;
 #endif
+    subop->MarkLatencySubmitted();
     if (NoFOpCode::Read == nof_op->get_op_code()) {
       rc = spdk_nvme_ns_cmd_read(conn->ns_, qpair, nof_op->get_buffer(),
                                  start_lba, lba_count, nvme_io_complete, subop, 0);
@@ -465,6 +469,9 @@ void nvme_attach_cb(void* arg, spdk_nvme_transport_id const* trid,
 void nvme_io_complete(void* arg, spdk_nvme_cpl const* cpl)
 {
   auto subop = reinterpret_cast<NoFSubOp*>(arg);
+  if (subop == nullptr || subop->is_finished() || subop->nof_op_ == nullptr) {
+    return;
+  }
   if (spdk_nvme_cpl_is_error(cpl)) {
     std::cerr << "nvme io failed with sct " << cpl->status.sct << " sc " << cpl->status.sc << std::endl;
     if (SPDK_NVME_SCT_GENERIC == cpl->status.sct && 

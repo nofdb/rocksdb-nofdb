@@ -26,7 +26,13 @@ NoFDBCompactionPlan::~NoFDBCompactionPlan() { Reset(); }
 
 void NoFDBCompactionPlan::Reset() {
   if (version_ != nullptr) {
+    if (version_ref_lock_ != nullptr) {
+      version_ref_lock_->lock();
+    }
     version_->Unref();
+    if (version_ref_lock_ != nullptr) {
+      version_ref_lock_->unlock();
+    }
     version_ = nullptr;
   }
   source_level_ = 0;
@@ -64,12 +70,18 @@ void NoFDBCompactionPlan::SetVersionRef(NoFDBVersion* version) {
   if (version_ == version) {
     return;
   }
+  if (version_ref_lock_ != nullptr) {
+    version_ref_lock_->lock();
+  }
   if (version_ != nullptr) {
     version_->Unref();
   }
   version_ = version;
   if (version_ != nullptr) {
     version_->Ref();
+  }
+  if (version_ref_lock_ != nullptr) {
+    version_ref_lock_->unlock();
   }
 }
 
@@ -90,12 +102,14 @@ void NoFDBCompactionPlan::MoveFrom(NoFDBCompactionPlan* other) {
   busy_ = other->busy_;
   trivial_move_ = other->trivial_move_;
   version_ = other->version_;
+  version_ref_lock_ = other->version_ref_lock_;
   inputs_ = std::move(other->inputs_);
   grandparents_ = std::move(other->grandparents_);
   smallest_ = other->smallest_;
   largest_ = other->largest_;
 
   other->version_ = nullptr;
+  other->version_ref_lock_ = nullptr;
   other->source_level_ = 0;
   other->output_level_ = 1;
   other->busy_ = false;

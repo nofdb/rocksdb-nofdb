@@ -2,8 +2,10 @@
 #define NOFDB_METADATA_H
 
 #include "db/dbformat.h"
+#include "db/nofdb/table/nofdb_index_compressed.h"
 // boost lockfree header
 #include <boost/lockfree/queue.hpp>
+#include <memory>
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -41,6 +43,7 @@ struct SSMetaData
     mnew.kv_count = m.kv_count;
     mnew.smallest = m.smallest;
     mnew.largest = m.largest;
+    mnew.runtime_index = m.runtime_index;
     
     return mnew;
   }
@@ -65,6 +68,7 @@ struct SSMetaData
     mnew.kv_count = m.kv_count;
     mnew.smallest = m.smallest;
     mnew.largest = m.largest;
+    mnew.runtime_index = m.runtime_index;
     
     return mnew;
   }
@@ -109,6 +113,7 @@ struct SSMetaData
   uint64_t kv_count;            // number of kv pairs (instead of: numbers)
   InternalKey smallest;         // smallest internal key served by table
   InternalKey largest;          // largest internal key served by table
+  std::shared_ptr<SSTableIndexCompressed> runtime_index;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

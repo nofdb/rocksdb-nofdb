@@ -1,6 +1,7 @@
 #include "db/nofdb/read/nofdb_foreground_read.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -9,8 +10,6 @@
 
 #include "db/nofdb/nofdb_impl.h"
 #include "db/nofdb/read/nofdb_read_value_io.h"
-#include "db/nofdb/table/nofdb_index_compressed.h"
-#include "db/nofdb/table/nofdb_sstable_format.h"
 #include "db/nofdb/utils/nofdb_logger.h"
 #include "port/port.h"
 #include "util/coding.h"
@@ -22,8 +21,24 @@ namespace {
 constexpr uint32_t kNoFDBMinReadIOSize = 4096;
 
 bool IsReadInFlight(NoFDBForegroundReadState state) {
-  return state == NoFDBForegroundReadState::kValueReadInFlight ||
-         state == NoFDBForegroundReadState::kTableReadInFlight;
+  return state == NoFDBForegroundReadState::kValueReadInFlight;
+}
+
+bool ShouldMeasureReadLatency(const NoFDBForegroundReadTicket* ticket) {
+  return NoFDBConfig::enable_read_path_latency_monitor ||
+         (ticket != nullptr && ticket->TraceEnabled());
+}
+
+uint64_t MaybeReadLatencyNowNs(const NoFDBForegroundReadTicket* ticket) {
+  return ShouldMeasureReadLatency(ticket) ? NoFDBForegroundReadTraceNowNs() : 0;
+}
+
+void RecordReadTraceUs(NoFDBForegroundReadTicket* ticket, uint64_t start_ns,
+                       uint64_t end_ns, uint64_t* out_us) {
+  if (ticket == nullptr || !ticket->TraceEnabled() || out_us == nullptr) {
+    return;
+  }
+  *out_us = NoFDBForegroundReadTraceDeltaUs(start_ns, end_ns);
 }
 
 void RemoveActiveTicket(std::vector<NoFDBForegroundReadTicket*>* active,
@@ -35,6 +50,82 @@ void RemoveActiveTicket(std::vector<NoFDBForegroundReadTicket*>* active,
 }
 
 }  // namespace
+
+const char* NoFDBForegroundReadLatencyStageName(
+    NoFDBForegroundReadLatencyStage stage) {
+  switch (stage) {
+    case NoFDBForegroundReadLatencyStage::kQueuedWait:
+      return "queued_wait";
+    case NoFDBForegroundReadLatencyStage::kSubmitForegroundTotal:
+      return "submit_foreground_total";
+    case NoFDBForegroundReadLatencyStage::kReadKVCacheLookup:
+      return "read_kv_cache_lookup";
+    case NoFDBForegroundReadLatencyStage::kCaptureRefs:
+      return "capture_refs";
+    case NoFDBForegroundReadLatencyStage::kMemtableLookup:
+      return "memtable_lookup";
+    case NoFDBForegroundReadLatencyStage::kReadPlanBuild:
+      return "read_plan_build";
+    case NoFDBForegroundReadLatencyStage::kValueIOPrepareSubmit:
+      return "value_io_prepare_submit";
+    case NoFDBForegroundReadLatencyStage::kValueIOWait:
+      return "value_io_wait";
+    case NoFDBForegroundReadLatencyStage::kDecodeCopy:
+      return "decode_copy";
+    case NoFDBForegroundReadLatencyStage::kForegroundInternalTotal:
+      return "foreground_internal_total";
+    case NoFDBForegroundReadLatencyStage::kForegroundCompleteToQueuedComplete:
+      return "foreground_complete_to_queued_complete";
+    case NoFDBForegroundReadLatencyStage::kQueuedInternalTotal:
+      return "queued_internal_total";
+    case NoFDBForegroundReadLatencyStage::kCount:
+      break;
+  }
+  return "unknown";
+}
+
+uint64_t NoFDBForegroundReadTraceNowNs() {
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
+uint64_t NoFDBForegroundReadTraceDeltaUs(uint64_t start_ns, uint64_t end_ns) {
+  if (start_ns == 0 || end_ns <= start_ns) {
+    return 0;
+  }
+  return (end_ns - start_ns) / 1000;
+}
+
+uint64_t NoFDBImpl::ForegroundReadLatencyNowNs() {
+  if (!NoFDBConfig::enable_read_path_latency_monitor) {
+    return 0;
+  }
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
+void NoFDBImpl::RecordForegroundReadLatency(
+    NoFDBForegroundReadLatencyStage stage, uint64_t start_ns,
+    uint64_t end_ns) {
+  if (!NoFDBConfig::enable_read_path_latency_monitor ||
+      stage == NoFDBForegroundReadLatencyStage::kCount || start_ns == 0 ||
+      end_ns < start_ns) {
+    return;
+  }
+  const size_t idx = static_cast<size_t>(stage);
+  const uint64_t delta = end_ns - start_ns;
+  AtomicLatencyAggregate& aggregate = foreground_read_latency_[idx];
+  aggregate.count.fetch_add(1, std::memory_order_relaxed);
+  aggregate.total_ns.fetch_add(delta, std::memory_order_relaxed);
+  uint64_t observed = aggregate.max_ns.load(std::memory_order_relaxed);
+  while (delta > observed &&
+         !aggregate.max_ns.compare_exchange_weak(
+             observed, delta, std::memory_order_relaxed,
+             std::memory_order_relaxed)) {
+  }
+}
 
 NoFDBForegroundReadTicket::NoFDBForegroundReadTicket() {
   memtables_.reserve(NoFDBConfig::foreground_max_immutable_memtable_epochs + 1);
@@ -49,6 +140,12 @@ NoFDBForegroundReadTicket::~NoFDBForegroundReadTicket() {
     dma_buffer_ = nullptr;
     dma_capacity_ = 0;
   }
+}
+
+void NoFDBForegroundReadTicket::SetTraceEnabled(bool enabled) {
+  trace_requested_ = enabled;
+  trace_.Reset();
+  trace_.enabled = enabled;
 }
 
 LookupKey* NoFDBForegroundReadTicket::lookup_key() {
@@ -95,6 +192,7 @@ Status NoFDBForegroundReadTicket::EnsureDmaBuffer(size_t size, size_t align) {
 }
 
 void NoFDBForegroundReadTicket::ResetForSubmit() {
+  const bool trace_requested = trace_requested_;
   DestroyLookupKey();
   state_ = NoFDBForegroundReadState::kSubmitted;
   source_ = NoFDBForegroundReadSource::kNone;
@@ -103,19 +201,29 @@ void NoFDBForegroundReadTicket::ResetForSubmit() {
   thread_id_ = 0;
   key_storage_.clear();
   value_ = nullptr;
+  read_kv_cache_checked_ = false;
+  read_kv_cache_missed_ = false;
+  read_kv_cache_owner_sequence_ = 0;
+  read_sequence_ = 0;
   memtables_.clear();
   version_ = nullptr;
   refs_held_ = false;
   plan_.Clear();
   active_candidate_ = 0;
-  table_start_offset_ = 0;
-  table_read_size_ = 0;
   value_offset_in_buffer_ = 0;
   value_length_ = 0;
   read_ios_.clear();
   active_ = false;
   completed_ = false;
   in_active_list_ = false;
+  monitor_internal_begin_ns_ = 0;
+  monitor_value_io_submit_ns_ = 0;
+  monitor_value_io_first_poll_ns_ = 0;
+  monitor_value_io_last_poll_ns_ = 0;
+  monitor_value_io_poll_count_ = 0;
+  monitor_completed_ns_ = 0;
+  trace_.Reset();
+  trace_.enabled = trace_requested;
 }
 
 void NoFDBForegroundReadTicket::ResetAfterReap() {
@@ -127,19 +235,29 @@ void NoFDBForegroundReadTicket::ResetAfterReap() {
   thread_id_ = 0;
   key_storage_.clear();
   value_ = nullptr;
+  read_kv_cache_checked_ = false;
+  read_kv_cache_missed_ = false;
+  read_kv_cache_owner_sequence_ = 0;
+  read_sequence_ = 0;
   memtables_.clear();
   version_ = nullptr;
   refs_held_ = false;
   plan_.Clear();
   active_candidate_ = 0;
-  table_start_offset_ = 0;
-  table_read_size_ = 0;
   value_offset_in_buffer_ = 0;
   value_length_ = 0;
   read_ios_.clear();
   active_ = false;
   completed_ = false;
   in_active_list_ = false;
+  monitor_internal_begin_ns_ = 0;
+  monitor_value_io_submit_ns_ = 0;
+  monitor_value_io_first_poll_ns_ = 0;
+  monitor_value_io_last_poll_ns_ = 0;
+  monitor_value_io_poll_count_ = 0;
+  monitor_completed_ns_ = 0;
+  trace_requested_ = false;
+  trace_.Reset();
 }
 
 NoFDBImpl::ForegroundReadThreadState* NoFDBImpl::GetForegroundReadThreadState(
@@ -204,12 +322,36 @@ void NoFDBImpl::ReleaseForegroundReadRefs(NoFDBForegroundReadTicket* ticket) {
 void NoFDBImpl::CompleteForegroundReadTicket(NoFDBForegroundReadTicket* ticket,
                                         Status status,
                                         NoFDBForegroundReadSource source) {
+  if (ticket != nullptr && status.ok() &&
+      source != NoFDBForegroundReadSource::kReadKVCache &&
+      ticket->read_kv_cache_missed_ && ticket->value_ != nullptr) {
+    NoFDBForegroundOwnerState* owner =
+        GetForegroundOwner(static_cast<uint32_t>(ticket->thread_id_));
+    if (owner != nullptr && owner->read_kv_cache != nullptr &&
+        owner->next_sequence == ticket->read_kv_cache_owner_sequence_) {
+      owner->read_kv_cache->InsertFromRead(
+          ticket->key_storage_,
+          Slice(ticket->value_->data(), ticket->value_->size()),
+          ticket->read_sequence_);
+    }
+  }
   ticket->status_ = status;
   ticket->source_ = source;
   ticket->completed_ = true;
   ticket->state_ = status.ok() || status.IsNotFound()
                        ? NoFDBForegroundReadState::kCompleted
                        : NoFDBForegroundReadState::kFailed;
+  const uint64_t completed_ns = MaybeReadLatencyNowNs(ticket);
+  ticket->monitor_completed_ns_ = completed_ns;
+  if (ticket->TraceEnabled()) {
+    ticket->trace_.source = source;
+    ticket->trace_.foreground_total_us = NoFDBForegroundReadTraceDeltaUs(
+        ticket->monitor_internal_begin_ns_, completed_ns);
+  }
+  RecordForegroundReadLatency(
+      NoFDBForegroundReadLatencyStage::kForegroundInternalTotal,
+                              ticket->monitor_internal_begin_ns_,
+                              completed_ns);
   foreground_read_completed_.fetch_add(1, std::memory_order_relaxed);
   if (status.IsNotFound()) {
     foreground_read_notfound_.fetch_add(1, std::memory_order_relaxed);
@@ -217,11 +359,16 @@ void NoFDBImpl::CompleteForegroundReadTicket(NoFDBForegroundReadTicket* ticket,
     foreground_read_failed_.fetch_add(1, std::memory_order_relaxed);
   }
   switch (source) {
+    case NoFDBForegroundReadSource::kReadKVCache:
+      foreground_read_read_kv_cache_completed_.fetch_add(
+          1, std::memory_order_relaxed);
+      break;
     case NoFDBForegroundReadSource::kMemtable:
       foreground_read_memtable_completed_.fetch_add(1, std::memory_order_relaxed);
       break;
-    case NoFDBForegroundReadSource::kCacheValue:
-      foreground_read_cache_value_completed_.fetch_add(1, std::memory_order_relaxed);
+    case NoFDBForegroundReadSource::kDeletedIndexEntry:
+      foreground_read_deleted_index_entry_completed_.fetch_add(
+          1, std::memory_order_relaxed);
       break;
     default:
       break;
@@ -232,8 +379,15 @@ Status NoFDBImpl::SubmitForegroundReadForCandidate(
     ForegroundReadThreadState* state, NoFDBForegroundReadTicket* ticket,
     const NoFDBReadCandidate& candidate) {
   const uint64_t lba_size = nof_initiator_->get_block_size();
+  const uint64_t prepare_submit_start = MaybeReadLatencyNowNs(ticket);
   Status status = PrepareForegroundReadThread(state);
   if (!status.ok()) {
+    const uint64_t prepare_submit_end = MaybeReadLatencyNowNs(ticket);
+    RecordReadTraceUs(ticket, prepare_submit_start, prepare_submit_end,
+                      &ticket->trace_.value_io_prepare_submit_us);
+    RecordForegroundReadLatency(
+        NoFDBForegroundReadLatencyStage::kValueIOPrepareSubmit,
+        prepare_submit_start, prepare_submit_end);
     CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kNone);
     return status;
   }
@@ -241,19 +395,29 @@ Status NoFDBImpl::SubmitForegroundReadForCandidate(
   ticket->read_ios_.clear();
   ticket->value_offset_in_buffer_ = 0;
   ticket->value_length_ = 0;
-  ticket->table_start_offset_ = 0;
-  ticket->table_read_size_ = 0;
 
   if (candidate.has_value_location) {
     NoFDBAlignedReadRange range;
     if (!NoFDBPrepareAlignedValueRead(candidate.value_location, lba_size,
                                       kNoFDBMinReadIOSize, &range)) {
       status = Status::Corruption("invalid foreground read value location");
+      const uint64_t prepare_submit_end = MaybeReadLatencyNowNs(ticket);
+      RecordReadTraceUs(ticket, prepare_submit_start, prepare_submit_end,
+                        &ticket->trace_.value_io_prepare_submit_us);
+      RecordForegroundReadLatency(
+          NoFDBForegroundReadLatencyStage::kValueIOPrepareSubmit,
+          prepare_submit_start, prepare_submit_end);
       CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kValueIO);
       return status;
     }
     status = ticket->EnsureDmaBuffer(range.aligned_size, lba_size);
     if (!status.ok()) {
+      const uint64_t prepare_submit_end = MaybeReadLatencyNowNs(ticket);
+      RecordReadTraceUs(ticket, prepare_submit_start, prepare_submit_end,
+                        &ticket->trace_.value_io_prepare_submit_us);
+      RecordForegroundReadLatency(
+          NoFDBForegroundReadLatencyStage::kValueIOPrepareSubmit,
+          prepare_submit_start, prepare_submit_end);
       CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kValueIO);
       return status;
     }
@@ -266,6 +430,12 @@ Status NoFDBImpl::SubmitForegroundReadForCandidate(
     int rc = state->local_read_client.submit_prepared_local_read(
         &read.op, read.offset, read.size, ticket->dma_buffer_, &read.handle,
         NoFIOEngineSource::User);
+    const uint64_t submit_done = MaybeReadLatencyNowNs(ticket);
+    RecordReadTraceUs(ticket, prepare_submit_start, submit_done,
+                      &ticket->trace_.value_io_prepare_submit_us);
+    RecordForegroundReadLatency(
+        NoFDBForegroundReadLatencyStage::kValueIOPrepareSubmit,
+        prepare_submit_start, submit_done);
     if (rc != 0 && read.handle.impl == nullptr) {
       status = Status::IOError("submit foreground value read I/O failed");
       CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kValueIO);
@@ -274,67 +444,13 @@ Status NoFDBImpl::SubmitForegroundReadForCandidate(
     ticket->value_offset_in_buffer_ = range.value_offset_in_buffer;
     ticket->value_length_ = range.value_length;
     ticket->state_ = NoFDBForegroundReadState::kValueReadInFlight;
+    ticket->monitor_value_io_submit_ns_ = submit_done;
     foreground_read_value_io_submitted_.fetch_add(1, std::memory_order_relaxed);
     return Status::OK();
   }
 
-  if (candidate.meta == nullptr || candidate.meta->LBAInfo.lba_offset_ == 0) {
-    ticket->active_candidate_++;
-    return AdvanceForegroundReadTicket(state, ticket);
-  }
-
-  const uint64_t table_start = candidate.meta->LBAInfo.lba_start_ * lba_size;
-  const uint64_t table_size = candidate.meta->LBAInfo.lba_offset_ * lba_size;
-  if (table_size == 0 ||
-      table_size > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-    status = Status::NotSupported("foreground cold table read size is too large");
-    CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kColdTable);
-    return status;
-  }
-  status = ticket->EnsureDmaBuffer(static_cast<size_t>(table_size), lba_size);
-  if (!status.ok()) {
-    CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kColdTable);
-    return status;
-  }
-
-  uint32_t max_chunk = nof_initiator_->max_xfer_size();
-  if (max_chunk == 0 || max_chunk > table_size) {
-    max_chunk = static_cast<uint32_t>(table_size);
-  }
-  max_chunk = static_cast<uint32_t>((max_chunk / lba_size) * lba_size);
-  if (max_chunk == 0) {
-    max_chunk = static_cast<uint32_t>(table_size);
-  }
-
-  const size_t chunk_count =
-      static_cast<size_t>((table_size + max_chunk - 1) / max_chunk);
-  ticket->read_ios_.reserve(chunk_count);
-  uint64_t submitted = 0;
-  for (size_t i = 0; i < chunk_count; ++i) {
-    const uint64_t remaining = table_size - submitted;
-    const uint32_t chunk_size =
-        static_cast<uint32_t>(std::min<uint64_t>(remaining, max_chunk));
-    ticket->read_ios_.emplace_back();
-    NoFDBForegroundReadIO& read = ticket->read_ios_.back();
-    read.offset = table_start + submitted;
-    read.size = chunk_size;
-    read.buffer_offset = static_cast<size_t>(submitted);
-    char* buffer = static_cast<char*>(ticket->dma_buffer_) + read.buffer_offset;
-    int rc = state->local_read_client.submit_prepared_local_read(
-        &read.op, read.offset, read.size, buffer, &read.handle,
-        NoFIOEngineSource::User);
-    if (rc != 0 && read.handle.impl == nullptr) {
-      status = Status::IOError("submit foreground cold table read failed");
-      CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kColdTable);
-      return status;
-    }
-    submitted += chunk_size;
-  }
-  ticket->table_start_offset_ = table_start;
-  ticket->table_read_size_ = static_cast<uint32_t>(table_size);
-  ticket->state_ = NoFDBForegroundReadState::kTableReadInFlight;
-  foreground_read_cold_table_submitted_.fetch_add(1, std::memory_order_relaxed);
-  return Status::OK();
+  ticket->active_candidate_++;
+  return AdvanceForegroundReadTicket(state, ticket);
 }
 
 Status NoFDBImpl::AdvanceForegroundReadTicket(ForegroundReadThreadState* state,
@@ -346,20 +462,12 @@ Status NoFDBImpl::AdvanceForegroundReadTicket(ForegroundReadThreadState* state,
       const NoFDBReadValueLocation& location = candidate.value_location;
       if (location.entry_status == EntryStatus::deleted) {
         CompleteForegroundReadTicket(ticket, Status::NotFound("Entry deleted"),
-                                NoFDBForegroundReadSource::kCacheValue);
+                                NoFDBForegroundReadSource::kDeletedIndexEntry);
         return Status::OK();
       }
       if (location.entry_status == EntryStatus::notfound) {
         ticket->active_candidate_++;
         continue;
-      }
-      if (location.has_cached_value) {
-        if (ticket->value_ != nullptr) {
-          *ticket->value_ = location.cached_value;
-        }
-        CompleteForegroundReadTicket(ticket, Status::OK(),
-                                NoFDBForegroundReadSource::kCacheValue);
-        return Status::OK();
       }
       return SubmitForegroundReadForCandidate(state, ticket, candidate);
     }
@@ -373,74 +481,23 @@ Status NoFDBImpl::AdvanceForegroundReadTicket(ForegroundReadThreadState* state,
 
 Status NoFDBImpl::DecodeForegroundReadCandidate(NoFDBForegroundReadTicket* ticket) {
   if (ticket->state_ == NoFDBForegroundReadState::kValueReadInFlight) {
+    const uint64_t decode_start = MaybeReadLatencyNowNs(ticket);
     if (ticket->value_ != nullptr) {
       ticket->value_->assign(
           static_cast<char*>(ticket->dma_buffer_) + ticket->value_offset_in_buffer_,
           ticket->value_length_);
     }
+    const uint64_t decode_end = MaybeReadLatencyNowNs(ticket);
+    RecordReadTraceUs(ticket, decode_start, decode_end,
+                      &ticket->trace_.decode_copy_us);
+    RecordForegroundReadLatency(NoFDBForegroundReadLatencyStage::kDecodeCopy,
+                                decode_start, decode_end);
     CompleteForegroundReadTicket(ticket, Status::OK(),
                             NoFDBForegroundReadSource::kValueIO);
     return Status::OK();
   }
 
-  if (ticket->state_ != NoFDBForegroundReadState::kTableReadInFlight) {
-    return Status::InvalidArgument("foreground read ticket is not in decode state");
-  }
-  char* data = static_cast<char*>(ticket->dma_buffer_);
-  NoFDBSSTableView view;
-  Status decode_status = NoFDBSSTableFormat::Decode(
-      data, ticket->table_read_size_, &view);
-  if (!decode_status.ok()) {
-    CompleteForegroundReadTicket(ticket, decode_status,
-                            NoFDBForegroundReadSource::kColdTable);
-    return decode_status;
-  }
-
-  SSTableIndexCompressed index(internal_comparator_.user_comparator(), view,
-                               ticket->table_start_offset_,
-                               nof_initiator_->get_block_size());
-  if (!index.status().ok()) {
-    CompleteForegroundReadTicket(ticket, index.status(),
-                            NoFDBForegroundReadSource::kColdTable);
-    return index.status();
-  }
-
-  IndexValueMap location;
-  int judge = index.LookupValueLocation(ticket->lookup_key()->internal_key(),
-                                        &location);
-  if (judge == FIND_VALUE) {
-    if (location.offset_value < ticket->table_start_offset_) {
-      Status status = Status::Corruption("foreground cold table value offset underflow");
-      CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kColdTable);
-      return status;
-    }
-    const uint64_t local_offset = location.offset_value - ticket->table_start_offset_;
-    if (local_offset + location.value_length > ticket->table_read_size_) {
-      Status status = Status::Corruption("foreground cold table value offset overflow");
-      CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kColdTable);
-      return status;
-    }
-    if (ticket->value_ != nullptr) {
-      ticket->value_->assign(data + local_offset, location.value_length);
-    }
-    CompleteForegroundReadTicket(ticket, Status::OK(),
-                            NoFDBForegroundReadSource::kColdTable);
-    return Status::OK();
-  }
-  if (judge == DELETED) {
-    CompleteForegroundReadTicket(ticket, Status::NotFound("Entry deleted"),
-                            NoFDBForegroundReadSource::kColdTable);
-    return Status::OK();
-  }
-
-  ForegroundReadThreadState* state = GetForegroundReadThreadState(ticket->thread_id_);
-  Status status = ValidateForegroundReadThread(state);
-  if (!status.ok()) {
-    CompleteForegroundReadTicket(ticket, status, NoFDBForegroundReadSource::kColdTable);
-    return status;
-  }
-  ticket->active_candidate_++;
-  return AdvanceForegroundReadTicket(state, ticket);
+  return Status::InvalidArgument("foreground read ticket is not in decode state");
 }
 
 Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& key,
@@ -459,6 +516,8 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
   }
 
   ticket->ResetForSubmit();
+  const uint64_t submit_start = MaybeReadLatencyNowNs(ticket);
+  ticket->monitor_internal_begin_ns_ = submit_start;
   ticket->active_ = true;
   ticket->read_options_ = options;
   ticket->thread_id_ = thread_id;
@@ -467,21 +526,59 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
   ticket->value_->clear();
   foreground_read_submitted_.fetch_add(1, std::memory_order_relaxed);
 
+  NoFDBForegroundOwnerState* owner =
+      GetForegroundOwner(static_cast<uint32_t>(thread_id));
+  if (NoFDBConfig::enable_read_kv_cache && options.snapshot == nullptr &&
+      owner != nullptr && owner->read_kv_cache != nullptr) {
+    const uint64_t read_kv_cache_start = MaybeReadLatencyNowNs(ticket);
+    ticket->read_kv_cache_checked_ = true;
+    ticket->read_kv_cache_owner_sequence_ = owner->next_sequence;
+    if (owner->read_kv_cache->Get(ticket->key_storage_, ticket->value_)) {
+      const uint64_t read_kv_cache_end = MaybeReadLatencyNowNs(ticket);
+      RecordReadTraceUs(ticket, read_kv_cache_start, read_kv_cache_end,
+                        &ticket->trace_.read_kv_cache_lookup_us);
+      RecordForegroundReadLatency(
+          NoFDBForegroundReadLatencyStage::kReadKVCacheLookup,
+          read_kv_cache_start, read_kv_cache_end);
+      CompleteForegroundReadTicket(ticket, Status::OK(),
+                                   NoFDBForegroundReadSource::kReadKVCache);
+      RecordForegroundReadLatency(
+          NoFDBForegroundReadLatencyStage::kSubmitForegroundTotal,
+          submit_start, MaybeReadLatencyNowNs(ticket));
+      return Status::OK();
+    }
+    const uint64_t read_kv_cache_end = MaybeReadLatencyNowNs(ticket);
+    RecordReadTraceUs(ticket, read_kv_cache_start, read_kv_cache_end,
+                      &ticket->trace_.read_kv_cache_lookup_us);
+    RecordForegroundReadLatency(
+        NoFDBForegroundReadLatencyStage::kReadKVCacheLookup,
+        read_kv_cache_start, read_kv_cache_end);
+    ticket->read_kv_cache_missed_ = true;
+  }
+
   SequenceNumber sequence = 0;
+  const uint64_t capture_refs_start = MaybeReadLatencyNowNs(ticket);
   status = CaptureOwnerPointReadRefs(thread_id, &ticket->memtables_,
                                      &ticket->version_, &sequence);
+  const uint64_t capture_refs_end = MaybeReadLatencyNowNs(ticket);
+  RecordReadTraceUs(ticket, capture_refs_start, capture_refs_end,
+                    &ticket->trace_.capture_refs_us);
+  RecordForegroundReadLatency(NoFDBForegroundReadLatencyStage::kCaptureRefs,
+                              capture_refs_start, capture_refs_end);
   if (!status.ok()) {
     ticket->ResetAfterReap();
     return status;
   }
   ticket->refs_held_ = true;
   ticket->ConstructLookupKey(Slice(ticket->key_storage_), sequence);
+  ticket->read_sequence_ = sequence;
 
   SequenceNumber seq = 0;
   SequenceNumber seq_pot = 0;
   bool found = false;
   std::string tmp;
   Status found_status;
+  const uint64_t memtable_lookup_start = MaybeReadLatencyNowNs(ticket);
   for (NoFDBMemtable* memtable : ticket->memtables_) {
     Status candidate_status;
     if (memtable->Get(options, *ticket->lookup_key(), &tmp,
@@ -494,16 +591,30 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
       }
     }
   }
+  const uint64_t memtable_lookup_end = MaybeReadLatencyNowNs(ticket);
+  RecordReadTraceUs(ticket, memtable_lookup_start, memtable_lookup_end,
+                    &ticket->trace_.memtable_lookup_us);
+  RecordForegroundReadLatency(NoFDBForegroundReadLatencyStage::kMemtableLookup,
+                              memtable_lookup_start, memtable_lookup_end);
 
   if (found) {
     CompleteForegroundReadTicket(ticket,
                             found_status.ok() ? Status::OK() : found_status,
                             NoFDBForegroundReadSource::kMemtable);
+    RecordForegroundReadLatency(
+        NoFDBForegroundReadLatencyStage::kSubmitForegroundTotal, submit_start,
+        MaybeReadLatencyNowNs(ticket));
     return Status::OK();
   }
 
+  const uint64_t read_plan_start = MaybeReadLatencyNowNs(ticket);
   status = ticket->version_->BuildPointReadPlan(options, *ticket->lookup_key(),
                                                 &ticket->plan_);
+  const uint64_t read_plan_end = MaybeReadLatencyNowNs(ticket);
+  RecordReadTraceUs(ticket, read_plan_start, read_plan_end,
+                    &ticket->trace_.read_plan_build_us);
+  RecordForegroundReadLatency(NoFDBForegroundReadLatencyStage::kReadPlanBuild,
+                              read_plan_start, read_plan_end);
   if (!status.ok()) {
     ReleaseForegroundReadRefs(ticket);
     ticket->ResetAfterReap();
@@ -514,6 +625,9 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
   if (!status.ok()) {
     return status;
   }
+  RecordForegroundReadLatency(
+      NoFDBForegroundReadLatencyStage::kSubmitForegroundTotal, submit_start,
+      MaybeReadLatencyNowNs(ticket));
   if (IsReadInFlight(ticket->state_)) {
     read_state->active.push_back(ticket);
     ticket->in_active_list_ = true;
@@ -535,6 +649,19 @@ uint32_t NoFDBImpl::PollForegroundRead(uint64_t thread_id, uint32_t budget) {
     if (ticket == nullptr || ticket->completed_ ||
         !IsReadInFlight(ticket->state_)) {
       continue;
+    }
+    const uint64_t poll_check_ns = MaybeReadLatencyNowNs(ticket);
+    if (ticket->TraceEnabled() && poll_check_ns != 0) {
+      if (ticket->monitor_value_io_first_poll_ns_ == 0) {
+        ticket->monitor_value_io_first_poll_ns_ = poll_check_ns;
+        ticket->trace_.value_io_submit_to_first_poll_us =
+            NoFDBForegroundReadTraceDeltaUs(ticket->monitor_value_io_submit_ns_,
+                                            poll_check_ns);
+      }
+      ticket->monitor_value_io_last_poll_ns_ = poll_check_ns;
+      ticket->monitor_value_io_poll_count_++;
+      ticket->trace_.value_io_poll_count =
+          ticket->monitor_value_io_poll_count_;
     }
     bool all_done = true;
     bool any_failed = false;
@@ -558,13 +685,106 @@ uint32_t NoFDBImpl::PollForegroundRead(uint64_t thread_id, uint32_t budget) {
       continue;
     }
     if (any_failed) {
+      const uint64_t value_io_wait_end = MaybeReadLatencyNowNs(ticket);
+      if (ticket->TraceEnabled()) {
+        if (ticket->monitor_value_io_last_poll_ns_ != 0) {
+          ticket->trace_.value_io_last_poll_to_complete_us =
+              NoFDBForegroundReadTraceDeltaUs(
+                  ticket->monitor_value_io_last_poll_ns_, value_io_wait_end);
+        }
+        uint32_t subop_count = 0;
+        uint32_t completed_count = 0;
+        uint64_t critical_us = 0;
+        uint64_t latest_complete_ns = 0;
+        for (NoFDBForegroundReadIO& read : ticket->read_ios_) {
+          NoFReplicaLatencyBreakdown breakdown;
+          if (!read.op.CopyReplicaLatencyBreakdown(&breakdown)) {
+            continue;
+          }
+          const uint32_t count = breakdown.replica_count < NOF_SUB_NUM
+                                     ? breakdown.replica_count
+                                     : NOF_SUB_NUM;
+          subop_count += count;
+          for (uint32_t i = 0; i < count; ++i) {
+            const NoFReplicaLatencySample& sample = breakdown.replicas[i];
+            if (!sample.submitted || !sample.completed) {
+              continue;
+            }
+            completed_count++;
+            const uint64_t duration_us = sample.DurationUs();
+            if (duration_us > critical_us) {
+              critical_us = duration_us;
+            }
+            if (sample.complete_ns > latest_complete_ns) {
+              latest_complete_ns = sample.complete_ns;
+            }
+          }
+        }
+        ticket->trace_.value_io_subop_count = subop_count;
+        ticket->trace_.value_io_subop_completed_count = completed_count;
+        ticket->trace_.value_io_subop_io_us = critical_us;
+        ticket->trace_.value_io_subop_to_owner_poll_us =
+            NoFDBForegroundReadTraceDeltaUs(latest_complete_ns,
+                                            value_io_wait_end);
+      }
+      RecordReadTraceUs(ticket, ticket->monitor_value_io_submit_ns_,
+                        value_io_wait_end,
+                        &ticket->trace_.value_io_wait_us);
+      RecordForegroundReadLatency(NoFDBForegroundReadLatencyStage::kValueIOWait,
+                                  ticket->monitor_value_io_submit_ns_,
+                                  value_io_wait_end);
       CompleteForegroundReadTicket(ticket,
                               Status::IOError("foreground read I/O failed"),
-                              ticket->state_ ==
-                                      NoFDBForegroundReadState::kTableReadInFlight
-                                  ? NoFDBForegroundReadSource::kColdTable
-                                  : NoFDBForegroundReadSource::kValueIO);
+                              NoFDBForegroundReadSource::kValueIO);
     } else {
+      const uint64_t value_io_wait_end = MaybeReadLatencyNowNs(ticket);
+      if (ticket->TraceEnabled()) {
+        if (ticket->monitor_value_io_last_poll_ns_ != 0) {
+          ticket->trace_.value_io_last_poll_to_complete_us =
+              NoFDBForegroundReadTraceDeltaUs(
+                  ticket->monitor_value_io_last_poll_ns_, value_io_wait_end);
+        }
+        uint32_t subop_count = 0;
+        uint32_t completed_count = 0;
+        uint64_t critical_us = 0;
+        uint64_t latest_complete_ns = 0;
+        for (NoFDBForegroundReadIO& read : ticket->read_ios_) {
+          NoFReplicaLatencyBreakdown breakdown;
+          if (!read.op.CopyReplicaLatencyBreakdown(&breakdown)) {
+            continue;
+          }
+          const uint32_t count = breakdown.replica_count < NOF_SUB_NUM
+                                     ? breakdown.replica_count
+                                     : NOF_SUB_NUM;
+          subop_count += count;
+          for (uint32_t i = 0; i < count; ++i) {
+            const NoFReplicaLatencySample& sample = breakdown.replicas[i];
+            if (!sample.submitted || !sample.completed) {
+              continue;
+            }
+            completed_count++;
+            const uint64_t duration_us = sample.DurationUs();
+            if (duration_us > critical_us) {
+              critical_us = duration_us;
+            }
+            if (sample.complete_ns > latest_complete_ns) {
+              latest_complete_ns = sample.complete_ns;
+            }
+          }
+        }
+        ticket->trace_.value_io_subop_count = subop_count;
+        ticket->trace_.value_io_subop_completed_count = completed_count;
+        ticket->trace_.value_io_subop_io_us = critical_us;
+        ticket->trace_.value_io_subop_to_owner_poll_us =
+            NoFDBForegroundReadTraceDeltaUs(latest_complete_ns,
+                                            value_io_wait_end);
+      }
+      RecordReadTraceUs(ticket, ticket->monitor_value_io_submit_ns_,
+                        value_io_wait_end,
+                        &ticket->trace_.value_io_wait_us);
+      RecordForegroundReadLatency(NoFDBForegroundReadLatencyStage::kValueIOWait,
+                                  ticket->monitor_value_io_submit_ns_,
+                                  value_io_wait_end);
       DecodeForegroundReadCandidate(ticket);
     }
     progressed++;
@@ -636,16 +856,41 @@ NoFDBForegroundReadStats NoFDBImpl::GetForegroundReadStats() const {
   NoFDBForegroundReadStats stats;
   stats.submitted = foreground_read_submitted_.load(std::memory_order_relaxed);
   stats.completed = foreground_read_completed_.load(std::memory_order_relaxed);
+  stats.read_kv_cache_completed =
+      foreground_read_read_kv_cache_completed_.load(std::memory_order_relaxed);
   stats.memtable_completed =
       foreground_read_memtable_completed_.load(std::memory_order_relaxed);
-  stats.cache_value_completed =
-      foreground_read_cache_value_completed_.load(std::memory_order_relaxed);
+  stats.deleted_index_entry_completed =
+      foreground_read_deleted_index_entry_completed_.load(
+          std::memory_order_relaxed);
   stats.value_io_submitted =
       foreground_read_value_io_submitted_.load(std::memory_order_relaxed);
-  stats.cold_table_submitted =
-      foreground_read_cold_table_submitted_.load(std::memory_order_relaxed);
   stats.notfound = foreground_read_notfound_.load(std::memory_order_relaxed);
   stats.failed = foreground_read_failed_.load(std::memory_order_relaxed);
+  for (const auto& owner : foreground_owners_) {
+    if (owner == nullptr || owner->read_kv_cache == nullptr) {
+      continue;
+    }
+    ReadKVCacheStats cache_stats = owner->read_kv_cache->SnapshotStats();
+    stats.read_kv_cache_lookup += cache_stats.lookup;
+    stats.read_kv_cache_hit += cache_stats.hit;
+    stats.read_kv_cache_miss += cache_stats.miss;
+    stats.read_kv_cache_read_insert += cache_stats.read_insert;
+    stats.read_kv_cache_put_update_hit += cache_stats.put_update_hit;
+    stats.read_kv_cache_put_update_miss_noop +=
+        cache_stats.put_update_miss_noop;
+    stats.read_kv_cache_invalidate += cache_stats.invalidate;
+    stats.read_kv_cache_evict += cache_stats.evict;
+    stats.read_kv_cache_entries += cache_stats.entries;
+  }
+  for (size_t i = 0; i < kNoFDBForegroundReadLatencyStageCount; ++i) {
+    stats.latency[i].count =
+        foreground_read_latency_[i].count.load(std::memory_order_relaxed);
+    stats.latency[i].total_ns =
+        foreground_read_latency_[i].total_ns.load(std::memory_order_relaxed);
+    stats.latency[i].max_ns =
+        foreground_read_latency_[i].max_ns.load(std::memory_order_relaxed);
+  }
   return stats;
 }
 

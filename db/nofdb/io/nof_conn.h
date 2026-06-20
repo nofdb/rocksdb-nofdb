@@ -79,6 +79,7 @@ private:
 
   void attach_controller(NoFConn* conn);
   void reconnect(NoFConn* conn);
+  void release_connection_for_shutdown(NoFConn* conn);
 
 public:
   NoFConnManager(NoFInitiator* initiator): initiator_(initiator) {}

@@ -25,9 +25,6 @@ struct IndexValueMap{
   uint32_t value_length;
   uint64_t source_ss_number = std::numeric_limits<uint64_t>::max();
   uint8_t source_level = std::numeric_limits<uint8_t>::max();
-#ifdef USE_TLKVCACHE
-  std::string str_value;
-#endif
 };
 
 template <typename KeyType, typename ValueType>
