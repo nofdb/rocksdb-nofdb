@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -56,6 +58,14 @@ std::string FormatNoFDBBackgroundCoreIds(const std::vector<int>& core_ids) {
     oss << core_ids[i];
   }
   return oss.str();
+}
+
+bool NoFDBSkipFinalReapOnExit() {
+  const char* value = std::getenv("NOFDB_SKIP_FINAL_REAP_ON_EXIT");
+  return value != nullptr &&
+         (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 ||
+          std::strcmp(value, "TRUE") == 0 || std::strcmp(value, "yes") == 0 ||
+          std::strcmp(value, "YES") == 0);
 }
 
 }  // namespace
@@ -185,6 +195,12 @@ NoFDBImpl::~NoFDBImpl()
     }else{
       std::cerr << "Write Amplification: nullptr" << std::endl;
     }
+  }
+
+  if (NoFDBSkipFinalReapOnExit()) {
+    NOFDB_LOG_INFO(
+        "INFO: Skipping final NoFDB ref reaping at process exit\n");
+    return;
   }
 
   // Reaping what we have sown with ref counters
