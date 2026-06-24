@@ -49,6 +49,9 @@ NoFConn* NoFConnManager::get_connect(node_id_t node_id)
   NoFConn* conn = nof_conn_vec_[node_id];
   if (nullptr == conn) {
     conn = new NoFConn(node_id);
+    conn->traffic_class_ = traffic_class_;
+    conn->transport_tos_set_ = transport_tos_set_;
+    conn->transport_tos_ = transport_tos_;
     nof_conn_vec_[node_id] = conn;
   }
   return conn;
@@ -229,8 +232,25 @@ int NoFConnManager::connect(node_id_t node_id, spdk_nvme_transport_id const& tri
     int rc = -1;
     conn->set_connecting();
     conn->trid_ = trid;
+    conn->traffic_class_ = traffic_class_;
+    conn->transport_tos_set_ = transport_tos_set_;
+    conn->transport_tos_ = transport_tos_;
     if (is_init) {
+      std::cerr << "NoFConnManager sync probe begin: node "
+                << static_cast<unsigned int>(node_id)
+                << " traffic_class=" << NoFTrafficClassName(traffic_class_)
+                << " trtype=" << conn->trid_.trstring
+                << " traddr=" << conn->trid_.traddr
+                << " trsvcid=" << conn->trid_.trsvcid
+                << " subnqn=" << conn->trid_.subnqn
+                << " transport_tos_set=" << (conn->transport_tos_set_ ? 1 : 0)
+                << " transport_tos="
+                << static_cast<unsigned int>(conn->transport_tos_)
+                << std::endl;
       rc = spdk_nvme_probe(&conn->trid_, conn, nvme_probe_cb, nvme_attach_cb, nullptr);
+      std::cerr << "NoFConnManager sync probe done: node "
+                << static_cast<unsigned int>(node_id)
+                << " rc=" << rc << " ctrlr=" << conn->ctrlr_ << std::endl;
       if (rc != 0) {
         std::cerr << "spdk nvme probe error when initializing: probe failed, node " << node_id << ", rc " << rc << std::endl;
         return rc;
@@ -245,7 +265,9 @@ int NoFConnManager::connect(node_id_t node_id, spdk_nvme_transport_id const& tri
         std::cerr << "node " << node_id << " connect failed" << std::endl;
       }
     } else {
-      conn->probe_ctx_ = spdk_nvme_probe_async(&conn->trid_, conn, nullptr, nvme_attach_cb, nullptr);
+      conn->probe_ctx_ = spdk_nvme_probe_async(&conn->trid_, conn,
+                                               nvme_probe_cb,
+                                               nvme_attach_cb, nullptr);
       if (nullptr == conn->probe_ctx_) {
         std::cerr << "cannot create nvme probe ctx for node " << node_id << std::endl;
         conn->set_error();
@@ -454,6 +476,10 @@ int NoFConnManager::submit_io(NoFSubOp* subop, NoFConn* conn, spdk_nvme_qpair* l
 bool nvme_probe_cb(void* arg, spdk_nvme_transport_id const* trid, spdk_nvme_ctrlr_opts* opts)
 {
   // std::cout << "probe nvme with traddr " << trid->traddr << " subnqn " << trid->subnqn << std::endl;
+  NoFConn* conn = reinterpret_cast<NoFConn*>(arg);
+  if (conn != nullptr && conn->transport_tos_set_) {
+    opts->transport_tos = conn->transport_tos_;
+  }
   return true;
 }
 

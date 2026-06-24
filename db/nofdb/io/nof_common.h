@@ -30,6 +30,22 @@
 typedef uint8_t node_id_t;
 typedef boost::container::small_vector<node_id_t, NOF_SUB_NUM> nof_id_vec;
 
+enum class NoFTrafficClass {
+  kForeground = 0,
+  kBackground,
+};
+
+inline const char* NoFTrafficClassName(NoFTrafficClass traffic_class) {
+  switch (traffic_class) {
+    case NoFTrafficClass::kForeground:
+      return "foreground";
+    case NoFTrafficClass::kBackground:
+      return "background";
+    default:
+      return "unknown";
+  }
+}
+
 inline uint64_t NoFMonotonicNowNs() {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(

@@ -52,6 +52,9 @@ struct NoFConn {
   uint64_t ns_block_num_     = 0;
   uint32_t ns_block_size_    = 0;
   uint32_t max_xfer_size_    = 0;
+  NoFTrafficClass traffic_class_ = NoFTrafficClass::kForeground;
+  bool transport_tos_set_ = false;
+  uint8_t transport_tos_ = 0;
 
   std::atomic<NoFConnState> state_ = NoFConnState::Disconnected;
 
@@ -76,13 +79,18 @@ private:
   uint32_t alive_connection_count_ = 0;
   bool blocked_ = false;
   std::vector<spdk_nvme_qpair const*> failed_qpairs_;
+  NoFTrafficClass traffic_class_ = NoFTrafficClass::kForeground;
+  bool transport_tos_set_ = false;
+  uint8_t transport_tos_ = 0;
 
   void attach_controller(NoFConn* conn);
   void reconnect(NoFConn* conn);
   void release_connection_for_shutdown(NoFConn* conn);
 
 public:
-  NoFConnManager(NoFInitiator* initiator): initiator_(initiator) {}
+  NoFConnManager(NoFInitiator* initiator,
+                 NoFTrafficClass traffic_class = NoFTrafficClass::kForeground)
+      : initiator_(initiator), traffic_class_(traffic_class) {}
   ~NoFConnManager(){
     if (poll_group_ != nullptr) {
       shutdown();
@@ -101,6 +109,11 @@ public:
   NoFConn* get_connect(node_id_t node_id);
   void disconnect(node_id_t node_id);
   int connect(node_id_t node_id, spdk_nvme_transport_id const& trid, bool is_init=false);
+  void set_transport_tos(uint8_t tos, bool enabled) {
+    transport_tos_ = tos;
+    transport_tos_set_ = enabled;
+  }
+  NoFTrafficClass traffic_class() const { return traffic_class_; }
 
   void poll_probe_async();
   int submit_io(NoFSubOp* subop, NoFConn* conn, spdk_nvme_qpair* local_qpair=nullptr);

@@ -134,7 +134,9 @@ bool NoFSubmitCheckOp::CopyReplicaLatencyBreakdown(
 
 class NoFLocalIOEngine {
 public:
-  explicit NoFLocalIOEngine(NoFInitiator* initiator) : initiator_(initiator) {}
+  explicit NoFLocalIOEngine(NoFInitiator* initiator,
+                            NoFTrafficClass traffic_class)
+      : initiator_(initiator), traffic_class_(traffic_class) {}
 
   int prepare(uint32_t max_outstanding) {
     if (prepared_) {
@@ -158,7 +160,7 @@ public:
       outstanding_ops_.reserve(max_outstanding);
     }
 
-    const nof_id_vec& node_ids = initiator_->get_node_ids();
+    const nof_id_vec& node_ids = initiator_->get_node_ids(traffic_class_);
     if (node_ids.empty()) {
       std::cerr << "NoF local I/O engine has no connected replica nodes"
                 << std::endl;
@@ -167,9 +169,11 @@ public:
     }
 
     for (node_id_t node_id : node_ids) {
-      NoFConn* conn = initiator_->get_conn(node_id);
+      NoFConn* conn = initiator_->get_conn(node_id, traffic_class_);
       if (conn == nullptr || !conn->is_connected() || conn->ctrlr_ == nullptr) {
-        std::cerr << "NoF local I/O engine target is not connected, node "
+        std::cerr << "NoF local I/O engine target is not connected, "
+                  << "traffic_class=" << NoFTrafficClassName(traffic_class_)
+                  << ", node "
                   << static_cast<unsigned int>(node_id) << std::endl;
         cleanup();
         return -1;
@@ -263,7 +267,8 @@ public:
         continue;
       }
       int submit_rc =
-          initiator_->submit_subop_on_qpair(subop, nof_qpair_vec_[subop->node_id_]);
+          initiator_->submit_subop_on_qpair(
+              subop, nof_qpair_vec_[subop->node_id_], traffic_class_);
       if (submit_rc != 0) {
         rc = submit_rc;
       }
@@ -405,6 +410,7 @@ private:
   }
 
   NoFInitiator* initiator_;
+  NoFTrafficClass traffic_class_ = NoFTrafficClass::kForeground;
   std::vector<NoFConn*> nof_conn_vec_;
   std::vector<spdk_nvme_qpair*> nof_qpair_vec_;
   std::vector<std::pair<NoFSubmitCheckOp*, bool>> outstanding_ops_;
@@ -414,9 +420,15 @@ private:
   bool failure_drained_ = false;
 };
 
-static NoFLocalIOEngine* get_local_io_engine(NoFInitiator* initiator){
-  thread_local NoFLocalIOEngine local_io_engine(initiator);
-  return &local_io_engine;
+static NoFLocalIOEngine* get_local_io_engine(
+    NoFInitiator* initiator, NoFTrafficClass traffic_class){
+  thread_local NoFLocalIOEngine foreground_local_io_engine(
+      initiator, NoFTrafficClass::kForeground);
+  thread_local NoFLocalIOEngine background_local_io_engine(
+      initiator, NoFTrafficClass::kBackground);
+  return traffic_class == NoFTrafficClass::kBackground
+             ? &background_local_io_engine
+             : &foreground_local_io_engine;
 }
 
 void local_io_conn_disconnected_cb(struct spdk_nvme_qpair *qpair, void* arg)
@@ -435,17 +447,20 @@ NoFClient::NoFClient(node_id_t whoami, bool is_flush_compaction) : whoami_(whoam
 }
 
 int NoFClient::prepare_local_io(uint32_t max_outstanding){
-  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  NoFLocalIOEngine* local_engine =
+      get_local_io_engine(initiator_, traffic_class());
   return local_engine->prepare(max_outstanding);
 }
 
 int NoFClient::finish_local_io_epoch(){
-  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  NoFLocalIOEngine* local_engine =
+      get_local_io_engine(initiator_, traffic_class());
   return local_engine->finish_epoch();
 }
 
 void NoFClient::cleanup_local_io(){
-  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  NoFLocalIOEngine* local_engine =
+      get_local_io_engine(initiator_, traffic_class());
   local_engine->reset();
 }
 
@@ -458,14 +473,15 @@ int NoFClient::submit_prepared_local_replicated_write(NoFSubmitCheckOp* op,
   if (op == nullptr || handle == nullptr || handle->impl != nullptr) {
     return -1;
   }
-  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  NoFLocalIOEngine* local_engine =
+      get_local_io_engine(initiator_, traffic_class());
   if (!local_engine->prepared()) {
     std::cerr << "NoFClient::submit_prepared_local_replicated_write called "
               << "before prepare_local_io" << std::endl;
     return -1;
   }
 
-  const nof_id_vec& node_ids = initiator_->get_node_ids();
+  const nof_id_vec& node_ids = initiator_->get_node_ids(traffic_class());
   if (node_ids.empty()) {
     std::cerr << "NoFClient::submit_prepared_local_replicated_write has no "
               << "connected replica nodes" << std::endl;
@@ -493,7 +509,8 @@ int NoFClient::submit_prepared_local_read(NoFSubmitCheckOp* op,
   if (op == nullptr || handle == nullptr || handle->impl != nullptr) {
     return -1;
   }
-  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  NoFLocalIOEngine* local_engine =
+      get_local_io_engine(initiator_, traffic_class());
   if (!local_engine->prepared()) {
     std::cerr << "NoFClient::submit_prepared_local_read called before "
               << "prepare_local_io" << std::endl;
@@ -516,18 +533,21 @@ int NoFClient::submit_prepared_local_read(NoFSubmitCheckOp* op,
 }
 
 uint32_t NoFClient::poll_local_completions(uint32_t max_completions){
-  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  NoFLocalIOEngine* local_engine =
+      get_local_io_engine(initiator_, traffic_class());
   return local_engine->poll(max_completions);
 }
 
 NoFIOCompletionStatus NoFClient::check_local_completion(
     const NoFIOHandle& handle){
-  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  NoFLocalIOEngine* local_engine =
+      get_local_io_engine(initiator_, traffic_class());
   return local_engine->check(handle);
 }
 
 void NoFClient::reap_prepared_local_io(NoFIOHandle* handle){
-  NoFLocalIOEngine* local_engine = get_local_io_engine(initiator_);
+  NoFLocalIOEngine* local_engine =
+      get_local_io_engine(initiator_, traffic_class());
   local_engine->reap(handle, false);
 }
 
@@ -543,7 +563,7 @@ void NoFClient::resubmit(NoFSubOp* subop, bool qp_failed){
 }
 
 void NoFClient::connect(node_id_t node_id, bool qp_failed) { 
-  initiator_->connect(node_id, qp_failed); 
+  initiator_->connect(node_id, qp_failed, traffic_class()); 
 }
 
 void NoFClient::nof_subop_cb(NoFSubOp* subop, NoFSubOpRetCode rc)

@@ -113,11 +113,16 @@ public:
 
   NoFInitiator* get_nof_initiator() { return initiator_; }
   void connect(node_id_t node_id, bool qp_failed=false);
+  bool is_background_io() const { return is_flush_compaction_; }
 
 private:
   node_id_t whoami_;
   NoFInitiator* initiator_ = nullptr;
   bool is_flush_compaction_ = false;
+  NoFTrafficClass traffic_class() const {
+    return is_flush_compaction_ ? NoFTrafficClass::kBackground
+                                : NoFTrafficClass::kForeground;
+  }
 };
 
 #endif // NOF_CLIENT_H

@@ -26,6 +26,24 @@ int NoFDBEffectiveSpdkShmId() {
   return static_cast<int>(parsed);
 }
 
+bool NoFDBParseTransportTosEnv(const char* name, uint8_t* value) {
+  const char* env_value = std::getenv(name);
+  if (env_value == nullptr || env_value[0] == '\0') {
+    return false;
+  }
+  char* end = nullptr;
+  errno = 0;
+  long parsed = std::strtol(env_value, &end, 10);
+  if (errno != 0 || end == env_value || *end != '\0' || parsed < 0 ||
+      parsed > 255) {
+    std::cerr << "invalid " << name << "=" << env_value
+              << ", expected 0..255" << std::endl;
+    return false;
+  }
+  *value = static_cast<uint8_t>(parsed);
+  return true;
+}
+
 }  // namespace
 
 NoFInitiator* NoFInitiator::get_instance()
@@ -34,45 +52,84 @@ NoFInitiator* NoFInitiator::get_instance()
   return &initiator;
 }
 
+NoFConnManager& NoFInitiator::manager_for(NoFTrafficClass traffic_class) {
+  if (traffic_class == NoFTrafficClass::kBackground &&
+      background_endpoint_enabled_) {
+    return background_manager_;
+  }
+  return foreground_manager_;
+}
+
+const std::map<node_id_t, spdk_nvme_transport_id>& NoFInitiator::trid_map_for(
+    NoFTrafficClass traffic_class) const {
+  if (traffic_class == NoFTrafficClass::kBackground &&
+      background_endpoint_enabled_) {
+    return background_trid_map_;
+  }
+  return trid_map_;
+}
+
+const nof_id_vec& NoFInitiator::get_node_ids(NoFTrafficClass traffic_class) {
+  if (traffic_class == NoFTrafficClass::kBackground &&
+      background_endpoint_enabled_) {
+    return background_node_ids_;
+  }
+  return node_ids_;
+}
+
+NoFConn* NoFInitiator::get_conn(node_id_t node_id,
+                                NoFTrafficClass traffic_class) {
+  return manager_for(traffic_class).get_connect(node_id);
+}
+
 NoFInitiator::~NoFInitiator()
 {
   shutdown();
 }
 
 int NoFInitiator::submit_subop_on_qpair(NoFSubOp* subop,
-                                        spdk_nvme_qpair* local_qpair) {
+                                        spdk_nvme_qpair* local_qpair,
+                                        NoFTrafficClass traffic_class) {
   if (local_qpair == nullptr) {
     std::cerr << "local submit requires a local qpair" << std::endl;
     subop->cb(NoFSubOpRetCode::InternalError);
     return -1;
   }
-  auto conn = get_conn(subop->node_id_);
-  return manager_.submit_io(subop, conn, local_qpair);
+  auto conn = get_conn(subop->node_id_, traffic_class);
+  return manager_for(traffic_class).submit_io(subop, conn, local_qpair);
 }
 
 void NoFInitiator::poll_ctrlr() {
-  manager_.poll_ctrlr();
+  foreground_manager_.poll_ctrlr();
+  if (background_endpoint_enabled_) {
+    background_manager_.poll_ctrlr();
+  }
 }
 
-void NoFInitiator::connect(node_id_t node_id, bool qp_failed) {
-  auto it = trid_map_.find(node_id);
-  if(it == trid_map_.end()) {
+void NoFInitiator::connect(node_id_t node_id, bool qp_failed,
+                           NoFTrafficClass traffic_class) {
+  const auto& selected_trid_map = trid_map_for(traffic_class);
+  auto it = selected_trid_map.find(node_id);
+  if(it == selected_trid_map.end()) {
     std::cerr << "node " << node_id << ", no valid trid" << std::endl;
     return ;
   }
   if(qp_failed) {
-    std::cout<<"QP Failed, NoF Initiator reconnect conn, node_id: "<< node_id <<std::endl;
-    NoFConn* conn = manager_.get_connect(node_id);
+    std::cout<<"QP Failed, NoF Initiator reconnect conn, traffic_class: "
+             << NoFTrafficClassName(traffic_class)
+             << ", node_id: "<< node_id <<std::endl;
+    NoFConn* conn = manager_for(traffic_class).get_connect(node_id);
     if (conn != nullptr) {
       conn->set_error();
     }
   }
-  manager_.connect(node_id, it->second, true);
+  manager_for(traffic_class).connect(node_id, it->second, true);
   return ;
 }
 
-void NoFInitiator::disconnect(node_id_t node_id) {
-  manager_.disconnect(node_id);
+void NoFInitiator::disconnect(node_id_t node_id,
+                              NoFTrafficClass traffic_class) {
+  manager_for(traffic_class).disconnect(node_id);
   return ;
 }
 
@@ -123,6 +180,7 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
                 << " core_mask=" << env_opt.core_mask
                 << " mem_size_mb=" << env_opt.mem_size << std::endl;
       int rc = spdk_env_init(&env_opt);
+      std::cout << "NoFDB SPDK env init returned: rc=" << rc << std::endl;
       if (rc < 0) {
         std::cerr << "failed to init env, please use root and alloc hugepages, rc " << rc << std::endl;
         env_ret_p.set_value(rc);
@@ -144,23 +202,40 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
     }
   }
 
-  rc = manager_.init(whoami_); // init poll group
+  std::cerr << "NoFInitiator manager init begin: whoami="
+            << static_cast<unsigned int>(whoami_) << std::endl;
+  rc = foreground_manager_.init(whoami_); // init poll group
   if (rc < 0) {
-    std::cerr << "failed to init manager" << std::endl;
-    manager_.shutdown();
+    std::cerr << "failed to init foreground manager" << std::endl;
+    foreground_manager_.shutdown();
     join_env_thread();
     return rc;
   }
+  rc = background_manager_.init(whoami_);
+  if (rc < 0) {
+    std::cerr << "failed to init background manager" << std::endl;
+    background_manager_.shutdown();
+    foreground_manager_.shutdown();
+    join_env_thread();
+    return rc;
+  }
+  std::cerr << "NoFInitiator manager init done: whoami="
+            << static_cast<unsigned int>(whoami_) << std::endl;
   running_.store(true, std::memory_order_release);
 
+  std::cerr << "NoFInitiator connections init begin: whoami="
+            << static_cast<unsigned int>(whoami_) << std::endl;
   rc = init_connections();
   if (rc < 0) {
     std::cerr << "failed to init connections" << std::endl;
-    manager_.shutdown();
+    background_manager_.shutdown();
+    foreground_manager_.shutdown();
     running_.store(false, std::memory_order_release);
     join_env_thread();
     return rc;
   }
+  std::cerr << "NoFInitiator connections init done: whoami="
+            << static_cast<unsigned int>(whoami_) << std::endl;
 
   initialized_ = true;
   return rc;
@@ -173,29 +248,118 @@ int NoFInitiator::init_connections()
   //std::string addr_conf = "0,trtype:rdma adrfam:IPv4 traddr:192.168.246.133 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0";
   //std::string addr_conf = "0,trtype:rdma adrfam:IPv4 traddr:10.10.1.1 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0";
   //std::string addr_conf = "0,trtype:rdma adrfam:IPv4 traddr:188.188.75.99 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:0|1,trtype:rdma adrfam:IPv4 traddr:188.188.75.100 trsvcid:4420 subnqn:nqn.2024-12.io.spdk:1";
-  const char* env_addr_conf = std::getenv("NOFDB_SERVER_ADDRS");
-  std::string addr_conf =
-      (env_addr_conf != nullptr && env_addr_conf[0] != '\0')
-          ? env_addr_conf
-          : ROCKSDB_NAMESPACE::NoFDBConfig::server_addrs;
-  rc = parse_nof_addr_config(addr_conf);
+  const char* env_legacy_addr_conf = std::getenv("NOFDB_SERVER_ADDRS");
+  const char* env_foreground_addr_conf =
+      std::getenv("NOFDB_FOREGROUND_SERVER_ADDRS");
+  const char* env_background_addr_conf =
+      std::getenv("NOFDB_BACKGROUND_SERVER_ADDRS");
+  std::string foreground_addr_conf =
+      (env_foreground_addr_conf != nullptr &&
+       env_foreground_addr_conf[0] != '\0')
+          ? env_foreground_addr_conf
+          : ((env_legacy_addr_conf != nullptr &&
+              env_legacy_addr_conf[0] != '\0')
+                 ? env_legacy_addr_conf
+                 : ROCKSDB_NAMESPACE::NoFDBConfig::server_addrs);
+  background_endpoint_enabled_ =
+      env_background_addr_conf != nullptr && env_background_addr_conf[0] != '\0';
+  std::string background_addr_conf =
+      background_endpoint_enabled_ ? env_background_addr_conf
+                                   : foreground_addr_conf;
+
+  uint8_t foreground_tos = 0;
+  uint8_t background_tos = 0;
+  const bool foreground_tos_set = NoFDBParseTransportTosEnv(
+      "NOFDB_FOREGROUND_NVMF_TRANSPORT_TOS", &foreground_tos);
+  const bool background_tos_set = NoFDBParseTransportTosEnv(
+      "NOFDB_BACKGROUND_NVMF_TRANSPORT_TOS", &background_tos);
+  foreground_manager_.set_transport_tos(foreground_tos, foreground_tos_set);
+  background_manager_.set_transport_tos(background_tos, background_tos_set);
+  node_ids_.clear();
+  background_node_ids_.clear();
+  trid_map_.clear();
+  background_trid_map_.clear();
+  trid_str_map_.clear();
+  background_trid_str_map_.clear();
+
+  std::cerr << "NoFInitiator foreground addr config: "
+            << foreground_addr_conf << std::endl;
+  std::cerr << "NoFInitiator background endpoint enabled: "
+            << (background_endpoint_enabled_ ? 1 : 0) << std::endl;
+  if (background_endpoint_enabled_) {
+    std::cerr << "NoFInitiator background addr config: "
+              << background_addr_conf << std::endl;
+  }
+  std::cerr << "NoFInitiator foreground transport_tos_set="
+            << (foreground_tos_set ? 1 : 0) << " transport_tos="
+            << static_cast<unsigned int>(foreground_tos) << std::endl;
+  std::cerr << "NoFInitiator background transport_tos_set="
+            << (background_tos_set ? 1 : 0) << " transport_tos="
+            << static_cast<unsigned int>(background_tos) << std::endl;
+
+  rc = parse_nof_addr_config(foreground_addr_conf, &trid_map_,
+                             &trid_str_map_);
   if (rc < 0) {
-    std::cerr << "failed to parse nof addr config" << std::endl;
+    std::cerr << "failed to parse foreground nof addr config" << std::endl;
     return rc;
   }
-  for (const auto& pair: trid_map_) {
-    rc = manager_.connect(pair.first, pair.second, true);
+  if (background_endpoint_enabled_) {
+    rc = parse_nof_addr_config(background_addr_conf, &background_trid_map_,
+                               &background_trid_str_map_);
     if (rc < 0) {
-      std::cerr << "failed to connect to nof target" << std::endl;
+      std::cerr << "failed to parse background nof addr config" << std::endl;
       return rc;
     }
+  }
+
+  for (const auto& pair: trid_map_) {
+    const auto& trid = pair.second;
+    std::cerr << "NoFInitiator connect begin: traffic_class=foreground node="
+              << static_cast<unsigned int>(pair.first)
+              << " trtype=" << trid.trstring
+              << " traddr=" << trid.traddr
+              << " trsvcid=" << trid.trsvcid
+              << " subnqn=" << trid.subnqn << std::endl;
+    rc = foreground_manager_.connect(pair.first, pair.second, true);
+    if (rc < 0) {
+      std::cerr << "failed to connect to foreground nof target" << std::endl;
+      return rc;
+    }
+    std::cerr << "NoFInitiator connect done: traffic_class=foreground node="
+              << static_cast<unsigned int>(pair.first) << std::endl;
     node_ids_.emplace_back(pair.first);
+  }
+
+  if (background_endpoint_enabled_) {
+    for (const auto& pair: background_trid_map_) {
+      const auto& trid = pair.second;
+      std::cerr << "NoFInitiator connect begin: traffic_class=background node="
+                << static_cast<unsigned int>(pair.first)
+                << " trtype=" << trid.trstring
+                << " traddr=" << trid.traddr
+                << " trsvcid=" << trid.trsvcid
+                << " subnqn=" << trid.subnqn << std::endl;
+      rc = background_manager_.connect(pair.first, pair.second, true);
+      if (rc < 0) {
+        std::cerr << "failed to connect to background nof target" << std::endl;
+        return rc;
+      }
+      std::cerr << "NoFInitiator connect done: traffic_class=background node="
+                << static_cast<unsigned int>(pair.first) << std::endl;
+      background_node_ids_.emplace_back(pair.first);
+    }
   }
   return 0;
 }
 
-int NoFInitiator::parse_nof_addr_config(const std::string& addr_config)
+int NoFInitiator::parse_nof_addr_config(
+    const std::string& addr_config,
+    std::map<node_id_t, spdk_nvme_transport_id>* trid_map,
+    std::map<node_id_t, std::string>* trid_str_map)
 {
+  if (trid_map == nullptr || trid_str_map == nullptr) {
+    return -1;
+  }
   std::string item;
   std::stringstream ss(addr_config);
   while (std::getline(ss, item, '|')) {
@@ -210,8 +374,8 @@ int NoFInitiator::parse_nof_addr_config(const std::string& addr_config)
           std::cerr << "Parse nof addr config error: invalid transport id format: " << trid_str << std::endl;
           return -1;
         }
-        trid_map_[node_id] = trid;
-        trid_str_map_[node_id] = trid_str;
+        (*trid_map)[node_id] = trid;
+        (*trid_str_map)[node_id] = trid_str;
       } catch (const std::invalid_argument& e) {
         std::cerr << "Parse nof addr config error: invalid node id format:" << node_id_str << std::endl;
         return -1;
@@ -233,7 +397,8 @@ void NoFInitiator::shutdown()
   if (stopped_) return ;
   stopped_ = true;
   running_.store(false, std::memory_order_release);
-  manager_.shutdown();
+  background_manager_.shutdown();
+  foreground_manager_.shutdown();
   initialized_ = false;
   join_env_thread();
   return ;
