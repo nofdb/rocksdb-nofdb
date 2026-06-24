@@ -77,6 +77,9 @@ private:
   NoFConnManager& manager_for(NoFTrafficClass traffic_class);
   const std::map<node_id_t, spdk_nvme_transport_id>& trid_map_for(
       NoFTrafficClass traffic_class) const;
+  NoFTrafficClass effective_traffic_class(
+      node_id_t node_id, NoFTrafficClass traffic_class) const;
+  bool is_background_local_pcie(node_id_t node_id) const;
 };
 
 #endif // NOF_INITIATOR_H

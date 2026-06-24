@@ -477,7 +477,8 @@ bool nvme_probe_cb(void* arg, spdk_nvme_transport_id const* trid, spdk_nvme_ctrl
 {
   // std::cout << "probe nvme with traddr " << trid->traddr << " subnqn " << trid->subnqn << std::endl;
   NoFConn* conn = reinterpret_cast<NoFConn*>(arg);
-  if (conn != nullptr && conn->transport_tos_set_) {
+  if (conn != nullptr && conn->transport_tos_set_ &&
+      trid != nullptr && trid->trtype != SPDK_NVME_TRANSPORT_PCIE) {
     opts->transport_tos = conn->transport_tos_;
   }
   return true;

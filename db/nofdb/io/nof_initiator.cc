@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cerrno>
 #include <climits>
+#include <cstring>
 #include <sys/prctl.h>
 #include "db/nofdb/nofdb_config_default.h"
 
@@ -44,6 +45,10 @@ bool NoFDBParseTransportTosEnv(const char* name, uint8_t* value) {
   return true;
 }
 
+bool NoFDBIsPcieTrid(const spdk_nvme_transport_id& trid) {
+  return trid.trtype == SPDK_NVME_TRANSPORT_PCIE;
+}
+
 }  // namespace
 
 NoFInitiator* NoFInitiator::get_instance()
@@ -77,9 +82,28 @@ const nof_id_vec& NoFInitiator::get_node_ids(NoFTrafficClass traffic_class) {
   return node_ids_;
 }
 
+bool NoFInitiator::is_background_local_pcie(node_id_t node_id) const {
+  if (!background_endpoint_enabled_) {
+    return false;
+  }
+  auto it = background_trid_map_.find(node_id);
+  return it != background_trid_map_.end() && NoFDBIsPcieTrid(it->second);
+}
+
+NoFTrafficClass NoFInitiator::effective_traffic_class(
+    node_id_t node_id, NoFTrafficClass traffic_class) const {
+  if (traffic_class == NoFTrafficClass::kBackground &&
+      is_background_local_pcie(node_id)) {
+    return NoFTrafficClass::kForeground;
+  }
+  return traffic_class;
+}
+
 NoFConn* NoFInitiator::get_conn(node_id_t node_id,
                                 NoFTrafficClass traffic_class) {
-  return manager_for(traffic_class).get_connect(node_id);
+  const NoFTrafficClass effective_class =
+      effective_traffic_class(node_id, traffic_class);
+  return manager_for(effective_class).get_connect(node_id);
 }
 
 NoFInitiator::~NoFInitiator()
@@ -95,8 +119,10 @@ int NoFInitiator::submit_subop_on_qpair(NoFSubOp* subop,
     subop->cb(NoFSubOpRetCode::InternalError);
     return -1;
   }
-  auto conn = get_conn(subop->node_id_, traffic_class);
-  return manager_for(traffic_class).submit_io(subop, conn, local_qpair);
+  const NoFTrafficClass effective_class =
+      effective_traffic_class(subop->node_id_, traffic_class);
+  auto conn = get_conn(subop->node_id_, effective_class);
+  return manager_for(effective_class).submit_io(subop, conn, local_qpair);
 }
 
 void NoFInitiator::poll_ctrlr() {
@@ -108,7 +134,9 @@ void NoFInitiator::poll_ctrlr() {
 
 void NoFInitiator::connect(node_id_t node_id, bool qp_failed,
                            NoFTrafficClass traffic_class) {
-  const auto& selected_trid_map = trid_map_for(traffic_class);
+  const NoFTrafficClass effective_class =
+      effective_traffic_class(node_id, traffic_class);
+  const auto& selected_trid_map = trid_map_for(effective_class);
   auto it = selected_trid_map.find(node_id);
   if(it == selected_trid_map.end()) {
     std::cerr << "node " << node_id << ", no valid trid" << std::endl;
@@ -116,20 +144,22 @@ void NoFInitiator::connect(node_id_t node_id, bool qp_failed,
   }
   if(qp_failed) {
     std::cout<<"QP Failed, NoF Initiator reconnect conn, traffic_class: "
-             << NoFTrafficClassName(traffic_class)
+             << NoFTrafficClassName(effective_class)
              << ", node_id: "<< node_id <<std::endl;
-    NoFConn* conn = manager_for(traffic_class).get_connect(node_id);
+    NoFConn* conn = manager_for(effective_class).get_connect(node_id);
     if (conn != nullptr) {
       conn->set_error();
     }
   }
-  manager_for(traffic_class).connect(node_id, it->second, true);
+  manager_for(effective_class).connect(node_id, it->second, true);
   return ;
 }
 
 void NoFInitiator::disconnect(node_id_t node_id,
                               NoFTrafficClass traffic_class) {
-  manager_for(traffic_class).disconnect(node_id);
+  const NoFTrafficClass effective_class =
+      effective_traffic_class(node_id, traffic_class);
+  manager_for(effective_class).disconnect(node_id);
   return ;
 }
 
@@ -333,6 +363,21 @@ int NoFInitiator::init_connections()
   if (background_endpoint_enabled_) {
     for (const auto& pair: background_trid_map_) {
       const auto& trid = pair.second;
+      if (NoFDBIsPcieTrid(trid)) {
+        NoFConn* foreground_conn =
+            foreground_manager_.get_connect(pair.first);
+        if (foreground_conn == nullptr || !foreground_conn->is_connected()) {
+          std::cerr << "background local PCIe endpoint has no connected "
+                    << "foreground controller, node="
+                    << static_cast<unsigned int>(pair.first) << std::endl;
+          return -1;
+        }
+        std::cerr << "NoFInitiator connect reuse: traffic_class=background "
+                  << "node=" << static_cast<unsigned int>(pair.first)
+                  << " uses foreground PCIe controller" << std::endl;
+        background_node_ids_.emplace_back(pair.first);
+        continue;
+      }
       std::cerr << "NoFInitiator connect begin: traffic_class=background node="
                 << static_cast<unsigned int>(pair.first)
                 << " trtype=" << trid.trstring
@@ -370,6 +415,7 @@ int NoFInitiator::parse_nof_addr_config(
       try {
         node_id_t node_id = std::stoi(node_id_str);
         struct spdk_nvme_transport_id trid;
+        std::memset(&trid, 0, sizeof(trid));
         if (spdk_nvme_transport_id_parse(&trid, trid_str.c_str()) != 0) {
           std::cerr << "Parse nof addr config error: invalid transport id format: " << trid_str << std::endl;
           return -1;
