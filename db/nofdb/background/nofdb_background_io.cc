@@ -1,5 +1,6 @@
 #include "db/nofdb/background/nofdb_background_io.h"
 
+#include <algorithm>
 #include <cassert>
 
 #include "db/nofdb/nofdb_config_default.h"
@@ -189,7 +190,9 @@ void NoFDBBackgroundIO::Cleanup() {
   AssertOwnerThread();
 
   if (prepared_) {
-    nof_client_.finish_local_io_epoch();
+    if (nof_client_.finish_local_io_epoch() != 0) {
+      nof_client_.cleanup_local_io();
+    }
     prepared_ = false;
   }
 
@@ -200,6 +203,7 @@ void NoFDBBackgroundIO::Cleanup() {
     handle.buffer_capacity_ = 0;
     handle.dma_buffer_index_ = NoFDBBackgroundIOHandle::kInvalidIndex;
     handle.buffer_class_ = NoFDBBackgroundIOBufferClass::kReadWindow;
+    ResetSubmissionState(&handle);
     handle.state_ = NoFDBBackgroundIOHandle::State::kFree;
   }
   handles_.clear();
@@ -329,11 +333,7 @@ Status NoFDBBackgroundIO::AllocateIO(
   free_handle_indices_.pop_back();
   NoFDBBackgroundIOHandle& slot = handles_[handle_index];
   slot.state_ = NoFDBBackgroundIOHandle::State::kAllocated;
-  slot.nof_handle_.impl = nullptr;
-  slot.active_buffer_ = nullptr;
-  slot.len_ = 0;
-  slot.op_code_ = NoFOpCode::Write;
-  slot.source_ = NoFIOEngineSource::Unknown;
+  ResetSubmissionState(&slot);
   slot.dma_buffer_index_ = dma_index;
   slot.buffer_class_ = buffer_class;
   if (dma_index != NoFDBBackgroundIOHandle::kInvalidIndex) {
@@ -406,6 +406,17 @@ Status NoFDBBackgroundIO::Submit(NoFDBBackgroundIOHandle* handle,
     return Status::InvalidArgument("NoFDB background NoF handle is active");
   }
 
+  if (op_code == NoFOpCode::Write &&
+      NoFDBConfig::background_chunked_write_enabled) {
+    return SubmitChunkedWrite(handle, offset, len, buffer, source);
+  }
+  return SubmitSingle(handle, op_code, offset, len, buffer, source);
+}
+
+Status NoFDBBackgroundIO::SubmitSingle(NoFDBBackgroundIOHandle* handle,
+                                       NoFOpCode op_code, uint64_t offset,
+                                       uint32_t len, void* buffer,
+                                       NoFIOEngineSource source) {
   Status budget_status = CheckSubmitBudget(op_code, source);
   if (!budget_status.ok()) {
     return budget_status;
@@ -427,8 +438,145 @@ Status NoFDBBackgroundIO::Submit(NoFDBBackgroundIOHandle* handle,
   handle->len_ = len;
   handle->op_code_ = op_code;
   handle->source_ = source;
+  handle->submit_mode_ = NoFDBBackgroundIOHandle::SubmitMode::kSingle;
   handle->state_ = NoFDBBackgroundIOHandle::State::kSubmitted;
   RecordSubmit(op_code, source, len);
+  return Status::OK();
+}
+
+Status NoFDBBackgroundIO::SubmitChunkedWrite(
+    NoFDBBackgroundIOHandle* handle, uint64_t offset, uint32_t len,
+    void* buffer, NoFIOEngineSource source) {
+  ResetSubmissionState(handle);
+  handle->active_buffer_ = buffer;
+  handle->len_ = len;
+  handle->op_code_ = NoFOpCode::Write;
+  handle->source_ = source;
+  handle->submit_mode_ = NoFDBBackgroundIOHandle::SubmitMode::kChunked;
+  handle->parent_offset_ = offset;
+  handle->parent_len_ = len;
+  handle->next_submit_offset_ = 0;
+  handle->completed_bytes_ = 0;
+  handle->in_flight_chunks_ = 0;
+  handle->chunk_size_ = NoFDBConfig::background_write_chunk_bytes;
+  handle->chunked_failed_ = false;
+  handle->parent_result_ = NoFOpAck::Succeeded;
+
+  const uint64_t chunk_count =
+      (static_cast<uint64_t>(len) + handle->chunk_size_ - 1) /
+      handle->chunk_size_;
+  const uint32_t pipeline_depth =
+      std::max<uint32_t>(
+          1, NoFDBConfig::background_write_chunk_pipeline_depth_per_handle);
+  const uint32_t slot_count =
+      static_cast<uint32_t>(std::min<uint64_t>(chunk_count, pipeline_depth));
+  handle->chunks_.clear();
+  handle->chunks_.resize(slot_count);
+  handle->state_ = NoFDBBackgroundIOHandle::State::kSubmitted;
+
+  Status s = ProgressChunkedIO(handle);
+  if (!s.ok() && !s.IsBusy()) {
+    handle->chunked_failed_ = true;
+    handle->parent_result_ = NoFOpAck::Failed;
+  }
+  return Status::OK();
+}
+
+Status NoFDBBackgroundIO::ProgressChunkedIO(
+    NoFDBBackgroundIOHandle* handle) {
+  if (handle == nullptr ||
+      handle->submit_mode_ != NoFDBBackgroundIOHandle::SubmitMode::kChunked) {
+    return Status::InvalidArgument("invalid NoFDB chunked background I/O");
+  }
+
+  for (auto& chunk : handle->chunks_) {
+    if (!chunk.in_flight) {
+      continue;
+    }
+    const NoFIOCompletionStatus completion_status =
+        nof_client_.check_local_completion(chunk.nof_handle);
+    if (completion_status == NoFIOCompletionStatus::InProgress) {
+      continue;
+    }
+    const NoFIOResult io_result =
+        NoFDBBackgroundIOResultFromStatus(completion_status);
+    nof_client_.reap_prepared_local_io(&chunk.nof_handle);
+    RecordComplete(handle->op_code_, handle->source_, chunk.len, io_result);
+    if (handle->in_flight_chunks_ > 0) {
+      --handle->in_flight_chunks_;
+    }
+    if (io_result == NoFOpAck::Succeeded) {
+      handle->completed_bytes_ += chunk.len;
+    } else {
+      handle->chunked_failed_ = true;
+      handle->parent_result_ = io_result;
+    }
+    chunk.offset = 0;
+    chunk.len = 0;
+    chunk.buffer_offset = 0;
+    chunk.in_flight = false;
+  }
+
+  if (handle->chunked_failed_) {
+    return Status::OK();
+  }
+  if (handle->completed_bytes_ >= handle->parent_len_) {
+    return Status::OK();
+  }
+  return SubmitMoreChunks(handle);
+}
+
+Status NoFDBBackgroundIO::SubmitMoreChunks(
+    NoFDBBackgroundIOHandle* handle) {
+  while (handle->in_flight_chunks_ < handle->chunks_.size() &&
+         handle->next_submit_offset_ < handle->parent_len_) {
+    auto slot_iter = std::find_if(handle->chunks_.begin(),
+                                  handle->chunks_.end(),
+                                  [](const auto& chunk) {
+                                    return !chunk.in_flight;
+                                  });
+    if (slot_iter == handle->chunks_.end()) {
+      return Status::OK();
+    }
+
+    Status budget_status =
+        CheckSubmitBudget(NoFOpCode::Write, handle->source_);
+    if (!budget_status.ok()) {
+      if (budget_status.IsBusy()) {
+        return Status::OK();
+      }
+      return budget_status;
+    }
+
+    NoFDBBackgroundIOHandle::ChunkState& chunk = *slot_iter;
+    const uint64_t remaining =
+        handle->parent_len_ - handle->next_submit_offset_;
+    const uint32_t chunk_len = static_cast<uint32_t>(
+        std::min<uint64_t>(handle->chunk_size_, remaining));
+    chunk.offset = handle->parent_offset_ + handle->next_submit_offset_;
+    chunk.len = chunk_len;
+    chunk.buffer_offset = handle->next_submit_offset_;
+    chunk.nof_handle.impl = nullptr;
+
+    char* base = static_cast<char*>(handle->active_buffer_);
+    int rc = nof_client_.submit_prepared_local_replicated_write(
+        &chunk.op, chunk.offset, chunk.len, base + chunk.buffer_offset,
+        &chunk.nof_handle, handle->source_);
+    if (rc != 0) {
+      chunk.offset = 0;
+      chunk.len = 0;
+      chunk.buffer_offset = 0;
+      chunk.in_flight = false;
+      handle->chunked_failed_ = true;
+      handle->parent_result_ = NoFOpAck::Failed;
+      return Status::OK();
+    }
+
+    chunk.in_flight = true;
+    ++handle->in_flight_chunks_;
+    handle->next_submit_offset_ += chunk_len;
+    RecordSubmit(NoFOpCode::Write, handle->source_, chunk_len);
+  }
   return Status::OK();
 }
 
@@ -471,7 +619,15 @@ uint32_t NoFDBBackgroundIO::Poll(uint32_t budget) {
     return 0;
   }
   AssertOwnerThread();
-  return nof_client_.poll_local_completions(budget);
+  const uint32_t completed = nof_client_.poll_local_completions(budget);
+  for (auto& handle : handles_) {
+    if (handle.state_ == NoFDBBackgroundIOHandle::State::kSubmitted &&
+        handle.submit_mode_ ==
+            NoFDBBackgroundIOHandle::SubmitMode::kChunked) {
+      ProgressChunkedIO(&handle).PermitUncheckedError();
+    }
+  }
+  return completed;
 }
 
 Status NoFDBBackgroundIO::CheckDone(
@@ -491,6 +647,31 @@ Status NoFDBBackgroundIO::CheckDone(
   if (handle->state_ != NoFDBBackgroundIOHandle::State::kSubmitted &&
       handle->state_ != NoFDBBackgroundIOHandle::State::kCompleted) {
     return Status::InvalidArgument("NoFDB background I/O is not submitted");
+  }
+
+  if (handle->submit_mode_ ==
+      NoFDBBackgroundIOHandle::SubmitMode::kChunked) {
+    Status s = ProgressChunkedIO(handle);
+    if (!s.ok() && !s.IsBusy()) {
+      handle->chunked_failed_ = true;
+      handle->parent_result_ = NoFOpAck::Failed;
+    }
+    if (handle->chunked_failed_ && handle->in_flight_chunks_ == 0) {
+      *completion_status =
+          handle->parent_result_ == NoFOpAck::Canceled
+              ? NoFIOCompletionStatus::Canceled
+              : NoFIOCompletionStatus::Failed;
+      handle->state_ = NoFDBBackgroundIOHandle::State::kCompleted;
+      return Status::OK();
+    }
+    if (handle->completed_bytes_ >= handle->parent_len_ &&
+        handle->in_flight_chunks_ == 0) {
+      *completion_status = NoFIOCompletionStatus::Succeeded;
+      handle->state_ = NoFDBBackgroundIOHandle::State::kCompleted;
+      return Status::OK();
+    }
+    *completion_status = NoFIOCompletionStatus::InProgress;
+    return Status::OK();
   }
 
   *completion_status =
@@ -517,12 +698,15 @@ Status NoFDBBackgroundIO::Reap(NoFDBBackgroundIOHandle* handle,
 
   const NoFIOResult io_result =
       NoFDBBackgroundIOResultFromStatus(completion_status);
-  nof_client_.reap_prepared_local_io(&handle->nof_handle_);
-  RecordComplete(handle->op_code_, handle->source_, handle->len_, io_result);
+  if (handle->submit_mode_ ==
+      NoFDBBackgroundIOHandle::SubmitMode::kSingle) {
+    nof_client_.reap_prepared_local_io(&handle->nof_handle_);
+    RecordComplete(handle->op_code_, handle->source_, handle->len_,
+                   io_result);
+  }
 
   handle->state_ = NoFDBBackgroundIOHandle::State::kAllocated;
-  handle->active_buffer_ = nullptr;
-  handle->len_ = 0;
+  ResetSubmissionState(handle);
   if (result != nullptr) {
     *result = io_result;
   }
@@ -546,18 +730,37 @@ Status NoFDBBackgroundIO::ReleaseIO(NoFDBBackgroundIOHandle* handle) {
   }
 
   ReleaseDmaBuffer(handle->buffer_class_, handle->dma_buffer_index_);
-  handle->nof_handle_.impl = nullptr;
+  ResetSubmissionState(handle);
   handle->buffer_ = nullptr;
-  handle->active_buffer_ = nullptr;
   handle->buffer_capacity_ = 0;
   handle->dma_buffer_index_ = NoFDBBackgroundIOHandle::kInvalidIndex;
   handle->buffer_class_ = NoFDBBackgroundIOBufferClass::kReadWindow;
-  handle->len_ = 0;
-  handle->source_ = NoFIOEngineSource::Unknown;
   handle->state_ = NoFDBBackgroundIOHandle::State::kFree;
   ++handle->generation_;
   free_handle_indices_.push_back(handle->slot_index_);
   return Status::OK();
+}
+
+void NoFDBBackgroundIO::ResetSubmissionState(
+    NoFDBBackgroundIOHandle* handle) {
+  if (handle == nullptr) {
+    return;
+  }
+  handle->nof_handle_.impl = nullptr;
+  handle->active_buffer_ = nullptr;
+  handle->len_ = 0;
+  handle->op_code_ = NoFOpCode::Write;
+  handle->source_ = NoFIOEngineSource::Unknown;
+  handle->submit_mode_ = NoFDBBackgroundIOHandle::SubmitMode::kSingle;
+  handle->parent_offset_ = 0;
+  handle->parent_len_ = 0;
+  handle->next_submit_offset_ = 0;
+  handle->completed_bytes_ = 0;
+  handle->in_flight_chunks_ = 0;
+  handle->chunk_size_ = 0;
+  handle->chunked_failed_ = false;
+  handle->parent_result_ = NoFOpAck::Succeeded;
+  handle->chunks_.clear();
 }
 
 void NoFDBBackgroundIO::RecordSubmit(NoFOpCode op_code,

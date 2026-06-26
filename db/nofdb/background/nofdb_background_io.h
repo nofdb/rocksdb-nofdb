@@ -68,6 +68,20 @@ class NoFDBBackgroundIOHandle {
     kCompleted,
   };
 
+  enum class SubmitMode : uint8_t {
+    kSingle = 0,
+    kChunked,
+  };
+
+  struct ChunkState {
+    NoFSubmitCheckOp op;
+    NoFIOHandle nof_handle;
+    uint64_t offset = 0;
+    uint32_t len = 0;
+    uint64_t buffer_offset = 0;
+    bool in_flight = false;
+  };
+
   static constexpr uint32_t kInvalidIndex =
       std::numeric_limits<uint32_t>::max();
 
@@ -84,6 +98,16 @@ class NoFDBBackgroundIOHandle {
   uint32_t len_ = 0;
   NoFOpCode op_code_ = NoFOpCode::Write;
   NoFIOEngineSource source_ = NoFIOEngineSource::Unknown;
+  SubmitMode submit_mode_ = SubmitMode::kSingle;
+  uint64_t parent_offset_ = 0;
+  uint64_t parent_len_ = 0;
+  uint64_t next_submit_offset_ = 0;
+  uint64_t completed_bytes_ = 0;
+  uint32_t in_flight_chunks_ = 0;
+  uint32_t chunk_size_ = 0;
+  bool chunked_failed_ = false;
+  NoFIOResult parent_result_ = NoFOpAck::Succeeded;
+  std::vector<ChunkState> chunks_;
   State state_ = State::kFree;
 };
 
@@ -144,6 +168,15 @@ class NoFDBBackgroundIO {
   Status Submit(NoFDBBackgroundIOHandle* handle, NoFOpCode op_code,
                 uint64_t offset, uint32_t len, void* buffer,
                 NoFIOEngineSource source);
+  Status SubmitSingle(NoFDBBackgroundIOHandle* handle, NoFOpCode op_code,
+                      uint64_t offset, uint32_t len, void* buffer,
+                      NoFIOEngineSource source);
+  Status SubmitChunkedWrite(NoFDBBackgroundIOHandle* handle, uint64_t offset,
+                            uint32_t len, void* buffer,
+                            NoFIOEngineSource source);
+  Status ProgressChunkedIO(NoFDBBackgroundIOHandle* handle);
+  Status SubmitMoreChunks(NoFDBBackgroundIOHandle* handle);
+  void ResetSubmissionState(NoFDBBackgroundIOHandle* handle);
   Status CheckSubmitBudget(NoFOpCode op_code, NoFIOEngineSource source);
   void RecordSubmit(NoFOpCode op_code, NoFIOEngineSource source, uint32_t len);
   void RecordComplete(NoFOpCode op_code, NoFIOEngineSource source,

@@ -167,6 +167,9 @@ Status NoFDBImpl::AppendOwnerRuntimeWriteTicket(
       QueuedForegroundPendingBatchFull(state)) {
     return Status::Busy("NoFDB owner runtime WAL pipeline is full");
   }
+  const bool trace_enabled = ticket->write_trace_snapshot_.enabled;
+  const uint64_t processing_ns =
+      trace_enabled ? NoFDBForegroundReadTraceNowNs() : 0;
 
   QueuedForegroundPendingBatch& pending = state->pending_write;
   if (pending.estimated_bytes == 0) {
@@ -195,6 +198,12 @@ Status NoFDBImpl::AppendOwnerRuntimeWriteTicket(
           expected, NoFDBQueuedForegroundTicket::kProcessing,
           std::memory_order_acq_rel, std::memory_order_acquire)) {
     return Status::InvalidArgument("NoFDB owner runtime ticket is not queued");
+  }
+  if (trace_enabled) {
+    ticket->monitor_processing_ns_ = processing_ns;
+    ticket->write_trace_snapshot_.queue_wait_us =
+        NoFDBForegroundReadTraceDeltaUs(ticket->monitor_queued_ns_,
+                                        processing_ns);
   }
   pending.estimated_bytes += record_bytes;
 
@@ -235,6 +244,9 @@ Status NoFDBImpl::SubmitOwnerRuntimePut(const WriteOptions& options,
     return Status::InvalidArgument("NoFDB owner runtime state is null");
   }
   ticket->ResetForPut(route.owner_id, key, value);
+  if (ticket->write_trace_snapshot_.enabled) {
+    ticket->monitor_queued_ns_ = NoFDBForegroundReadTraceNowNs();
+  }
   status = AppendOwnerRuntimeWriteTicket(state, ticket);
   if (status.IsBusy()) {
     PollOwnerRuntime(route.owner_id, 0);
@@ -271,6 +283,9 @@ Status NoFDBImpl::SubmitOwnerRuntimeDelete(
     return Status::InvalidArgument("NoFDB owner runtime state is null");
   }
   ticket->ResetForDelete(route.owner_id, key);
+  if (ticket->write_trace_snapshot_.enabled) {
+    ticket->monitor_queued_ns_ = NoFDBForegroundReadTraceNowNs();
+  }
   status = AppendOwnerRuntimeWriteTicket(state, ticket);
   if (status.IsBusy()) {
     PollOwnerRuntime(route.owner_id, 0);
@@ -663,6 +678,11 @@ void NoFDBImpl::CompleteQueuedTicket(NoFDBQueuedForegroundTicket* ticket,
     RecordForegroundReadLatency(
         NoFDBForegroundReadLatencyStage::kQueuedInternalTotal,
         ticket->monitor_queued_ns_, complete_ns);
+  } else if (ticket->write_trace_snapshot_.enabled) {
+    const uint64_t complete_ns = NoFDBForegroundReadTraceNowNs();
+    ticket->write_trace_snapshot_.queued_complete_delay_us =
+        NoFDBForegroundReadTraceDeltaUs(
+            ticket->monitor_foreground_completed_ns_, complete_ns);
   }
   ticket->status_ = status;
   ticket->state_.store(NoFDBQueuedForegroundTicket::kCompleted,
@@ -1078,6 +1098,17 @@ bool NoFDBImpl::CompleteQueuedForegroundBatches(
         batch.tickets[ticket_index]->nof_replica_latency_ =
             nof_replica_latency;
       }
+      if (batch.tickets[ticket_index]->write_trace_snapshot_.enabled) {
+        const uint64_t complete_ns = NoFDBForegroundReadTraceNowNs();
+        batch.tickets[ticket_index]->monitor_foreground_completed_ns_ =
+            complete_ns;
+        batch.tickets[ticket_index]->write_trace_snapshot_.wal_wait_us =
+            NoFDBForegroundReadTraceDeltaUs(batch.wal_submit_end_ns,
+                                            complete_ns);
+        batch.tickets[ticket_index]->write_trace_snapshot_.foreground_total_us =
+            NoFDBForegroundReadTraceDeltaUs(
+                batch.tickets[ticket_index]->monitor_queued_ns_, complete_ns);
+      }
       CompleteQueuedTicket(batch.tickets[ticket_index], final_status);
       batch.ticket_completed[ticket_index] = true;
       ++batch.completed_count;
@@ -1224,9 +1255,34 @@ Status NoFDBImpl::SubmitQueuedForegroundBatch(
   }
 
   QueuedForegroundPendingBatch& pending = state->pending_write;
+  bool trace_enabled = false;
+  for (NoFDBQueuedForegroundTicket* ticket : pending.tickets) {
+    if (ticket != nullptr && ticket->write_trace_snapshot_.enabled) {
+      trace_enabled = true;
+      break;
+    }
+  }
+  const uint64_t batch_submit_begin_ns =
+      trace_enabled ? NoFDBForegroundReadTraceNowNs() : 0;
+  uint64_t wal_size_begin_ns = 0;
+  uint64_t wal_size_end_ns = 0;
+  uint64_t prepare_begin_ns = 0;
+  uint64_t prepare_end_ns = 0;
+  uint64_t sequence_begin_ns = 0;
+  uint64_t sequence_end_ns = 0;
+  uint64_t wal_submit_begin_ns = 0;
+  uint64_t wal_submit_end_ns = 0;
+  uint64_t memtable_apply_begin_ns = 0;
+  uint64_t memtable_apply_end_ns = 0;
   uint64_t aligned_wal_size = 0;
+  if (trace_enabled) {
+    wal_size_begin_ns = NoFDBForegroundReadTraceNowNs();
+  }
   Status status =
       ComputeQueuedForegroundPendingWALSize(state, &aligned_wal_size);
+  if (trace_enabled) {
+    wal_size_end_ns = NoFDBForegroundReadTraceNowNs();
+  }
   if (!status.ok()) {
     return status;
   }
@@ -1239,8 +1295,14 @@ Status NoFDBImpl::SubmitQueuedForegroundBatch(
   }
 
   ForegroundWriteContext fg_ctx;
+  if (trace_enabled) {
+    prepare_begin_ns = NoFDBForegroundReadTraceNowNs();
+  }
   status = PrepareForegroundWriteTarget(aligned_wal_size, owner_thread_id,
                                         owner_id, &fg_ctx);
+  if (trace_enabled) {
+    prepare_end_ns = NoFDBForegroundReadTraceNowNs();
+  }
   if (!status.ok()) {
     return status;
   }
@@ -1261,6 +1323,9 @@ Status NoFDBImpl::SubmitQueuedForegroundBatch(
   if (pending.sequence_assigned_count > pending.records.size()) {
     return Status::Corruption("NoFDB queued sequence prefix exceeds batch");
   }
+  if (trace_enabled) {
+    sequence_begin_ns = NoFDBForegroundReadTraceNowNs();
+  }
   if (pending.sequence_assigned_count < pending.records.size()) {
     const size_t assign_start = pending.sequence_assigned_count;
     const size_t assign_count = pending.records.size() - assign_start;
@@ -1272,6 +1337,9 @@ Status NoFDBImpl::SubmitQueuedForegroundBatch(
     }
     pending.sequence_assigned_count = pending.records.size();
   }
+  if (trace_enabled) {
+    sequence_end_ns = NoFDBForegroundReadTraceNowNs();
+  }
   for (size_t i = 0; i < pending.records.size(); ++i) {
     if (pending.records[i].sequence == 0) {
       return Status::Corruption("NoFDB queued batch has unassigned sequence");
@@ -1281,15 +1349,55 @@ Status NoFDBImpl::SubmitQueuedForegroundBatch(
   RecordQueuedWALBatchDiagnostics(
       static_cast<uint32_t>(pending.records.size()), aligned_wal_size);
 
+  if (trace_enabled) {
+    wal_submit_begin_ns = NoFDBForegroundReadTraceNowNs();
+  }
   status = outstanding.wal->SubmitForegroundOpBatch(
       pending.records.data(), static_cast<uint32_t>(pending.records.size()),
       owner_thread_id, &outstanding.wal_ticket);
+  if (trace_enabled) {
+    wal_submit_end_ns = NoFDBForegroundReadTraceNowNs();
+  }
   if (!status.ok()) {
     return status;
   }
 
+  if (trace_enabled) {
+    memtable_apply_begin_ns = NoFDBForegroundReadTraceNowNs();
+  }
   outstanding.mem_status = fg_ctx.memtable->ApplyBatch(
       WriteOptions(), pending.records.data(), pending.records.size());
+  if (trace_enabled) {
+    memtable_apply_end_ns = NoFDBForegroundReadTraceNowNs();
+  }
+  outstanding.submit_begin_ns = batch_submit_begin_ns;
+  outstanding.wal_submit_end_ns = wal_submit_end_ns;
+  if (trace_enabled) {
+    const uint32_t batch_records =
+        static_cast<uint32_t>(pending.records.size());
+    for (NoFDBQueuedForegroundTicket* ticket : pending.tickets) {
+      if (ticket == nullptr || !ticket->write_trace_snapshot_.enabled) {
+        continue;
+      }
+      NoFDBForegroundWriteTrace& trace = ticket->write_trace_snapshot_;
+      trace.batch_records = batch_records;
+      trace.aligned_wal_bytes = aligned_wal_size;
+      trace.batch_wait_us = NoFDBForegroundReadTraceDeltaUs(
+          ticket->monitor_processing_ns_, batch_submit_begin_ns);
+      trace.wal_size_us =
+          NoFDBForegroundReadTraceDeltaUs(wal_size_begin_ns, wal_size_end_ns);
+      trace.prepare_target_us =
+          NoFDBForegroundReadTraceDeltaUs(prepare_begin_ns, prepare_end_ns);
+      trace.sequence_assign_us =
+          NoFDBForegroundReadTraceDeltaUs(sequence_begin_ns, sequence_end_ns);
+      trace.wal_submit_us =
+          NoFDBForegroundReadTraceDeltaUs(wal_submit_begin_ns,
+                                          wal_submit_end_ns);
+      trace.memtable_apply_us =
+          NoFDBForegroundReadTraceDeltaUs(memtable_apply_begin_ns,
+                                          memtable_apply_end_ns);
+    }
+  }
   fg_ctx.epoch_guard.Reset();
   state->outstanding.push_back(std::move(outstanding));
   pending.Reset();

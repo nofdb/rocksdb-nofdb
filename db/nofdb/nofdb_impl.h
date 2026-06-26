@@ -77,6 +77,24 @@ struct NoFDBWriteByteStats {
   }
 };
 
+struct NoFDBForegroundWriteTrace {
+  bool enabled = false;
+  uint32_t batch_records = 0;
+  uint64_t aligned_wal_bytes = 0;
+  uint64_t queue_wait_us = 0;
+  uint64_t batch_wait_us = 0;
+  uint64_t wal_size_us = 0;
+  uint64_t prepare_target_us = 0;
+  uint64_t sequence_assign_us = 0;
+  uint64_t wal_submit_us = 0;
+  uint64_t memtable_apply_us = 0;
+  uint64_t wal_wait_us = 0;
+  uint64_t foreground_total_us = 0;
+  uint64_t queued_complete_delay_us = 0;
+
+  void Reset() { *this = NoFDBForegroundWriteTrace(); }
+};
+
 class NoFDBQueuedForegroundTicket {
 public:
   bool Valid() const {
@@ -95,8 +113,17 @@ public:
       read_trace_snapshot_.Reset();
     }
   }
+  void EnableWriteTrace(bool enabled) {
+    write_trace_requested_ = enabled;
+    if (!enabled) {
+      write_trace_snapshot_.Reset();
+    }
+  }
   const NoFDBForegroundReadTrace& read_trace() const {
     return read_trace_snapshot_;
+  }
+  const NoFDBForegroundWriteTrace& write_trace() const {
+    return write_trace_snapshot_;
   }
 
 private:
@@ -123,6 +150,8 @@ private:
     read_value_ = nullptr;
     read_trace_requested_ = false;
     read_trace_snapshot_.Reset();
+    write_trace_snapshot_.Reset();
+    write_trace_snapshot_.enabled = write_trace_requested_;
     sequence_ = 0;
     status_ = Status::OK();
     nof_replica_latency_.Reset();
@@ -137,6 +166,8 @@ private:
     read_value_ = nullptr;
     read_trace_requested_ = false;
     read_trace_snapshot_.Reset();
+    write_trace_snapshot_.Reset();
+    write_trace_snapshot_.enabled = write_trace_requested_;
     sequence_ = 0;
     status_ = Status::OK();
     nof_replica_latency_.Reset();
@@ -153,6 +184,7 @@ private:
     read_value_ = value;
     read_trace_snapshot_.Reset();
     read_ticket_.SetTraceEnabled(read_trace_requested_);
+    write_trace_snapshot_.Reset();
     sequence_ = 0;
     status_ = Status::OK();
     nof_replica_latency_.Reset();
@@ -175,6 +207,8 @@ private:
     read_trace_requested_ = false;
     read_trace_snapshot_.Reset();
     read_ticket_.SetTraceEnabled(false);
+    write_trace_requested_ = false;
+    write_trace_snapshot_.Reset();
     state_.store(kEmpty, std::memory_order_release);
   }
 
@@ -188,6 +222,8 @@ private:
   NoFDBForegroundReadTicket read_ticket_;
   bool read_trace_requested_ = false;
   NoFDBForegroundReadTrace read_trace_snapshot_;
+  bool write_trace_requested_ = false;
+  NoFDBForegroundWriteTrace write_trace_snapshot_;
   uint64_t sequence_ = 0;
   Status status_;
   uint64_t monitor_queued_ns_ = 0;
@@ -523,6 +559,8 @@ public:
     Status mem_status;
     Status wal_status;
     bool wal_ready = false;
+    uint64_t submit_begin_ns = 0;
+    uint64_t wal_submit_end_ns = 0;
   };
 
   struct QueuedForegroundPendingBatch {

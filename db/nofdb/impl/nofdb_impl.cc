@@ -641,19 +641,35 @@ Status NoFDBImpl::Open(
 
   impl->SetWhoami(db_options.whoami);
   // initiated nof connection
+  std::cerr << "NoFDBImpl::Open InitNoFInitiator begin: whoami="
+            << static_cast<unsigned int>(db_options.whoami) << std::endl;
   status = impl->InitNoFInitiator("NoFDB");
-  NOFDB_LOG_INFO("nof_initiator_ success\n");
-
-  // Divide device and recover/create components
-  status = impl->InitDB(db_options, memtable_target_size_bytes);
   if (!status.ok()) {
+    std::cerr << "NoFDBImpl::Open InitNoFInitiator failed: "
+              << status.ToString() << std::endl;
+    delete impl;
     return status;
   }
+  std::cerr << "NoFDBImpl::Open InitNoFInitiator done" << std::endl;
+
+  // Divide device and recover/create components
+  std::cerr << "NoFDBImpl::Open InitDB begin" << std::endl;
+  status = impl->InitDB(db_options, memtable_target_size_bytes);
+  if (!status.ok()) {
+    std::cerr << "NoFDBImpl::Open InitDB failed: " << status.ToString()
+              << std::endl;
+    delete impl;
+    return status;
+  }
+  std::cerr << "NoFDBImpl::Open InitDB done" << std::endl;
 
   // Lock to ensure we are master of NoFDB, not bg threads
+  std::cerr << "NoFDBImpl::Open Recover begin" << std::endl;
   impl->mutex_.Lock();
   status = impl->Recover();
   impl->mutex_.Unlock();
+  std::cerr << "NoFDBImpl::Open Recover done: " << status.ToString()
+            << std::endl;
 
   // Return DB or null based on state
   if (status.ok()) {

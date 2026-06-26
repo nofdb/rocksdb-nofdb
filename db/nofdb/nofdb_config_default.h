@@ -161,8 +161,8 @@ constexpr static bool background_polling_require_worker_affinity = true;
 constexpr static uint64_t memtable_target_size_bytes = 64 * 1024 * 1024U;
 constexpr static uint64_t batch_processing_multiplier = 1;
 constexpr static uint64_t cache_weight = 1024;
-constexpr static bool enable_read_kv_cache = false;
-constexpr static uint64_t read_kv_cache_capacity_entries_per_owner = 100;
+constexpr static bool enable_read_kv_cache = true;
+constexpr static uint64_t read_kv_cache_capacity_entries_per_owner = 1000;
 // Compile-time read-path aggregate latency monitor. Keep this disabled for
 // formal performance runs because it adds one steady-clock read at every
 // instrumented stage.
@@ -271,6 +271,16 @@ constexpr static uint32_t background_flush_io_qd = 16;
 constexpr static uint32_t background_compaction_read_io_qd = 16;
 constexpr static uint32_t background_compaction_write_io_qd = 16;
 constexpr static uint32_t background_metadata_io_qd = 2;
+#ifndef NOFDB_BACKGROUND_CHUNKED_WRITE
+#define NOFDB_BACKGROUND_CHUNKED_WRITE 1
+#endif
+#if NOFDB_BACKGROUND_CHUNKED_WRITE
+constexpr static bool background_chunked_write_enabled = true;
+#else
+constexpr static bool background_chunked_write_enabled = false;
+#endif
+constexpr static uint32_t background_write_chunk_bytes = 128 * 1024;
+constexpr static uint32_t background_write_chunk_pipeline_depth_per_handle = 16;
 constexpr static uint32_t background_compaction_task_concurrency_per_worker = 3;
 constexpr static uint32_t background_compaction_read_dma_buffers_per_task = 2;
 constexpr static uint32_t background_compaction_write_dma_buffers_per_task = 1;
@@ -377,6 +387,9 @@ static_assert(background_output_sstable_dma_buffer_size > 0);
 static_assert(background_read_window_dma_buffer_size >= wal_block_size);
 static_assert(background_read_window_dma_buffer_size >=
               background_compaction_stream_window_bytes);
+static_assert(background_write_chunk_bytes > 0);
+static_assert(background_write_chunk_pipeline_depth_per_handle > 0);
+static_assert(background_write_chunk_bytes % wal_block_size == 0);
 static_assert(background_read_window_dma_buffer_size >=
               background_metadata_dma_buffer_size);
 static_assert(background_output_sstable_dma_buffer_size >=
