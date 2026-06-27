@@ -163,6 +163,8 @@ constexpr static uint64_t batch_processing_multiplier = 1;
 constexpr static uint64_t cache_weight = 1024;
 constexpr static bool enable_read_kv_cache = true;
 constexpr static uint64_t read_kv_cache_capacity_entries_per_owner = 1000;
+constexpr static uint64_t read_kv_cache_read_partition_ratio = 8;
+constexpr static uint64_t read_kv_cache_recent_write_partition_ratio = 2;
 // Compile-time read-path aggregate latency monitor. Keep this disabled for
 // formal performance runs because it adds one steady-clock read at every
 // instrumented stage.
@@ -424,6 +426,9 @@ static_assert(background_compaction_stream_buffers_per_input <=
 static_assert(background_compaction_stream_spill_bytes > 0);
 static_assert(max_sstable_encoding > 0);
 static_assert(read_kv_cache_capacity_entries_per_owner > 0);
+static_assert(read_kv_cache_read_partition_ratio +
+                  read_kv_cache_recent_write_partition_ratio >
+              0);
 #ifndef TROPICAL_DEBUG
 static_assert(default_log_level > NoFDBLogLevel::NOFDB_DEBUG_LEVEL,
               "Debug level can not be set to debug when debug is disabled");

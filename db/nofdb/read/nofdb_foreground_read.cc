@@ -879,9 +879,23 @@ NoFDBForegroundReadStats NoFDBImpl::GetForegroundReadStats() const {
     stats.read_kv_cache_put_update_hit += cache_stats.put_update_hit;
     stats.read_kv_cache_put_update_miss_noop +=
         cache_stats.put_update_miss_noop;
+    stats.read_kv_cache_recent_write_insert +=
+        cache_stats.recent_write_insert;
+    stats.read_kv_cache_recent_write_hit += cache_stats.recent_write_hit;
+    stats.read_kv_cache_recent_write_promote +=
+        cache_stats.recent_write_promote;
+    stats.read_kv_cache_put_stale_ignored += cache_stats.put_stale_ignored;
     stats.read_kv_cache_invalidate += cache_stats.invalidate;
     stats.read_kv_cache_evict += cache_stats.evict;
+    stats.read_kv_cache_read_partition_evict +=
+        cache_stats.read_partition_evict;
+    stats.read_kv_cache_recent_write_partition_evict +=
+        cache_stats.recent_write_partition_evict;
     stats.read_kv_cache_entries += cache_stats.entries;
+    stats.read_kv_cache_read_partition_entries +=
+        cache_stats.read_partition_entries;
+    stats.read_kv_cache_recent_write_partition_entries +=
+        cache_stats.recent_write_partition_entries;
   }
   for (size_t i = 0; i < kNoFDBForegroundReadLatencyStageCount; ++i) {
     stats.latency[i].count =

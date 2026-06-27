@@ -105,9 +105,17 @@ struct NoFDBForegroundReadStats {
   uint64_t read_kv_cache_read_insert = 0;
   uint64_t read_kv_cache_put_update_hit = 0;
   uint64_t read_kv_cache_put_update_miss_noop = 0;
+  uint64_t read_kv_cache_recent_write_insert = 0;
+  uint64_t read_kv_cache_recent_write_hit = 0;
+  uint64_t read_kv_cache_recent_write_promote = 0;
+  uint64_t read_kv_cache_put_stale_ignored = 0;
   uint64_t read_kv_cache_invalidate = 0;
   uint64_t read_kv_cache_evict = 0;
+  uint64_t read_kv_cache_read_partition_evict = 0;
+  uint64_t read_kv_cache_recent_write_partition_evict = 0;
   uint64_t read_kv_cache_entries = 0;
+  uint64_t read_kv_cache_read_partition_entries = 0;
+  uint64_t read_kv_cache_recent_write_partition_entries = 0;
   std::array<NoFDBLatencyAggregate,
              kNoFDBForegroundReadLatencyStageCount>
       latency;

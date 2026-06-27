@@ -703,7 +703,7 @@ void NoFDBImpl::MaintainReadKVCacheForCompletedWrite(
     return;
   }
   if (ticket->op_ == NoFDBQueuedForegroundTicket::kPut) {
-    owner->read_kv_cache->UpdateIfPresentFromPut(
+    owner->read_kv_cache->InsertOrUpdateFromPut(
         ticket->key_, ticket->value_, ticket->sequence_);
   } else {
     owner->read_kv_cache->Erase(ticket->key_);
