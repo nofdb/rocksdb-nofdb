@@ -491,7 +491,6 @@ Status NoFDBLNCompactionTask::PrepareEditAndInputs() {
   current_user_key_.clear();
   has_current_user_key_ = false;
   last_sequence_for_key_ = kMaxSequenceNumber;
-  request_reclaim_after_commit_ = true;
   return PrepareStreamingInputs();
 }
 
@@ -511,7 +510,6 @@ Status NoFDBLNCompactionTask::PrepareTrivialMove() {
 
   trivial_move_ = true;
   pending_level_transfer_ = true;
-  request_reclaim_after_commit_ = false;
   return Status::OK();
 }
 
@@ -848,7 +846,6 @@ void NoFDBLNCompactionTask::ResetWorkingState(NoFDBBackgroundIO* io) {
   next_input_to_start_ = 0;
   trivial_move_ = false;
   pending_level_transfer_ = false;
-  request_reclaim_after_commit_ = false;
   min_sequence_ = 0;
   current_user_key_.clear();
   has_current_user_key_ = false;

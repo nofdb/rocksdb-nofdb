@@ -5,8 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <utility>
+
+#include <butil/containers/flat_map.h>
 
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
@@ -35,9 +36,8 @@ struct ReadKVCacheStats {
 
 class ReadKVCache {
  public:
-  explicit ReadKVCache(size_t capacity_entries,
-                       uint64_t read_partition_ratio = 8,
-                       uint64_t recent_write_partition_ratio = 2);
+  ReadKVCache(size_t read_capacity_entries,
+              size_t recent_write_capacity_entries);
   ~ReadKVCache();
 
   ReadKVCache(const ReadKVCache&) = delete;
@@ -90,10 +90,6 @@ class ReadKVCache {
     Node* next = nullptr;
   };
 
-  static size_t ComputeReadPartitionCapacity(
-      size_t capacity_entries, uint64_t read_partition_ratio,
-      uint64_t recent_write_partition_ratio);
-
   Node* Head(Partition partition);
   Node* Tail(Partition partition);
   const Node* Head(Partition partition) const;
@@ -111,7 +107,7 @@ class ReadKVCache {
   const size_t capacity_entries_;
   const size_t read_capacity_entries_;
   const size_t recent_write_capacity_entries_;
-  std::unordered_map<std::string, Node*> table_;
+  butil::FlatMap<std::string, Node*> table_;
   Node read_head_;
   Node read_tail_;
   Node recent_write_head_;

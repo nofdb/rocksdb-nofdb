@@ -389,9 +389,6 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
   PublishOwnerForegroundWAL(owner, replacement_wal);
   owner->next_wal_epoch_id++;
   _lock_imm_and_version_ref->unlock();
-  if (background_service_ != nullptr) {
-    background_service_->RequestL0Compaction();
-  }
   return Status::OK();
 }
 

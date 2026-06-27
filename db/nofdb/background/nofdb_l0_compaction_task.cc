@@ -418,11 +418,10 @@ bool NoFDBL0CompactionTask::Advance(NoFDBBackgroundIO* io) {
         Fail(s, io);
         return true;
       }
-      if (request_reclaim_after_commit_) {
-        service_->RequestL0Compaction();
-      } else {
-        service_->ClearL0CompactionRequest();
-      }
+      // Reclaim is discovered by NoFDBL0ReclaimTask. Keep L0 compaction
+      // admission threshold/request driven instead of self-rearming after every
+      // completed compaction.
+      service_->ClearL0CompactionRequest();
       Finish(Status::OK(), io);
       return true;
     }
@@ -483,7 +482,6 @@ Status NoFDBL0CompactionTask::PrepareEditAndInputs() {
   current_user_key_.clear();
   has_current_user_key_ = false;
   last_sequence_for_key_ = kMaxSequenceNumber;
-  request_reclaim_after_commit_ = true;
   return PrepareStreamingInputs();
 }
 
@@ -503,7 +501,6 @@ Status NoFDBL0CompactionTask::PrepareTrivialMove() {
 
   trivial_move_ = true;
   pending_level_transfer_ = true;
-  request_reclaim_after_commit_ = false;
   return Status::OK();
 }
 
@@ -865,7 +862,6 @@ void NoFDBL0CompactionTask::ResetWorkingState(NoFDBBackgroundIO* io) {
   next_input_to_start_ = 0;
   trivial_move_ = false;
   pending_level_transfer_ = false;
-  request_reclaim_after_commit_ = false;
   min_sequence_ = 0;
   current_user_key_.clear();
   has_current_user_key_ = false;

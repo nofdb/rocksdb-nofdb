@@ -4,46 +4,11 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-size_t ReadKVCache::ComputeReadPartitionCapacity(
-    size_t capacity_entries, uint64_t read_partition_ratio,
-    uint64_t recent_write_partition_ratio) {
-  if (capacity_entries == 0) {
-    return 0;
-  }
-  const uint64_t ratio_sum =
-      read_partition_ratio + recent_write_partition_ratio;
-  if (ratio_sum == 0 || read_partition_ratio == 0) {
-    return recent_write_partition_ratio == 0 ? capacity_entries : 0;
-  }
-  if (recent_write_partition_ratio == 0) {
-    return capacity_entries;
-  }
-
-  size_t read_capacity = static_cast<size_t>(
-      (static_cast<uint64_t>(capacity_entries) * read_partition_ratio) /
-      ratio_sum);
-  size_t recent_write_capacity = capacity_entries - read_capacity;
-
-  if (read_capacity == 0) {
-    read_capacity = 1;
-    recent_write_capacity = capacity_entries - read_capacity;
-  }
-  if (capacity_entries > 1 && recent_write_capacity == 0) {
-    recent_write_capacity = 1;
-    read_capacity = capacity_entries - recent_write_capacity;
-  }
-  return read_capacity;
-}
-
-ReadKVCache::ReadKVCache(size_t capacity_entries,
-                         uint64_t read_partition_ratio,
-                         uint64_t recent_write_partition_ratio)
-    : capacity_entries_(capacity_entries),
-      read_capacity_entries_(ComputeReadPartitionCapacity(
-          capacity_entries, read_partition_ratio,
-          recent_write_partition_ratio)),
-      recent_write_capacity_entries_(capacity_entries -
-                                     read_capacity_entries_),
+ReadKVCache::ReadKVCache(size_t read_capacity_entries,
+                         size_t recent_write_capacity_entries)
+    : capacity_entries_(read_capacity_entries + recent_write_capacity_entries),
+      read_capacity_entries_(read_capacity_entries),
+      recent_write_capacity_entries_(recent_write_capacity_entries),
       read_head_(std::string(), std::string(), 0, Partition::kRead),
       read_tail_(std::string(), std::string(), 0, Partition::kRead),
       recent_write_head_(std::string(), std::string(), 0,
@@ -55,7 +20,7 @@ ReadKVCache::ReadKVCache(size_t capacity_entries,
   recent_write_head_.next = &recent_write_tail_;
   recent_write_tail_.prev = &recent_write_head_;
   if (capacity_entries_ > 0) {
-    table_.reserve(capacity_entries_);
+    table_.init(capacity_entries_ + capacity_entries_ / 4 + 1);
   }
 }
 
@@ -71,13 +36,13 @@ bool ReadKVCache::Get(const std::string& key, std::string* value) {
     miss_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  auto it = table_.find(key);
-  if (it == table_.end()) {
+  Node** slot = table_.seek(key);
+  if (slot == nullptr || *slot == nullptr) {
     miss_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
 
-  Node* node = it->second;
+  Node* node = *slot;
   *value = node->value;
   if (node->partition == Partition::kRecentWrite) {
     recent_write_hit_.fetch_add(1, std::memory_order_relaxed);
@@ -100,9 +65,9 @@ void ReadKVCache::InsertFromRead(const std::string& key, const Slice& value,
   if (capacity_entries_ == 0 || read_capacity_entries_ == 0) {
     return;
   }
-  auto it = table_.find(key);
-  if (it != table_.end()) {
-    Node* node = it->second;
+  Node** slot = table_.seek(key);
+  if (slot != nullptr && *slot != nullptr) {
+    Node* node = *slot;
     if (sequence >= node->sequence) {
       node->value.assign(value.data(), value.size());
       node->sequence = sequence;
@@ -132,12 +97,12 @@ bool ReadKVCache::UpdateIfPresentFromPut(const std::string& key,
     put_update_miss_noop_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  auto it = table_.find(key);
-  if (it == table_.end()) {
+  Node** slot = table_.seek(key);
+  if (slot == nullptr || *slot == nullptr) {
     put_update_miss_noop_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  Node* node = it->second;
+  Node* node = *slot;
   if (sequence >= node->sequence) {
     node->value.assign(value.data(), value.size());
     node->sequence = sequence;
@@ -162,9 +127,9 @@ bool ReadKVCache::InsertOrUpdateFromPut(const std::string& key,
     return false;
   }
 
-  auto it = table_.find(key);
-  if (it != table_.end()) {
-    Node* node = it->second;
+  Node** slot = table_.seek(key);
+  if (slot != nullptr && *slot != nullptr) {
+    Node* node = *slot;
     if (sequence >= node->sequence) {
       node->value.assign(value.data(), value.size());
       node->sequence = sequence;
@@ -204,11 +169,11 @@ bool ReadKVCache::Erase(const std::string& key) {
   if (capacity_entries_ == 0) {
     return false;
   }
-  auto it = table_.find(key);
-  if (it == table_.end()) {
+  Node** slot = table_.seek(key);
+  if (slot == nullptr || *slot == nullptr) {
     return false;
   }
-  DeleteNode(it->second);
+  DeleteNode(*slot);
   invalidate_.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
@@ -226,7 +191,9 @@ void ReadKVCache::Clear() {
     delete node;
     node = next;
   }
-  table_.clear();
+  if (table_.initialized()) {
+    table_.clear();
+  }
   read_head_.next = &read_tail_;
   read_tail_.prev = &read_head_;
   recent_write_head_.next = &recent_write_tail_;

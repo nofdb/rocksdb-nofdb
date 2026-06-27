@@ -138,7 +138,6 @@ class NoFDBLNCompactionTask {
   size_t next_input_to_start_ = 0;
   bool trivial_move_ = false;
   bool pending_level_transfer_ = false;
-  bool request_reclaim_after_commit_ = false;
   SequenceNumber min_sequence_ = 0;
   std::string current_user_key_;
   bool has_current_user_key_ = false;

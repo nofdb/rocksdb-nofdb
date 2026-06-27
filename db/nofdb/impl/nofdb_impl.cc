@@ -426,9 +426,8 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
                                           std::memory_order_release);
       if (NoFDBConfig::enable_read_kv_cache) {
         owner->read_kv_cache.reset(new ReadKVCache(
-            NoFDBConfig::read_kv_cache_capacity_entries_per_owner,
-            NoFDBConfig::read_kv_cache_read_partition_ratio,
-            NoFDBConfig::read_kv_cache_recent_write_partition_ratio));
+            NoFDBConfig::read_kv_cache_read_capacity_entries_per_owner,
+            NoFDBConfig::read_kv_cache_recent_write_capacity_entries_per_owner));
       }
       foreground_owners_.push_back(std::move(owner));
     }

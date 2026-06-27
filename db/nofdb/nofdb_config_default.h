@@ -162,9 +162,12 @@ constexpr static uint64_t memtable_target_size_bytes = 64 * 1024 * 1024U;
 constexpr static uint64_t batch_processing_multiplier = 1;
 constexpr static uint64_t cache_weight = 1024;
 constexpr static bool enable_read_kv_cache = true;
-constexpr static uint64_t read_kv_cache_capacity_entries_per_owner = 1000;
-constexpr static uint64_t read_kv_cache_read_partition_ratio = 8;
-constexpr static uint64_t read_kv_cache_recent_write_partition_ratio = 2;
+constexpr static uint64_t read_kv_cache_read_capacity_entries_per_owner = 1000;
+constexpr static uint64_t
+    read_kv_cache_recent_write_capacity_entries_per_owner = 100;
+constexpr static uint64_t read_kv_cache_capacity_entries_per_owner =
+    read_kv_cache_read_capacity_entries_per_owner +
+    read_kv_cache_recent_write_capacity_entries_per_owner;
 // Compile-time read-path aggregate latency monitor. Keep this disabled for
 // formal performance runs because it adds one steady-clock read at every
 // instrumented stage.
@@ -232,7 +235,7 @@ static constexpr uint8_t number_of_concurrent_LN_readers = 4;
 /** modify: Size of each level before compaction. 
     L0 is in number of SSTables, L1 and up in bytes. */
 constexpr static double ss_compact_treshold[level_count]{
-    39.,
+    100.,
     4 * 2.56 * 1024. * 1024. * 1024.,
     1.5 * 25.6 * 1024. * 1024. * 1024.,
     256 * 1024. * 1024. * 1024.}; 
@@ -426,9 +429,7 @@ static_assert(background_compaction_stream_buffers_per_input <=
 static_assert(background_compaction_stream_spill_bytes > 0);
 static_assert(max_sstable_encoding > 0);
 static_assert(read_kv_cache_capacity_entries_per_owner > 0);
-static_assert(read_kv_cache_read_partition_ratio +
-                  read_kv_cache_recent_write_partition_ratio >
-              0);
+static_assert(read_kv_cache_read_capacity_entries_per_owner > 0);
 #ifndef TROPICAL_DEBUG
 static_assert(default_log_level > NoFDBLogLevel::NOFDB_DEBUG_LEVEL,
               "Debug level can not be set to debug when debug is disabled");
