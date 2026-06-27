@@ -77,6 +77,7 @@ Status NoFDBLNReclaimTask::SelectReclaimable() {
     return Status::Busy("NoFDB LN reclaim blocked by DB shutdown/error");
   }
 
+  db_->_lock_imm_and_version_ref->lock();
   for (uint8_t level = 1; level < NoFDBConfig::level_count; ++level) {
     std::set<uint64_t> live_zones;
     db_->versions_->GetLiveZones(level, live_zones);
@@ -86,6 +87,7 @@ Status NoFDBLNReclaimTask::SelectReclaimable() {
       }
     }
   }
+  db_->_lock_imm_and_version_ref->unlock();
   std::sort(reclaimable_.begin(), reclaimable_.end(),
             [](const std::pair<uint8_t, SSMetaData*>& a,
                const std::pair<uint8_t, SSMetaData*>& b) {

@@ -307,12 +307,20 @@ void NoFDBVersionSet::AppendVersion(NoFDBVersion* v) {
 
 void NoFDBVersionSet::GetLiveZones(const uint8_t level,
                                    std::set<uint64_t>& live) {
+  if (level >= NoFDBConfig::level_count) {
+    return;
+  }
+  // The caller must hold the DB's version/ref lock. This walks the live version
+  // list and dereferences SSMetaData pointers that can be released when
+  // AppendVersion() drops the previous current version.
   for (NoFDBVersion* v = dummy_versions_.next_; v != &dummy_versions_;
        v = v->next_) {
     v->Ref();
     const std::vector<SSMetaData*>& metas = v->ss_[level];
     for (auto& meta : metas) {
-      live.insert(meta->version_no);
+      if (meta != nullptr) {
+        live.insert(meta->version_no);
+      }
     }
     v->Unref();
   }

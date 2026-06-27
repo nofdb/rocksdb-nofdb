@@ -78,12 +78,14 @@ Status NoFDBL0ReclaimTask::SelectReclaimable() {
   }
 
   std::set<uint64_t> live_zones;
+  db_->_lock_imm_and_version_ref->lock();
   db_->versions_->GetLiveZones(0, live_zones);
   for (SSMetaData* meta : db_->versions_->current_->ss_d_[0]) {
     if (meta != nullptr && live_zones.count(meta->version_no) == 0) {
       reclaimable_.push_back(meta);
     }
   }
+  db_->_lock_imm_and_version_ref->unlock();
   std::sort(reclaimable_.begin(), reclaimable_.end(),
             [](const SSMetaData* a, const SSMetaData* b) {
               return a->version_no < b->version_no;
