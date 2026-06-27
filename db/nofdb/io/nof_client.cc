@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <memory>
 
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
 #include "db/nofdb/utils/nofdb_diagnostics.h"
@@ -420,15 +421,35 @@ private:
   bool failure_drained_ = false;
 };
 
+namespace {
+thread_local std::unique_ptr<NoFLocalIOEngine> g_foreground_local_io_engine;
+thread_local std::unique_ptr<NoFLocalIOEngine> g_background_local_io_engine;
+}
+
 static NoFLocalIOEngine* get_local_io_engine(
     NoFInitiator* initiator, NoFTrafficClass traffic_class){
-  thread_local NoFLocalIOEngine foreground_local_io_engine(
-      initiator, NoFTrafficClass::kForeground);
-  thread_local NoFLocalIOEngine background_local_io_engine(
-      initiator, NoFTrafficClass::kBackground);
-  return traffic_class == NoFTrafficClass::kBackground
-             ? &background_local_io_engine
-             : &foreground_local_io_engine;
+  NoFTrafficClass local_class = NoFTrafficClass::kForeground;
+  std::unique_ptr<NoFLocalIOEngine>* local_io_engine =
+      &g_foreground_local_io_engine;
+  if (traffic_class == NoFTrafficClass::kBackground) {
+    local_class = NoFTrafficClass::kBackground;
+    local_io_engine = &g_background_local_io_engine;
+  }
+  if (*local_io_engine == nullptr) {
+    *local_io_engine = std::make_unique<NoFLocalIOEngine>(initiator,
+                                                          local_class);
+  }
+  return local_io_engine->get();
+}
+
+static void cleanup_current_local_io_engine(NoFTrafficClass traffic_class) {
+  std::unique_ptr<NoFLocalIOEngine>* local_io_engine =
+      traffic_class == NoFTrafficClass::kBackground
+          ? &g_background_local_io_engine
+          : &g_foreground_local_io_engine;
+  if (*local_io_engine != nullptr) {
+    local_io_engine->reset();
+  }
 }
 
 void local_io_conn_disconnected_cb(struct spdk_nvme_qpair *qpair, void* arg)
@@ -549,6 +570,12 @@ void NoFClient::reap_prepared_local_io(NoFIOHandle* handle){
   NoFLocalIOEngine* local_engine =
       get_local_io_engine(initiator_, traffic_class());
   local_engine->reap(handle, false);
+}
+
+void NoFClient::CleanupCurrentThreadLocalIO(NoFInitiator* initiator) {
+  (void)initiator;
+  cleanup_current_local_io_engine(NoFTrafficClass::kForeground);
+  cleanup_current_local_io_engine(NoFTrafficClass::kBackground);
 }
 
 void NoFClient::resubmit(NoFSubOp* subop, bool qp_failed){

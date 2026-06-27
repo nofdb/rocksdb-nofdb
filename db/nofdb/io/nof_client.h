@@ -105,6 +105,7 @@ public:
   uint32_t poll_local_completions(uint32_t max_completions = 0);
   NoFIOCompletionStatus check_local_completion(const NoFIOHandle& handle);
   void reap_prepared_local_io(NoFIOHandle* handle);
+  static void CleanupCurrentThreadLocalIO(NoFInitiator* initiator);
 
   void nof_subop_cb(NoFSubOp* subop, NoFSubOpRetCode rc);
 
