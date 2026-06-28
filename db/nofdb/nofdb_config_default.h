@@ -118,7 +118,9 @@ constexpr static bool wal_foreground_pipeline_enabled = true;
 constexpr static bool wal_foreground_pipeline_enabled = false;
 #endif
 constexpr static uint32_t wal_foreground_pipeline_slot_count = 8;
-constexpr static uint64_t wal_foreground_pipeline_slot_size = 128 * 1024;
+// Twitter trace values can exceed 64KiB; keep the foreground WAL slot large
+// enough for one variable-size request plus WAL framing/alignment.
+constexpr static uint64_t wal_foreground_pipeline_slot_size = 1024 * 1024;
 constexpr static uint32_t wal_foreground_pipeline_poll_budget = 0;
 // Optional sync=false WAL buffer mode. Keep it opt-in so the default foreground
 // path remains the no-buffer WAL pipeline unless a test/profile explicitly
@@ -137,7 +139,7 @@ constexpr static uint64_t foreground_max_immutable_memtable_epochs = 4;
 constexpr static uint64_t foreground_max_wal_epochs_per_memtable = 8;
 constexpr static uint64_t foreground_queue_capacity = 4096;
 constexpr static uint32_t foreground_queue_batch_max_records = 16;
-constexpr static uint64_t foreground_queue_batch_max_bytes = 64 * 1024;
+constexpr static uint64_t foreground_queue_batch_max_bytes = 1024 * 1024;
 constexpr static uint32_t foreground_queue_max_outstanding_batches =
     wal_foreground_pipeline_slot_count;
 
