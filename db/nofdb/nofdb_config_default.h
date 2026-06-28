@@ -164,7 +164,7 @@ constexpr static uint64_t cache_weight = 1024;
 constexpr static bool enable_read_kv_cache = true;
 constexpr static uint64_t read_kv_cache_read_capacity_entries_per_owner = 1000;
 constexpr static uint64_t
-    read_kv_cache_recent_write_capacity_entries_per_owner = 100;
+    read_kv_cache_recent_write_capacity_entries_per_owner = 1000;
 constexpr static uint64_t read_kv_cache_capacity_entries_per_owner =
     read_kv_cache_read_capacity_entries_per_owner +
     read_kv_cache_recent_write_capacity_entries_per_owner;
