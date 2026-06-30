@@ -206,6 +206,10 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
                     1ULL << static_cast<unsigned int>(core_id));
       env_opt.core_mask = core_mask;
       env_opt.mem_size = ROCKSDB_NAMESPACE::NoFDBConfig::spdk_env_mem_size_mb;
+      const char* iova_mode = std::getenv("NOFDB_SPDK_IOVA_MODE");
+      if (iova_mode != nullptr && iova_mode[0] != '\0') {
+        env_opt.iova_mode = iova_mode;
+      }
       std::cout << "NoFDB SPDK env init: shm_id=" << env_opt.shm_id
                 << " core_mask=" << env_opt.core_mask
                 << " mem_size_mb=" << env_opt.mem_size << std::endl;
