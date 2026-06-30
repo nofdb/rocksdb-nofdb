@@ -27,6 +27,25 @@ int NoFDBEffectiveSpdkShmId() {
   return static_cast<int>(parsed);
 }
 
+int NoFDBEffectiveSpdkMemSizeMb() {
+  const char* env_mem_mb = std::getenv("NOFDB_SPDK_MEM_MB");
+  if (env_mem_mb == nullptr || env_mem_mb[0] == '\0') {
+    return ROCKSDB_NAMESPACE::NoFDBConfig::spdk_env_mem_size_mb;
+  }
+  char* end = nullptr;
+  errno = 0;
+  long parsed = std::strtol(env_mem_mb, &end, 10);
+  if (errno != 0 || end == env_mem_mb || *end != '\0' ||
+      parsed <= 0 || parsed > INT_MAX) {
+    std::cerr << "invalid NOFDB_SPDK_MEM_MB=" << env_mem_mb
+              << ", falling back to default mem_size_mb "
+              << ROCKSDB_NAMESPACE::NoFDBConfig::spdk_env_mem_size_mb
+              << std::endl;
+    return ROCKSDB_NAMESPACE::NoFDBConfig::spdk_env_mem_size_mb;
+  }
+  return static_cast<int>(parsed);
+}
+
 bool NoFDBParseTransportTosEnv(const char* name, uint8_t* value) {
   const char* env_value = std::getenv(name);
   if (env_value == nullptr || env_value[0] == '\0') {
@@ -204,15 +223,22 @@ int NoFInitiator::init(int whoami, bool dpdk_init)
       char core_mask[32];
       std::snprintf(core_mask, sizeof(core_mask), "0x%llx",
                     1ULL << static_cast<unsigned int>(core_id));
-      env_opt.core_mask = core_mask;
-      env_opt.mem_size = ROCKSDB_NAMESPACE::NoFDBConfig::spdk_env_mem_size_mb;
+      const char* env_core_mask = std::getenv("NOFDB_SPDK_CORE_MASK");
+      env_opt.core_mask =
+          (env_core_mask != nullptr && env_core_mask[0] != '\0')
+              ? env_core_mask
+              : core_mask;
+      env_opt.mem_size = NoFDBEffectiveSpdkMemSizeMb();
       const char* iova_mode = std::getenv("NOFDB_SPDK_IOVA_MODE");
       if (iova_mode != nullptr && iova_mode[0] != '\0') {
         env_opt.iova_mode = iova_mode;
       }
       std::cout << "NoFDB SPDK env init: shm_id=" << env_opt.shm_id
                 << " core_mask=" << env_opt.core_mask
-                << " mem_size_mb=" << env_opt.mem_size << std::endl;
+                << " mem_size_mb=" << env_opt.mem_size
+                << " iova_mode="
+                << (env_opt.iova_mode == nullptr ? "" : env_opt.iova_mode)
+                << std::endl;
       int rc = spdk_env_init(&env_opt);
       std::cout << "NoFDB SPDK env init returned: rc=" << rc << std::endl;
       if (rc < 0) {
