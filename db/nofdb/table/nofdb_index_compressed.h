@@ -2,14 +2,13 @@
 #define NOFDB_INDEX_COMPRESSED_H
 
 #include "db/dbformat.h"
+#include "db/nofdb/table/nofdb_point_index_map.h"
 #include "db/nofdb/table/nofdb_sstable_format.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include <limits>
-#include <optional>
-#include <unordered_map>
-#include <vector>
+#include <string>
 
 //#define BATCH_SUBMIT
 
@@ -25,74 +24,6 @@ struct IndexValueMap{
   uint32_t value_length;
   uint64_t source_ss_number = std::numeric_limits<uint64_t>::max();
   uint8_t source_level = std::numeric_limits<uint8_t>::max();
-};
-
-template <typename KeyType, typename ValueType>
-class KeyToOffsetMap {
-public:
-  void insert(const KeyType& key, const ValueType& value){
-    map_[key] = value;
-  }
-
-  std::optional<ValueType> seek(const KeyType& key) const{
-    auto it = map_.find(key);
-    if (it != map_.end()){
-        return it->second;
-    }
-    return std::nullopt;
-  }
-
-  bool remove(const KeyType& key){
-    return map_.erase(key) > 0;
-  }
-
-  size_t size() const{
-    return map_.size();
-  }
-
-  void clear(){
-    map_.clear();
-  }
-
-  void reserve(size_t capacity){
-    map_.reserve(capacity);
-  }
-
-  bool contains(const std::string& key) const{
-    return map_.find(key) != map_.end();
-  }
-
-  std::vector<KeyType> keys() const {
-    std::vector<KeyType> result;
-    result.reserve(map_.size());
-    for (const auto& [key, _] : map_) {
-      result.emplace_back(key);
-    }
-    return result;
-  }
-
-  std::vector<ValueType> values() const {
-    std::vector<ValueType> result;
-    result.reserve(map_.size());
-    for (const auto& [_, value] : map_) {
-      result.emplace_back(value);
-    }
-    return result;
-  }
-
-  std::vector<std::pair<KeyType, ValueType>>* items() const {
-    std::vector<std::pair<KeyType, ValueType>>* result = new std::vector<std::pair<KeyType, ValueType>>();
-    result->reserve(map_.size());
-    
-    for (const auto& [key, value] : map_) {
-      result->emplace_back(key, value);
-    }
-    
-    return result;
-  }
-
-private:
-  std::unordered_map<KeyType, ValueType> map_;
 };
 
 class SSTableIndexCompressed : public Iterator {
@@ -124,10 +55,12 @@ class SSTableIndexCompressed : public Iterator {
     return _value;
   }
 
-  KeyToOffsetMap<std::string, IndexValueMap> _index;
+  NoFDBPointIndexMap<std::string, IndexValueMap> _index;
  private:
   void CorruptionError();
   bool ParseNextKey();
+  void InsertIndexValue(const std::string& user_key,
+                        const IndexValueMap& value);
   inline int Compare(const Slice& a, const Slice& b) const {
     return _comparator->Compare(a, b);
   }

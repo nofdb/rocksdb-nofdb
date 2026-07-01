@@ -151,6 +151,17 @@ class NoFDBVersionSet {
     return needcompaction;
   }
 
+  bool ShouldRequestL0IdleCompaction() const {
+    if (!NoFDBConfig::enable_l0_idle_compaction || current_ == nullptr) {
+      return false;
+    }
+    if (NeedsL0Compaction()) {
+      return false;
+    }
+    return current_->ss_[0].size() >=
+           NoFDBConfig::l0_idle_compaction_min_files;
+  }
+
   bool NeedsL0CompactionForce() const {
     return sstable_manager_->GetFractionFilled(0) /
                NoFDBConfig::ss_compact_treshold_force[0] >=

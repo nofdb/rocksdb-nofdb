@@ -519,6 +519,7 @@ public:
 
 	 private:
   friend class NoFDBBackgroundWorker;
+  friend class NoFDBBackgroundService;
   friend class NoFDBFlushEpochTask;
   friend class NoFDBL0CompactionTask;
   friend class NoFDBL0ReclaimTask;

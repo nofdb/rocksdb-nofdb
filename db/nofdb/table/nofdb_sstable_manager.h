@@ -28,6 +28,9 @@ class NoFDBSSTableManager : public RefCounter {
   static size_t FindSSTableIndex(const Comparator* cmp,
                                  const std::vector<SSMetaData*>& ss,
                                  const Slice& key);
+  static size_t FindSSTableIndexByUserKey(const Comparator* cmp,
+                                          const std::vector<SSMetaData*>& ss,
+                                          const Slice& user_key);
   ~NoFDBSSTableManager();
 
   Status InitManager();

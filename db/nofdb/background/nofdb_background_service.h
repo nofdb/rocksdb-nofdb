@@ -2,6 +2,7 @@
 #define NOFDB_BACKGROUND_SERVICE_H
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -56,6 +57,8 @@ class NoFDBBackgroundService {
   void RequestL0Compaction();
   bool L0CompactionRequested() const;
   void ClearL0CompactionRequest();
+  void RecordForegroundPressure(bool has_pressure);
+  bool MaybeRequestL0IdleCompaction();
 
  private:
   const NoFDBBackgroundConfig config_;
@@ -69,6 +72,8 @@ class NoFDBBackgroundService {
   NoFDBBackgroundCommitLane commit_lane_;
   NoFDBCompactionReservationTable compaction_reservations_;
   std::atomic<bool> l0_compaction_requested_{false};
+  std::atomic<uint64_t> last_foreground_pressure_us_{0};
+  std::atomic<uint64_t> last_l0_idle_compaction_request_us_{0};
   std::vector<std::unique_ptr<NoFDBBackgroundWorker>> workers_;
 };
 

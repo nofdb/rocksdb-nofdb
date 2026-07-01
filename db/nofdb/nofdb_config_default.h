@@ -242,6 +242,11 @@ constexpr static double ss_compact_treshold[level_count]{
     1.5 * 25.6 * 1024. * 1024. * 1024.,
     256 * 1024. * 1024. * 1024.}; 
 
+constexpr static bool enable_l0_idle_compaction = true;
+constexpr static uint64_t l0_idle_compaction_min_files = 8;
+constexpr static uint64_t l0_idle_compaction_idle_window_us = 2000000;
+constexpr static uint64_t l0_idle_compaction_cooldown_us = 1000000;
+
 constexpr static double reserve_space_multiplier[level_count]{
     1,
     2.,
@@ -432,6 +437,9 @@ static_assert(background_compaction_stream_spill_bytes > 0);
 static_assert(max_sstable_encoding > 0);
 static_assert(read_kv_cache_capacity_entries_per_owner > 0);
 static_assert(read_kv_cache_read_capacity_entries_per_owner > 0);
+static_assert(l0_idle_compaction_min_files > 0);
+static_assert(l0_idle_compaction_idle_window_us > 0);
+static_assert(l0_idle_compaction_cooldown_us > 0);
 #ifndef TROPICAL_DEBUG
 static_assert(default_log_level > NoFDBLogLevel::NOFDB_DEBUG_LEVEL,
               "Debug level can not be set to debug when debug is disabled");

@@ -1,6 +1,9 @@
 #ifndef NOFDB_VERSION_H
 #define NOFDB_VERSION_H
 
+#include <array>
+#include <vector>
+
 #include "db/dbformat.h"
 #include "db/lookup_key.h"
 #include "db/nofdb/nofdb_config_default.h"
@@ -64,10 +67,12 @@ class NoFDBVersion : public RefCounter {
   NoFDBVersion();
   explicit NoFDBVersion(NoFDBVersionSet* vset);
   ~NoFDBVersion();
+  void RebuildReadDerivedState();
 
   // Version specific
   std::array<std::vector<SSMetaData*>, NoFDBConfig::level_count> ss_;
   std::array<std::vector<SSMetaData*>, NoFDBConfig::level_count> ss_d_;
+  std::vector<SSMetaData*> l0_read_order_;
   std::pair<uint64_t, uint64_t> ss_deleted_range_;
   // Parent
   NoFDBVersionSet* vset_;

@@ -1,5 +1,7 @@
 #include "db/nofdb/index/nofdb_version.h"
 
+#include <algorithm>
+
 #include "db/nofdb/index/nofdb_version_set.h"
 #include "db/nofdb/table/nofdb_index_compressed.h"
 #include "db/nofdb/table/nofdb_sstable.h"
@@ -41,7 +43,18 @@ NoFDBVersion::~NoFDBVersion() {
 }
 
 // Empty lifecycle hook kept for the VersionSet API.
-void NoFDBVersion::Clear() {}
+void NoFDBVersion::Clear() { l0_read_order_.clear(); }
+
+void NoFDBVersion::RebuildReadDerivedState() {
+  l0_read_order_ = ss_[0];
+  std::sort(l0_read_order_.begin(), l0_read_order_.end(),
+            [](const SSMetaData* a, const SSMetaData* b) {
+              if (a->L0.version_no != b->L0.version_no) {
+                return a->L0.version_no > b->L0.version_no;
+              }
+              return a->version_no > b->version_no;
+            });
+}
 
 bool NoFDBVersion::IsSSTableLive(uint8_t level, uint64_t ss_number) const {
   if (level >= NoFDBConfig::level_count) {
@@ -68,8 +81,11 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
   Slice key = lkey.user_key();
   Slice internal_key = lkey.internal_key();
 
-  auto add_table_candidate = [&](SSMetaData* meta,
-                                 uint8_t level) -> Status {
+  auto add_table_candidate = [&](SSMetaData* meta, uint8_t level,
+                                 bool* matched) -> Status {
+    if (matched != nullptr) {
+      *matched = false;
+    }
     NoFDBReadCandidate candidate;
     candidate.level = level;
     candidate.meta = meta;
@@ -102,36 +118,24 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
     }
     candidate.has_value_location = true;
     plan->candidates.push_back(candidate);
+    if (matched != nullptr) {
+      *matched = true;
+    }
     return Status::OK();
   };
 
-  {
-    std::vector<SSMetaData*> tmp;
-    tmp.reserve(ss_[0].size());
-    for (size_t i = ss_[0].size(); i != 0; --i) {
-      SSMetaData* z = ss_[0][i - 1];
-      if (ucmp->Compare(key, z->smallest.user_key()) >= 0 &&
-          ucmp->Compare(key, z->largest.user_key()) <= 0) {
-        tmp.push_back(z);
-      }
+  for (SSMetaData* meta : l0_read_order_) {
+    if (ucmp->Compare(key, meta->smallest.user_key()) < 0 ||
+        ucmp->Compare(key, meta->largest.user_key()) > 0) {
+      continue;
     }
-    if (!tmp.empty()) {
-      std::sort(tmp.begin(), tmp.end(),
-                [](SSMetaData* a, SSMetaData* b) {
-                  if (a->L0.version_no > b->L0.version_no) {
-                    return true;
-                  } else if (a->L0.version_no < b->L0.version_no) {
-                    return false;
-                  } else {
-                    return a->version_no > b->version_no;
-                  }
-                });
-      for (SSMetaData* meta : tmp) {
-        Status s = add_table_candidate(meta, 0);
-        if (!s.ok()) {
-          return s;
-        }
-      }
+    bool matched = false;
+    Status s = add_table_candidate(meta, 0, &matched);
+    if (!s.ok()) {
+      return s;
+    }
+    if (matched) {
+      return Status::OK();
     }
   }
 
@@ -140,8 +144,8 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
       size_t sstable_nrs = ss_[level].size();
       if (sstable_nrs == 0) continue;
 
-      uint32_t index = NoFDBSSTableManager::FindSSTableIndex(
-          vset_->icmp_.user_comparator(), ss_[level], internal_key);
+      size_t index = NoFDBSSTableManager::FindSSTableIndexByUserKey(
+          vset_->icmp_.user_comparator(), ss_[level], key);
       if (index >= sstable_nrs) {
         continue;
       }
@@ -149,9 +153,13 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
       SSMetaData* meta = ss_[level][index];
       if (ucmp->Compare(key, meta->smallest.user_key()) >= 0 &&
           ucmp->Compare(key, meta->largest.user_key()) <= 0) {
-        Status s = add_table_candidate(meta, level);
+        bool matched = false;
+        Status s = add_table_candidate(meta, level, &matched);
         if (!s.ok()) {
           return s;
+        }
+        if (matched) {
+          return Status::OK();
         }
       }
     }

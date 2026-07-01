@@ -1,10 +1,23 @@
 #include "db/nofdb/background/nofdb_background_service.h"
 
+#include <chrono>
 #include <utility>
 
 #include "db/nofdb/background/nofdb_background_worker.h"
+#include "db/nofdb/nofdb_impl.h"
+#include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+uint64_t NoFDBBackgroundNowMicros() {
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+}
+
+}  // namespace
 
 NoFDBBackgroundService::NoFDBBackgroundService(
     const NoFDBBackgroundConfig& config, uint8_t nofdb_node_id)
@@ -30,6 +43,9 @@ Status NoFDBBackgroundService::Start() {
   fatal_error_ = Status::OK();
   compaction_reservations_.Clear();
   l0_compaction_requested_.store(false, std::memory_order_release);
+  last_foreground_pressure_us_.store(NoFDBBackgroundNowMicros(),
+                                     std::memory_order_release);
+  last_l0_idle_compaction_request_us_.store(0, std::memory_order_release);
 
   s = task_pool_.Init(config_.task_pool_capacity);
   if (!s.ok()) {
@@ -97,6 +113,7 @@ void NoFDBBackgroundService::DrainAndStop() {
     started_ = false;
     compaction_reservations_.Clear();
     l0_compaction_requested_.store(false, std::memory_order_release);
+    last_l0_idle_compaction_request_us_.store(0, std::memory_order_release);
   }
 }
 
@@ -244,6 +261,56 @@ bool NoFDBBackgroundService::L0CompactionRequested() const {
 
 void NoFDBBackgroundService::ClearL0CompactionRequest() {
   l0_compaction_requested_.store(false, std::memory_order_release);
+}
+
+void NoFDBBackgroundService::RecordForegroundPressure(bool has_pressure) {
+  if (!has_pressure) {
+    return;
+  }
+  last_foreground_pressure_us_.store(NoFDBBackgroundNowMicros(),
+                                     std::memory_order_release);
+}
+
+bool NoFDBBackgroundService::MaybeRequestL0IdleCompaction() {
+  if (!NoFDBConfig::enable_l0_idle_compaction) {
+    return false;
+  }
+  if (L0CompactionRequested()) {
+    return false;
+  }
+
+  const uint64_t now_us = NoFDBBackgroundNowMicros();
+  const uint64_t last_pressure_us =
+      last_foreground_pressure_us_.load(std::memory_order_acquire);
+  if (last_pressure_us != 0 &&
+      now_us - last_pressure_us <
+          NoFDBConfig::l0_idle_compaction_idle_window_us) {
+    return false;
+  }
+  const uint64_t last_request_us =
+      last_l0_idle_compaction_request_us_.load(std::memory_order_acquire);
+  if (last_request_us != 0 &&
+      now_us - last_request_us <
+          NoFDBConfig::l0_idle_compaction_cooldown_us) {
+    return false;
+  }
+
+  NoFDBImpl* local_db = db();
+  if (local_db == nullptr || local_db->versions_ == nullptr) {
+    return false;
+  }
+
+  MutexLock lock(&local_db->mutex_);
+  if (!local_db->bg_error_.ok() || local_db->shutdown_ ||
+      local_db->versions_->OnlyNeedDeletes(0) ||
+      !local_db->versions_->ShouldRequestL0IdleCompaction()) {
+    return false;
+  }
+
+  RequestL0Compaction();
+  last_l0_idle_compaction_request_us_.store(now_us,
+                                            std::memory_order_release);
+  return true;
 }
 
 }  // namespace ROCKSDB_NAMESPACE

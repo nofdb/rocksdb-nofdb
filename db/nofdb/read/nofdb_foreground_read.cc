@@ -8,6 +8,7 @@
 
 #include <spdk/env.h>
 
+#include "db/nofdb/background/nofdb_background_service.h"
 #include "db/nofdb/nofdb_impl.h"
 #include "db/nofdb/read/nofdb_read_value_io.h"
 #include "db/nofdb/utils/nofdb_logger.h"
@@ -525,6 +526,9 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
   ticket->value_ = value;
   ticket->value_->clear();
   foreground_read_submitted_.fetch_add(1, std::memory_order_relaxed);
+  if (background_service_ != nullptr) {
+    background_service_->RecordForegroundPressure(true);
+  }
 
   NoFDBForegroundOwnerState* owner =
       GetForegroundOwner(static_cast<uint32_t>(thread_id));

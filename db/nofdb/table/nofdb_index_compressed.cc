@@ -46,7 +46,7 @@ SSTableIndexCompressed::SSTableIndexCompressed(
         _data_size(view.body_size),
         _addr_start(addr_start),
         _lba_size(lba_size){
-    this->_index.reserve(static_cast<size_t>(view.kv_count));
+    this->_index.Init(static_cast<size_t>(view.kv_count));
     if (_num_restarts == 0 || _data == nullptr ||
         _restart_array_data == nullptr || _data_size == 0) {
       CorruptionError();
@@ -189,8 +189,8 @@ int SSTableIndexCompressed::LookupValueLocation(const Slice& key,
         return NOT_FOUND;
     }
     Slice target_ptr_stripped = ExtractUserKey(key);
-    auto it = _index.seek(target_ptr_stripped.ToString());
-    if (it.has_value()){
+    const IndexValueMap* it = _index.Find(target_ptr_stripped.ToString());
+    if (it != nullptr){
         ParsedInternalKey parsed_key;
         if (!ParseInternalKey(it->str_key, &parsed_key, false).ok()) {
             NOFDB_LOG_ERROR("ERROR: SSTable cache: corrupt key in table cache, for level str %s\n", it->str_key.data());
@@ -212,6 +212,30 @@ int SSTableIndexCompressed::LookupValueLocation(const Slice& key,
         return NOT_FOUND;
     }
     return FIND_VALUE;
+}
+
+void SSTableIndexCompressed::InsertIndexValue(
+    const std::string& user_key, const IndexValueMap& value) {
+  const IndexValueMap* existing = _index.Find(user_key);
+  if (existing == nullptr) {
+    _index.InsertIfAbsent(user_key, value);
+    return;
+  }
+
+  ParsedInternalKey existing_key;
+  ParsedInternalKey new_key;
+  const bool existing_ok =
+      ParseInternalKey(existing->str_key, &existing_key, false).ok();
+  const bool new_ok = ParseInternalKey(value.str_key, &new_key, false).ok();
+  if (!existing_ok || !new_ok) {
+    if (!existing_ok && new_ok) {
+      _index.InsertOrAssign(user_key, value);
+    }
+    return;
+  }
+  if (new_key.sequence > existing_key.sequence) {
+    _index.InsertOrAssign(user_key, value);
+  }
 }
 
 uint64_t SSTableIndexCompressed::GetRestartPoint(uint64_t index){
@@ -276,7 +300,7 @@ bool SSTableIndexCompressed::ParseNextKey() {
     const uint64_t value_offset = static_cast<uint64_t>(p + non_shared - _data) + this->_addr_start;
     value.offset_value = value_offset;
     value.value_length = value_length;
-    this->_index.insert(ExtractUserKey(_key).ToString(), value);
+    InsertIndexValue(ExtractUserKey(_key).ToString(), value);
     _value = Slice(p + non_shared, value_length);
     while (_restart_index + 1 < _num_restarts &&
            GetRestartPoint(_restart_index + 1) < _current) {

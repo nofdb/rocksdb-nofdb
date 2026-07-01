@@ -226,12 +226,18 @@ TimingCounter NoFDBSSTableManager::GetFlushFinishPerfCounter() {
 size_t NoFDBSSTableManager::FindSSTableIndex(
     const Comparator* cmp, const std::vector<SSMetaData*>& ss,
     const Slice& key) {
+  return FindSSTableIndexByUserKey(cmp, ss, ExtractUserKey(key));
+}
+
+size_t NoFDBSSTableManager::FindSSTableIndexByUserKey(
+    const Comparator* cmp, const std::vector<SSMetaData*>& ss,
+    const Slice& user_key) {
   size_t left = 0;
   size_t right = ss.size();
   while (left < right) {
     size_t mid = (left + right) / 2;
     const SSMetaData* m = ss[mid];
-    if (cmp->Compare(m->largest.user_key(), ExtractUserKey(key)) < 0) {
+    if (cmp->Compare(m->largest.user_key(), user_key) < 0) {
       left = mid + 1;
     } else {
       right = mid;

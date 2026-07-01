@@ -129,12 +129,20 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
     progress |= AdvanceMetadataCommitTasks(4);
 
     const bool foreground_pressure = HasForegroundDrainWork();
+    if (service_ != nullptr) {
+      service_->RecordForegroundPressure(foreground_pressure);
+    }
     io_->SetCompactionSubmissionEnabled(!foreground_pressure);
     // Existing compaction/reclaim state machines may keep advancing, but new
     // background range work is not admitted while foreground-visible flush or
     // metadata drain work exists.
     const bool allow_background_range_start =
         service_ok && !foreground_pressure;
+    if (main_worker_ && allow_background_range_start && !HasLocalL0Work() &&
+        service_ != nullptr &&
+        service_->MaybeRequestL0IdleCompaction()) {
+      progress = true;
+    }
     progress |= AdvanceL0Tasks(allow_background_range_start);
     progress |= AdvanceLNTasks(allow_background_range_start);
     progress |= AdvanceMetadataCommitTasks(4);

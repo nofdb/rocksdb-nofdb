@@ -152,6 +152,7 @@ void NoFDBVersionSet::Builder::SaveTo(NoFDBVersion* v) {
   }
   // Add ranges to delete.
   v->ss_deleted_range_ = ss_deleted_range_;
+  v->RebuildReadDerivedState();
 }
 
 void NoFDBVersionSet::Builder::MaybeAddZone(NoFDBVersion* v,
