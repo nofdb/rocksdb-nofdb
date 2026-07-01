@@ -36,26 +36,15 @@ NoFDBMemtable::~NoFDBMemtable() {
 Status NoFDBMemtable::Put(const WriteOptions& options, const Slice& key,
                           const Slice& value, SequenceNumber sequence) {
   (void)options;
-  MemTablePostProcessInfo post_process_info;
-  Status status = _mem->GetMemTable()->Add(
-      sequence, kTypeValue, key, value, nullptr, true, &post_process_info);
-  if (status.ok()) {
-    _mem->GetMemTable()->BatchPostProcess(post_process_info);
-  }
-  return status;
+  return _mem->GetMemTable()->Add(sequence, kTypeValue, key, value, nullptr,
+                                  false, nullptr);
 }
 
 Status NoFDBMemtable::Delete(const WriteOptions& options, const Slice& key,
                              SequenceNumber sequence) {
   (void)options;
-  MemTablePostProcessInfo post_process_info;
-  Status status = _mem->GetMemTable()->Add(
-      sequence, kTypeDeletion, key, Slice(), nullptr, true,
-      &post_process_info);
-  if (status.ok()) {
-    _mem->GetMemTable()->BatchPostProcess(post_process_info);
-  }
-  return status;
+  return _mem->GetMemTable()->Add(sequence, kTypeDeletion, key, Slice(),
+                                  nullptr, false, nullptr);
 }
 
 Status NoFDBMemtable::ApplyBatch(const WriteOptions& options,
@@ -65,7 +54,9 @@ Status NoFDBMemtable::ApplyBatch(const WriteOptions& options,
   if (records == nullptr || record_count == 0) {
     return Status::InvalidArgument("invalid NoFDB memtable op batch");
   }
-  MemTablePostProcessInfo post_process_info;
+  // NoFDB's owner runtime serializes foreground writes for each owner. Use the
+  // synchronous MemTable insertion path so a successful write is immediately
+  // visible to foreground reads and immutable flush iterators.
   for (size_t i = 0; i < record_count; ++i) {
     const auto value_type =
         records[i].type == NoFDBForegroundOpType::kDelete ? kTypeDeletion
@@ -74,18 +65,12 @@ Status NoFDBMemtable::ApplyBatch(const WriteOptions& options,
         records[i].type == NoFDBForegroundOpType::kDelete ? Slice()
                                                           : records[i].value;
     Status status = _mem->GetMemTable()->Add(
-        records[i].sequence, value_type, records[i].key, value, nullptr, true,
-        &post_process_info);
+        records[i].sequence, value_type, records[i].key, value, nullptr, false,
+        nullptr);
     if (!status.ok()) {
-      if (post_process_info.num_entries != 0 ||
-          post_process_info.data_size != 0 ||
-          post_process_info.num_deletes != 0) {
-        _mem->GetMemTable()->BatchPostProcess(post_process_info);
-      }
       return status;
     }
   }
-  _mem->GetMemTable()->BatchPostProcess(post_process_info);
   return Status::OK();
 }
 
