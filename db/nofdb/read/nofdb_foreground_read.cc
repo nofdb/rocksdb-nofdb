@@ -324,6 +324,33 @@ void NoFDBImpl::ReleaseForegroundReadRefs(NoFDBForegroundReadTicket* ticket) {
 void NoFDBImpl::CompleteForegroundReadTicket(NoFDBForegroundReadTicket* ticket,
                                         Status status,
                                         NoFDBForegroundReadSource source) {
+  if (ticket != nullptr && status.IsNotFound()) {
+    const NoFDBForegroundOwnerState* owner =
+        GetForegroundOwner(static_cast<uint32_t>(ticket->thread_id_));
+    std::cerr << "NoFDB foreground read notfound complete detail:"
+              << " key=" << ticket->key_storage_
+              << " owner=" << ticket->thread_id_
+              << " source=" << static_cast<int>(source)
+              << " read_sequence=" << ticket->read_sequence_
+              << " memtable_refs=" << ticket->memtables_.size()
+              << " plan_candidates=" << ticket->plan_.candidates.size()
+              << " active_candidate=" << ticket->active_candidate_
+              << " read_kv_cache_checked="
+              << (ticket->read_kv_cache_checked_ ? 1 : 0)
+              << " read_kv_cache_missed="
+              << (ticket->read_kv_cache_missed_ ? 1 : 0);
+    if (owner != nullptr) {
+      std::cerr << " owner_next_sequence=" << owner->next_sequence
+                << " owner_sequence_limit=" << owner->sequence_limit
+                << " active_mem_epoch=" << owner->active.mem_epoch_id
+                << " sealed_epochs=" << owner->sealed_epochs.size();
+      if (owner->active.memtable != nullptr) {
+        std::cerr << " active_memtable_bytes="
+                  << owner->active.memtable->GetInternalSize();
+      }
+    }
+    std::cerr << " status=" << status.ToString() << std::endl;
+  }
   if (ticket != nullptr && status.ok() &&
       source != NoFDBForegroundReadSource::kReadKVCache &&
       ticket->read_kv_cache_missed_ && ticket->value_ != nullptr) {
