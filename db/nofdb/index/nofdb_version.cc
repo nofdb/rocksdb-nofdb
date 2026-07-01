@@ -21,7 +21,9 @@ NoFDBVersion::NoFDBVersion(NoFDBVersionSet* vset)
       prev_(this),
       compaction_score_(-1),
       compaction_level_(NoFDBConfig::level_count + 1),
-      debug_nr_(0) {}
+      debug_nr_(0) {
+  level_range_overlap_.fill(false);
+}
 
 NoFDBVersion::~NoFDBVersion() {
   assert(Getref() == 0);
@@ -43,9 +45,13 @@ NoFDBVersion::~NoFDBVersion() {
 }
 
 // Empty lifecycle hook kept for the VersionSet API.
-void NoFDBVersion::Clear() { l0_read_order_.clear(); }
+void NoFDBVersion::Clear() {
+  l0_read_order_.clear();
+  level_range_overlap_.fill(false);
+}
 
 void NoFDBVersion::RebuildReadDerivedState() {
+  level_range_overlap_.fill(false);
   l0_read_order_ = ss_[0];
   std::sort(l0_read_order_.begin(), l0_read_order_.end(),
             [](const SSMetaData* a, const SSMetaData* b) {
@@ -54,6 +60,22 @@ void NoFDBVersion::RebuildReadDerivedState() {
               }
               return a->version_no > b->version_no;
             });
+  const Comparator* ucmp = vset_->icmp_.user_comparator();
+  for (uint8_t level = 1; level < NoFDBConfig::level_count; ++level) {
+    const std::vector<SSMetaData*>& tables = ss_[level];
+    for (size_t i = 1; i < tables.size(); ++i) {
+      const SSMetaData* prev = tables[i - 1];
+      const SSMetaData* cur = tables[i];
+      if (prev == nullptr || cur == nullptr) {
+        continue;
+      }
+      if (ucmp->Compare(prev->largest.user_key(), cur->smallest.user_key()) >=
+          0) {
+        level_range_overlap_[level] = true;
+        break;
+      }
+    }
+  }
 }
 
 bool NoFDBVersion::IsSSTableLive(uint8_t level, uint64_t ss_number) const {
@@ -81,10 +103,14 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
   Slice key = lkey.user_key();
   Slice internal_key = lkey.internal_key();
 
-  auto add_table_candidate = [&](SSMetaData* meta, uint8_t level,
-                                 bool* matched) -> Status {
+  auto lookup_table_candidate = [&](SSMetaData* meta, uint8_t level,
+                                    NoFDBReadCandidate* out,
+                                    bool* matched) -> Status {
     if (matched != nullptr) {
       *matched = false;
+    }
+    if (out == nullptr) {
+      return Status::InvalidArgument("NoFDB read candidate output is null");
     }
     NoFDBReadCandidate candidate;
     candidate.level = level;
@@ -117,24 +143,68 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
       return Status::Corruption("NoFDB runtime index lookup returned invalid state");
     }
     candidate.has_value_location = true;
-    plan->candidates.push_back(candidate);
+    *out = candidate;
     if (matched != nullptr) {
       *matched = true;
     }
     return Status::OK();
   };
 
+  auto table_covers_key = [&](const SSMetaData* meta) -> bool {
+    return meta != nullptr &&
+           ucmp->Compare(key, meta->smallest.user_key()) >= 0 &&
+           ucmp->Compare(key, meta->largest.user_key()) <= 0;
+  };
+
+  auto candidate_sequence = [](const NoFDBReadCandidate& candidate,
+                               SequenceNumber* sequence) -> bool {
+    if (sequence == nullptr || !candidate.has_value_location ||
+        candidate.value_location.internal_key.empty()) {
+      return false;
+    }
+    ParsedInternalKey parsed;
+    if (!ParseInternalKey(candidate.value_location.internal_key, &parsed,
+                          false)
+             .ok()) {
+      return false;
+    }
+    *sequence = parsed.sequence;
+    return true;
+  };
+
+  auto prefer_candidate = [&](const NoFDBReadCandidate& candidate,
+                              NoFDBReadCandidate* best,
+                              bool* has_best) {
+    if (best == nullptr || has_best == nullptr) {
+      return;
+    }
+    if (!*has_best) {
+      *best = candidate;
+      *has_best = true;
+      return;
+    }
+    SequenceNumber candidate_seq = 0;
+    SequenceNumber best_seq = 0;
+    const bool candidate_ok = candidate_sequence(candidate, &candidate_seq);
+    const bool best_ok = candidate_sequence(*best, &best_seq);
+    if ((candidate_ok && !best_ok) ||
+        (candidate_ok && best_ok && candidate_seq > best_seq)) {
+      *best = candidate;
+    }
+  };
+
   for (SSMetaData* meta : l0_read_order_) {
-    if (ucmp->Compare(key, meta->smallest.user_key()) < 0 ||
-        ucmp->Compare(key, meta->largest.user_key()) > 0) {
+    if (!table_covers_key(meta)) {
       continue;
     }
+    NoFDBReadCandidate candidate;
     bool matched = false;
-    Status s = add_table_candidate(meta, 0, &matched);
+    Status s = lookup_table_candidate(meta, 0, &candidate, &matched);
     if (!s.ok()) {
       return s;
     }
     if (matched) {
+      plan->candidates.push_back(candidate);
       return Status::OK();
     }
   }
@@ -146,21 +216,46 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
 
       size_t index = NoFDBSSTableManager::FindSSTableIndexByUserKey(
           vset_->icmp_.user_comparator(), ss_[level], key);
-      if (index >= sstable_nrs) {
-        continue;
-      }
-
-      SSMetaData* meta = ss_[level][index];
-      if (ucmp->Compare(key, meta->smallest.user_key()) >= 0 &&
-          ucmp->Compare(key, meta->largest.user_key()) <= 0) {
+      if (!level_range_overlap_[level]) {
+        if (index >= sstable_nrs) {
+          continue;
+        }
+        SSMetaData* meta = ss_[level][index];
+        if (!table_covers_key(meta)) {
+          continue;
+        }
+        NoFDBReadCandidate candidate;
         bool matched = false;
-        Status s = add_table_candidate(meta, level, &matched);
+        Status s = lookup_table_candidate(meta, level, &candidate, &matched);
         if (!s.ok()) {
           return s;
         }
         if (matched) {
+          plan->candidates.push_back(candidate);
           return Status::OK();
         }
+        continue;
+      }
+
+      NoFDBReadCandidate best_candidate;
+      bool has_best_candidate = false;
+      for (SSMetaData* meta : ss_[level]) {
+        if (!table_covers_key(meta)) {
+          continue;
+        }
+        NoFDBReadCandidate candidate;
+        bool matched = false;
+        Status s = lookup_table_candidate(meta, level, &candidate, &matched);
+        if (!s.ok()) {
+          return s;
+        }
+        if (matched) {
+          prefer_candidate(candidate, &best_candidate, &has_best_candidate);
+        }
+      }
+      if (has_best_candidate) {
+        plan->candidates.push_back(best_candidate);
+        return Status::OK();
       }
     }
   }

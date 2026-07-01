@@ -15,8 +15,13 @@ struct SSMetaData
       : refs(0), 
         allowed_seeks(1 << 30), 
         version_no(0), 
+        level(0),
         kv_count(0)
   {
+    L0.parallel_no = 0;
+    L0.version_no = 0;
+    LBAInfo.lba_start_ = 0;
+    LBAInfo.lba_end_ = 0;
     LBAInfo.lba_count_ = 0;
     LBAInfo.lba_offset_ = 0;
   }

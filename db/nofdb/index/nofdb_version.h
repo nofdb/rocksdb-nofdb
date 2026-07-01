@@ -73,6 +73,7 @@ class NoFDBVersion : public RefCounter {
   std::array<std::vector<SSMetaData*>, NoFDBConfig::level_count> ss_;
   std::array<std::vector<SSMetaData*>, NoFDBConfig::level_count> ss_d_;
   std::vector<SSMetaData*> l0_read_order_;
+  std::array<bool, NoFDBConfig::level_count> level_range_overlap_;
   std::pair<uint64_t, uint64_t> ss_deleted_range_;
   // Parent
   NoFDBVersionSet* vset_;
