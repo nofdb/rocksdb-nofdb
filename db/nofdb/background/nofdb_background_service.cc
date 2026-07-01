@@ -96,6 +96,12 @@ Status NoFDBBackgroundService::Start() {
 }
 
 void NoFDBBackgroundService::DrainAndStop() {
+  NoFDBImpl* local_db = db();
+  if (local_db != nullptr) {
+    MutexLock lock(&local_db->mutex_);
+    local_db->shutdown_ = true;
+  }
+
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& worker : workers_) {

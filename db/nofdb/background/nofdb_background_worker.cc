@@ -110,8 +110,8 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
     const bool drain_commit =
         main_worker_ && service_ != nullptr &&
         service_->HasMetadataCommitWork(worker_id_);
-    const bool drain_l0 = service_ok && HasLocalL0Work();
-    const bool drain_ln = service_ok && HasLocalLNWork();
+    const bool drain_l0 = !stop_requested && service_ok && HasLocalL0Work();
+    const bool drain_ln = !stop_requested && service_ok && HasLocalLNWork();
     const bool drain_flush =
         service_ok && (HasLocalFlushWork() || HasAssignedSealedEpochs());
     if (stop_requested && !drain_commit && !drain_l0 && !drain_ln &&
@@ -137,7 +137,7 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
     // background range work is not admitted while foreground-visible flush or
     // metadata drain work exists.
     const bool allow_background_range_start =
-        service_ok && !foreground_pressure;
+        !stop_requested && service_ok && !foreground_pressure;
     if (main_worker_ && allow_background_range_start && !HasLocalL0Work() &&
         service_ != nullptr &&
         service_->MaybeRequestL0IdleCompaction()) {
