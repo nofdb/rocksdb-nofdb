@@ -39,6 +39,7 @@ class SSTableIndexCompressed : public Iterator {
   void Prev() override;
   void Seek(const Slice& target) override;
   int LookupValueLocation(const Slice& key, IndexValueMap* out) const;
+  size_t EntryCount() const { return _index.Size(); }
 
   bool Valid() const override {
     return _status.ok() && _current < _data_size &&

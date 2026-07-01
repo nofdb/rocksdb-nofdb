@@ -1,6 +1,8 @@
 #include "db/nofdb/index/nofdb_version.h"
 
 #include <algorithm>
+#include <atomic>
+#include <iostream>
 
 #include "db/nofdb/index/nofdb_version_set.h"
 #include "db/nofdb/table/nofdb_index_compressed.h"
@@ -216,6 +218,74 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
     return Status::OK();
   };
 
+  auto emit_empty_plan_debug = [&]() {
+    static std::atomic<uint32_t> emitted{0};
+    const uint32_t current = emitted.fetch_add(1, std::memory_order_relaxed);
+    if (current >= 64) {
+      return;
+    }
+
+    std::cerr << "NoFDB read plan empty detail:"
+              << " key=" << key.ToString()
+              << " internal_key_size=" << internal_key.size();
+    for (uint8_t level = 0; level < NoFDBConfig::level_count; ++level) {
+      size_t cover_count = 0;
+      size_t index_hit_count = 0;
+      size_t index_miss_count = 0;
+      size_t null_index_count = 0;
+      size_t printed = 0;
+      const std::vector<SSMetaData*>& tables =
+          (level == 0 && !l0_read_order_.empty()) ? l0_read_order_
+                                                   : ss_[level];
+      std::cerr << " level" << static_cast<uint32_t>(level)
+                << "_files=" << tables.size()
+                << "_overlap_flag="
+                << (level_range_overlap_[level] ? 1 : 0);
+      for (const SSMetaData* meta : tables) {
+        if (!table_covers_key(meta)) {
+          continue;
+        }
+        ++cover_count;
+        int judge = NOT_FOUND;
+        if (meta == nullptr || meta->runtime_index == nullptr) {
+          ++null_index_count;
+        } else {
+          IndexValueMap location;
+          judge = meta->runtime_index->LookupValueLocation(internal_key,
+                                                           &location);
+          if (judge == NOT_FOUND) {
+            ++index_miss_count;
+          } else {
+            ++index_hit_count;
+          }
+        }
+        if (printed < 4 && meta != nullptr) {
+          std::cerr << " cover" << static_cast<uint32_t>(level) << "."
+                    << printed
+                    << "={ss=" << meta->version_no
+                    << ",kv=" << meta->kv_count
+                    << ",idx="
+                    << (meta->runtime_index != nullptr
+                            ? meta->runtime_index->EntryCount()
+                            : 0)
+                    << ",judge=" << judge
+                    << ",smallest=" << meta->smallest.user_key().ToString()
+                    << ",largest=" << meta->largest.user_key().ToString()
+                    << ",lba_start=" << meta->LBAInfo.lba_start_
+                    << ",lba_count=" << meta->LBAInfo.lba_count_
+                    << "}";
+          ++printed;
+        }
+      }
+      std::cerr << " level" << static_cast<uint32_t>(level)
+                << "_cover=" << cover_count
+                << "_index_hit=" << index_hit_count
+                << "_index_miss=" << index_miss_count
+                << "_null_index=" << null_index_count;
+    }
+    std::cerr << std::endl;
+  };
+
   for (SSMetaData* meta : l0_read_order_) {
     if (!table_covers_key(meta)) {
       continue;
@@ -297,6 +367,10 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
         return Status::OK();
       }
     }
+  }
+
+  if (plan->candidates.empty()) {
+    emit_empty_plan_debug();
   }
 
   return Status::OK();
