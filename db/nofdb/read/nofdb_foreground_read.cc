@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <utility>
 
@@ -620,6 +621,30 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
   RecordForegroundReadLatency(NoFDBForegroundReadLatencyStage::kReadPlanBuild,
                               read_plan_start, read_plan_end);
   if (!status.ok()) {
+    if (status.IsNotFound()) {
+      const NoFDBForegroundOwnerState* owner =
+          GetForegroundOwner(static_cast<uint32_t>(thread_id));
+      std::cerr << "NoFDB foreground read miss detail:"
+                << " key=" << ticket->key_storage_
+                << " owner=" << thread_id
+                << " read_sequence=" << ticket->read_sequence_
+                << " memtable_refs=" << ticket->memtables_.size()
+                << " read_kv_cache_checked="
+                << (ticket->read_kv_cache_checked_ ? 1 : 0)
+                << " read_kv_cache_missed="
+                << (ticket->read_kv_cache_missed_ ? 1 : 0);
+      if (owner != nullptr) {
+        std::cerr << " owner_next_sequence=" << owner->next_sequence
+                  << " owner_sequence_limit=" << owner->sequence_limit
+                  << " active_mem_epoch=" << owner->active.mem_epoch_id
+                  << " sealed_epochs=" << owner->sealed_epochs.size();
+        if (owner->active.memtable != nullptr) {
+          std::cerr << " active_memtable_bytes="
+                    << owner->active.memtable->GetInternalSize();
+        }
+      }
+      std::cerr << " status=" << status.ToString() << std::endl;
+    }
     ReleaseForegroundReadRefs(ticket);
     ticket->ResetAfterReap();
     return status;
