@@ -145,8 +145,10 @@ private:
                    const Slice& value) {
     op_ = kPut;
     owner_thread_id_ = owner_thread_id;
-    key_ = key;
-    value_ = value;
+    key_storage_.assign(key.data(), key.size());
+    value_storage_.assign(value.data(), value.size());
+    key_ = Slice(key_storage_);
+    value_ = Slice(value_storage_);
     read_value_ = nullptr;
     read_trace_requested_ = false;
     read_trace_snapshot_.Reset();
@@ -161,7 +163,9 @@ private:
   void ResetForDelete(uint64_t owner_thread_id, const Slice& key) {
     op_ = kDelete;
     owner_thread_id_ = owner_thread_id;
-    key_ = key;
+    key_storage_.assign(key.data(), key.size());
+    value_storage_.clear();
+    key_ = Slice(key_storage_);
     value_ = Slice();
     read_value_ = nullptr;
     read_trace_requested_ = false;
@@ -179,7 +183,9 @@ private:
     op_ = kGet;
     owner_thread_id_ = owner_thread_id;
     read_options_ = options;
-    key_ = key;
+    key_storage_.assign(key.data(), key.size());
+    value_storage_.clear();
+    key_ = Slice(key_storage_);
     value_ = Slice();
     read_value_ = value;
     read_trace_snapshot_.Reset();
@@ -195,6 +201,8 @@ private:
     op_ = kPut;
     key_ = Slice();
     value_ = Slice();
+    key_storage_.clear();
+    value_storage_.clear();
     read_options_ = ReadOptions();
     read_value_ = nullptr;
     owner_thread_id_ = 0;
@@ -218,6 +226,8 @@ private:
   ReadOptions read_options_;
   Slice key_;
   Slice value_;
+  std::string key_storage_;
+  std::string value_storage_;
   std::string* read_value_ = nullptr;
   NoFDBForegroundReadTicket read_ticket_;
   bool read_trace_requested_ = false;
