@@ -5,7 +5,6 @@
 
 #include "db/nofdb/background/nofdb_background_worker.h"
 #include "db/nofdb/nofdb_impl.h"
-#include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -96,12 +95,6 @@ Status NoFDBBackgroundService::Start() {
 }
 
 void NoFDBBackgroundService::DrainAndStop() {
-  NoFDBImpl* local_db = db();
-  if (local_db != nullptr) {
-    MutexLock lock(&local_db->mutex_);
-    local_db->shutdown_ = true;
-  }
-
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& worker : workers_) {

@@ -114,6 +114,7 @@ NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
 NoFDBImpl::~NoFDBImpl() 
 {
   NOFDB_LOG_INFO("INFO: Shutting down NoFDB\n");
+  shutdown_.store(true, std::memory_order_release);
   StopQueuedForegroundWorkers();
   if (NoFDBConfig::wal_buffered_nvmeof_enabled) {
     for (auto& state_holder : owner_runtime_states_) {
@@ -686,6 +687,7 @@ Status NoFDBImpl::Open(
 
 Status NoFDBImpl::Close() {
   NOFDB_LOG_INFO("INFO: Closing: waiting for background jobs to finish\n");
+  shutdown_.store(true, std::memory_order_release);
   StopQueuedForegroundWorkers();
   if (background_service_ != nullptr) {
     background_service_->DrainAndStop();
@@ -702,6 +704,7 @@ Status NoFDBImpl::DestroyDB(const std::string& dbname,
   NoFDBImpl* impl = new NoFDBImpl(reset_options, dbname);
   NOFDB_LOG_INFO("INFO: Attempting explicit destructive NoFDB reset...\n");
   Status status = impl->Recover();
+  impl->shutdown_.store(true, std::memory_order_release);
   impl->StopQueuedForegroundWorkers();
   if (impl->background_service_ != nullptr) {
     impl->background_service_->DrainAndStop();

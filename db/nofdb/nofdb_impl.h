@@ -742,7 +742,7 @@ public:
   // where is this port namespace?
   port::Mutex mutex_;
   port::Mutex meta_mutex_;
-  bool shutdown_;
+  std::atomic<bool> shutdown_;
   Status bg_error_;
   std::mutex foreground_read_mu_;
   std::vector<std::unique_ptr<ForegroundReadThreadState>> foreground_read_threads_;
