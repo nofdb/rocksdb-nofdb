@@ -193,6 +193,29 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
     }
   };
 
+  auto scan_level_for_best_candidate =
+      [&](uint8_t level, NoFDBReadCandidate* best,
+          bool* has_best) -> Status {
+    if (best == nullptr || has_best == nullptr) {
+      return Status::InvalidArgument("NoFDB read candidate fallback state null");
+    }
+    for (SSMetaData* meta : ss_[level]) {
+      if (!table_covers_key(meta)) {
+        continue;
+      }
+      NoFDBReadCandidate candidate;
+      bool matched = false;
+      Status s = lookup_table_candidate(meta, level, &candidate, &matched);
+      if (!s.ok()) {
+        return s;
+      }
+      if (matched) {
+        prefer_candidate(candidate, best, has_best);
+      }
+    }
+    return Status::OK();
+  };
+
   for (SSMetaData* meta : l0_read_order_) {
     if (!table_covers_key(meta)) {
       continue;
@@ -218,20 +241,45 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
           vset_->icmp_.user_comparator(), ss_[level], key);
       if (!level_range_overlap_[level]) {
         if (index >= sstable_nrs) {
+          NoFDBReadCandidate best_candidate;
+          bool has_best_candidate = false;
+          Status s = scan_level_for_best_candidate(
+              level, &best_candidate, &has_best_candidate);
+          if (!s.ok()) {
+            return s;
+          }
+          if (has_best_candidate) {
+            plan->candidates.push_back(best_candidate);
+            return Status::OK();
+          }
           continue;
         }
         SSMetaData* meta = ss_[level][index];
-        if (!table_covers_key(meta)) {
-          continue;
+        if (table_covers_key(meta)) {
+          NoFDBReadCandidate candidate;
+          bool matched = false;
+          Status s = lookup_table_candidate(meta, level, &candidate, &matched);
+          if (!s.ok()) {
+            return s;
+          }
+          if (matched) {
+            plan->candidates.push_back(candidate);
+            return Status::OK();
+          }
         }
-        NoFDBReadCandidate candidate;
-        bool matched = false;
-        Status s = lookup_table_candidate(meta, level, &candidate, &matched);
+        // The fast path above assumes that this level is strictly ordered and
+        // non-overlapping. Compaction metadata can transiently violate that
+        // assumption, so a fast-path miss must fall back to an exhaustive range
+        // scan before reporting NotFound.
+        NoFDBReadCandidate best_candidate;
+        bool has_best_candidate = false;
+        Status s = scan_level_for_best_candidate(
+            level, &best_candidate, &has_best_candidate);
         if (!s.ok()) {
           return s;
         }
-        if (matched) {
-          plan->candidates.push_back(candidate);
+        if (has_best_candidate) {
+          plan->candidates.push_back(best_candidate);
           return Status::OK();
         }
         continue;
@@ -239,19 +287,10 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
 
       NoFDBReadCandidate best_candidate;
       bool has_best_candidate = false;
-      for (SSMetaData* meta : ss_[level]) {
-        if (!table_covers_key(meta)) {
-          continue;
-        }
-        NoFDBReadCandidate candidate;
-        bool matched = false;
-        Status s = lookup_table_candidate(meta, level, &candidate, &matched);
-        if (!s.ok()) {
-          return s;
-        }
-        if (matched) {
-          prefer_candidate(candidate, &best_candidate, &has_best_candidate);
-        }
+      Status s = scan_level_for_best_candidate(
+          level, &best_candidate, &has_best_candidate);
+      if (!s.ok()) {
+        return s;
       }
       if (has_best_candidate) {
         plan->candidates.push_back(best_candidate);
