@@ -342,6 +342,8 @@ void NoFDBImpl::CompleteForegroundReadTicket(NoFDBForegroundReadTicket* ticket,
     if (owner != nullptr) {
       std::cerr << " owner_next_sequence=" << owner->next_sequence
                 << " owner_sequence_limit=" << owner->sequence_limit
+                << " owner_applied_sequence="
+                << owner->applied_sequence.load(std::memory_order_acquire)
                 << " active_mem_epoch=" << owner->active.mem_epoch_id
                 << " sealed_epochs=" << owner->sealed_epochs.size();
       if (owner->active.memtable != nullptr) {
@@ -663,6 +665,8 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
       if (owner != nullptr) {
         std::cerr << " owner_next_sequence=" << owner->next_sequence
                   << " owner_sequence_limit=" << owner->sequence_limit
+                  << " owner_applied_sequence="
+                  << owner->applied_sequence.load(std::memory_order_acquire)
                   << " active_mem_epoch=" << owner->active.mem_epoch_id
                   << " sealed_epochs=" << owner->sealed_epochs.size();
         if (owner->active.memtable != nullptr) {

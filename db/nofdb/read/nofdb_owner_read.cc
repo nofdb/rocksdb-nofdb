@@ -87,7 +87,7 @@ Status NoFDBImpl::CaptureOwnerPointReadRefs(
     }
     current->Ref();
     *version = current;
-    *sequence = versions_->LastSequence();
+    *sequence = owner->applied_sequence.load(std::memory_order_acquire);
   }
 
   return Status::OK();

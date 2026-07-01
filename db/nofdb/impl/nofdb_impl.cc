@@ -597,6 +597,7 @@ Status NoFDBImpl::Recover()
               ? owner_wal_state->active_generation -
                     owner_wal_state->replay_start_generation + 1
               : 1;
+      owner->applied_sequence.store(owner_seq, std::memory_order_release);
       max_seq = std::max(max_seq, owner_seq);
     }
     if (!status.ok()) {

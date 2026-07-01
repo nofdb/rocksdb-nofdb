@@ -1009,6 +1009,10 @@ Status NoFDBImpl::ProcessQueuedForegroundBufferedWrites(
       NoFDBConfig::wal_buffer_page_size);
   Status mem_status = fg_ctx.memtable->ApplyBatch(
       WriteOptions(), pending.records.data(), pending.records.size());
+  if (mem_status.ok() && !pending.records.empty()) {
+    owner->applied_sequence.store(pending.records.back().sequence,
+                                  std::memory_order_release);
+  }
   fg_ctx.epoch_guard.Reset();
   for (NoFDBQueuedForegroundTicket* ticket : pending.tickets) {
     CompleteQueuedTicket(ticket, mem_status);
@@ -1367,6 +1371,10 @@ Status NoFDBImpl::SubmitQueuedForegroundBatch(
   }
   outstanding.mem_status = fg_ctx.memtable->ApplyBatch(
       WriteOptions(), pending.records.data(), pending.records.size());
+  if (outstanding.mem_status.ok() && !pending.records.empty()) {
+    owner->applied_sequence.store(pending.records.back().sequence,
+                                  std::memory_order_release);
+  }
   if (trace_enabled) {
     memtable_apply_end_ns = NoFDBForegroundReadTraceNowNs();
   }

@@ -130,6 +130,7 @@ struct NoFDBForegroundOwnerState {
   uint64_t next_wal_epoch_id = 2;
   uint64_t next_sequence = 0;
   uint64_t sequence_limit = 0;
+  std::atomic<uint64_t> applied_sequence{0};
 };
 
 }  // namespace ROCKSDB_NAMESPACE
