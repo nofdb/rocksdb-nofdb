@@ -596,7 +596,11 @@ Status NoFDBL0CompactionTask::AdvanceMergeAndWrite(
   }
 
   bool drop = false;
-  s = ShouldDropCurrentEntry(merge_cursor_.key(), &drop);
+  bool switch_user_key = false;
+  std::string next_user_key;
+  SequenceNumber next_last_sequence_for_key = kMaxSequenceNumber;
+  s = ShouldDropCurrentEntry(merge_cursor_.key(), &drop, &switch_user_key,
+                             &next_user_key, &next_last_sequence_for_key);
   if (!s.ok()) {
     return s;
   }
@@ -618,6 +622,8 @@ Status NoFDBL0CompactionTask::AdvanceMergeAndWrite(
   if (!s.ok()) {
     return s;
   }
+  CommitDropState(switch_user_key, &next_user_key,
+                  next_last_sequence_for_key);
   *made_progress = true;
   return Status::OK();
 }
@@ -753,37 +759,50 @@ Status NoFDBL0CompactionTask::MarkInputsDead(bool physical_reclaim) {
   return Status::OK();
 }
 
-Status NoFDBL0CompactionTask::ShouldDropCurrentEntry(const Slice& key,
-                                                     bool* drop) {
-  if (drop == nullptr) {
+Status NoFDBL0CompactionTask::ShouldDropCurrentEntry(
+    const Slice& key, bool* drop, bool* switch_user_key,
+    std::string* next_user_key, SequenceNumber* next_last_sequence_for_key) {
+  if (drop == nullptr || switch_user_key == nullptr ||
+      next_user_key == nullptr || next_last_sequence_for_key == nullptr) {
     return Status::InvalidArgument("NoFDB L0 drop output is null");
   }
   *drop = false;
+  *switch_user_key = false;
+  next_user_key->clear();
+  *next_last_sequence_for_key = kMaxSequenceNumber;
   ParsedInternalKey ikey;
   Status s = ParseInternalKey(key, &ikey, false);
   if (!s.ok()) {
-    current_user_key_.clear();
-    has_current_user_key_ = false;
-    last_sequence_for_key_ = kMaxSequenceNumber;
     return Status::Corruption("invalid internal key during NoFDB L0 compaction");
   }
 
   const Comparator* ucmp = db_->versions_->icmp_.user_comparator();
+  SequenceNumber previous_sequence_for_key = last_sequence_for_key_;
   if (!has_current_user_key_ ||
       ucmp->Compare(ikey.user_key, Slice(current_user_key_)) != 0) {
-    current_user_key_.assign(ikey.user_key.data(), ikey.user_key.size());
-    has_current_user_key_ = true;
-    last_sequence_for_key_ = kMaxSequenceNumber;
+    next_user_key->assign(ikey.user_key.data(), ikey.user_key.size());
+    *switch_user_key = true;
+    previous_sequence_for_key = kMaxSequenceNumber;
   }
 
-  if (last_sequence_for_key_ <= min_sequence_) {
+  if (previous_sequence_for_key <= min_sequence_) {
     *drop = true;
   } else if (ikey.type == kTypeDeletion && ikey.sequence <= min_sequence_ &&
              IsBaseLevelForKey(ikey.user_key)) {
     *drop = true;
   }
-  last_sequence_for_key_ = ikey.sequence;
+  *next_last_sequence_for_key = ikey.sequence;
   return Status::OK();
+}
+
+void NoFDBL0CompactionTask::CommitDropState(
+    bool switch_user_key, std::string* next_user_key,
+    SequenceNumber next_last_sequence_for_key) {
+  if (switch_user_key && next_user_key != nullptr) {
+    current_user_key_.swap(*next_user_key);
+    has_current_user_key_ = true;
+  }
+  last_sequence_for_key_ = next_last_sequence_for_key;
 }
 
 bool NoFDBL0CompactionTask::IsBaseLevelForKey(const Slice& user_key) {

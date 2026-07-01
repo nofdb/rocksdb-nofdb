@@ -109,7 +109,12 @@ class NoFDBL0CompactionTask {
   Status SubmitMetadataCommit();
   Status ApplyPendingLevelTransfers();
   Status MarkInputsDead(bool physical_reclaim);
-  Status ShouldDropCurrentEntry(const Slice& key, bool* drop);
+  Status ShouldDropCurrentEntry(const Slice& key, bool* drop,
+                                bool* switch_user_key,
+                                std::string* next_user_key,
+                                SequenceNumber* next_last_sequence_for_key);
+  void CommitDropState(bool switch_user_key, std::string* next_user_key,
+                       SequenceNumber next_last_sequence_for_key);
   bool IsBaseLevelForKey(const Slice& user_key);
   void Finish(const Status& status, NoFDBBackgroundIO* io);
   void Fail(const Status& status, NoFDBBackgroundIO* io);
