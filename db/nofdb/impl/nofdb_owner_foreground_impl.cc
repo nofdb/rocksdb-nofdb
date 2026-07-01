@@ -340,6 +340,7 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
       owner->active.published_epoch.load(std::memory_order_acquire);
   if (old_epoch != nullptr) {
     old_epoch->StopAccepting();
+    old_epoch->WaitUntilDrained();
   }
   if (owner->sealed_epochs.full()) {
     if (old_epoch != nullptr) {
@@ -353,6 +354,9 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
 #endif
     replacement_mem->Unref();
     return Status::Busy("NoFDB owner sealed MemTable queue is full");
+  }
+  if (owner->active.memtable != nullptr) {
+    owner->active.memtable->MarkImmutable();
   }
 
   NoFDBSealedMemtableEpoch sealed;

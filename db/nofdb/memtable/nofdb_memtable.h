@@ -30,11 +30,15 @@ class NoFDBMemtable : public RefCounter {
   bool Get(const ReadOptions& options, const LookupKey& key, std::string* value,
            Status* s, SequenceNumber* seq = nullptr);
   bool ShouldScheduleFlush();
+  void MarkImmutable();
   InternalIterator* NewIterator(const ReadOptions& options = ReadOptions());
 
   // not thread safe
   inline uint64_t GetInternalSize() {
     return this->_mem->GetMemTable()->get_data_size();
+  }
+  inline uint64_t GetEntryCount() {
+    return this->_mem->GetMemTable()->num_entries();
   }
 
   inline ColumnFamilyMemTables* GetColumnFamilyMemTable(){ return _mem; }

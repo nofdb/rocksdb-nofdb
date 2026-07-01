@@ -109,6 +109,10 @@ bool NoFDBMemtable::ShouldScheduleFlush() {
   return current_size > allowed_size;
 }
 
+void NoFDBMemtable::MarkImmutable() {
+  _mem->GetMemTable()->MarkImmutable();
+}
+
 InternalIterator* NoFDBMemtable::NewIterator(const ReadOptions& options) {
   return _mem->GetMemTable()->NewIterator(options, &_arena);
 }

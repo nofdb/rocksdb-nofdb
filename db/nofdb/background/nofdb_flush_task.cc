@@ -362,6 +362,14 @@ Status NoFDBFlushEpochTask::BuildReadySSTableIfPossible(
     return s;
   }
   if (!epoch->iterator->Valid()) {
+    const uint64_t entry_count =
+        epoch->sealed->memtable == nullptr
+            ? 0
+            : epoch->sealed->memtable->GetEntryCount();
+    if (entry_count != 0) {
+      return Status::Corruption(
+          "NoFDB flush iterator is empty for a non-empty MemTable");
+    }
     epoch->iterator_exhausted = true;
     return Status::OK();
   }
@@ -687,6 +695,7 @@ Status NoFDBFlushEpochTask::SubmitMetadataCommit(
     epoch->l0_version_no = db_->versions_->NewSSNumberL0();
     epoch->l0_version_assigned = true;
   }
+  uint32_t added_definitions = 0;
   for (auto& meta : epoch->committed_metas) {
     if (meta.LBAInfo.lba_offset_ == 0) {
       continue;
@@ -696,6 +705,15 @@ Status NoFDBFlushEpochTask::SubmitMetadataCommit(
     }
     meta.L0.version_no = epoch->l0_version_no;
     epoch->edit->AddSSDefinition(0, meta);
+    ++added_definitions;
+  }
+  const uint64_t entry_count =
+      epoch->sealed->memtable == nullptr
+          ? 0
+          : epoch->sealed->memtable->GetEntryCount();
+  if (entry_count != 0 && added_definitions == 0) {
+    return Status::Corruption(
+        "NoFDB flush would commit a non-empty MemTable without SSTables");
   }
   Status s = db_->CaptureOwnerWALStateForMetadata(epoch->edit.get());
   if (!s.ok()) {
