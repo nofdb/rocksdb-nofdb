@@ -143,6 +143,7 @@ void NoFDBBackgroundWorker::ThreadMain(std::promise<Status> start_status) {
         service_->MaybeRequestL0IdleCompaction()) {
       progress = true;
     }
+    progress |= AdvanceRuntimeIndexRebuildTask(allow_background_range_start);
     progress |= AdvanceL0Tasks(allow_background_range_start);
     progress |= AdvanceLNTasks(allow_background_range_start);
     progress |= AdvanceMetadataCommitTasks(4);
@@ -305,6 +306,27 @@ bool NoFDBBackgroundWorker::AdvanceMetadataCommitTasks(uint32_t budget) {
     }
   }
   return true;
+}
+
+bool NoFDBBackgroundWorker::AdvanceRuntimeIndexRebuildTask(bool allow_start) {
+  if (!main_worker_ || !allow_start || service_ == nullptr) {
+    return false;
+  }
+  NoFDBImpl* db = service_->db();
+  if (db == nullptr) {
+    return false;
+  }
+  const auto should_yield = [this]() {
+    return stop_requested_.load(std::memory_order_acquire) ||
+           service_ == nullptr || !service_->fatal_error().ok() ||
+           HasForegroundDrainWork();
+  };
+  const bool progress =
+      db->TryAdvanceRuntimeIndexBackgroundRebuild(worker_id_, should_yield);
+  if (progress && stats_ != nullptr) {
+    stats_->RecordWorkerTaskStep();
+  }
+  return progress;
 }
 
 bool NoFDBBackgroundWorker::HasLocalFlushWork() const {

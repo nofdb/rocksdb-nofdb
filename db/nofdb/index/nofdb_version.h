@@ -27,6 +27,7 @@ class NoFDBL0CompactionTask;
 class NoFDBL0ReclaimTask;
 class NoFDBLNCompactionTask;
 class NoFDBLNReclaimTask;
+class NoFDBRecoveryIO;
 
 enum class NoFDBVersionTag : uint32_t {
   kComparator = 1,
@@ -49,7 +50,8 @@ class NoFDBVersion : public RefCounter {
  public:
   void Clear();
   Status BuildPointReadPlan(const ReadOptions& options, const LookupKey& key,
-                            NoFDBReadPlan* plan);
+                            NoFDBReadPlan* plan,
+                            NoFDBRecoveryIO* runtime_index_reader = nullptr);
   bool IsSSTableLive(uint8_t level, uint64_t ss_number) const;
   void GetOverlappingInputs(uint8_t level, const InternalKey* begin,
                             const InternalKey* end,

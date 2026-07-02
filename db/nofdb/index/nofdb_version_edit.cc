@@ -1,5 +1,7 @@
 #include "db/nofdb/index/nofdb_version_edit.h"
 
+#include <atomic>
+
 #include "db/nofdb/index/nofdb_version.h"
 #include "db/nofdb/meta/nofdb_metadata.h"
 #include "db/nofdb/nofdb_config_default.h"
@@ -46,7 +48,9 @@ void NoFDBVersionEdit::AddSSDefinition(const uint8_t level,
   SSMetaData::SetLBAOffset(&f, meta.LBAInfo.lba_offset_);
   f.smallest = meta.smallest;
   f.largest = meta.largest;
-  f.runtime_index = meta.runtime_index;
+  f.runtime_index = std::atomic_load_explicit(&meta.runtime_index,
+                                              std::memory_order_acquire);
+  f.runtime_index_mutex = meta.runtime_index_mutex;
   //NOFDB_LOG_DEBUG("DEBUG: Adding SSTable %lu %lu %lu \n", f.version_no, f.LBAInfo.lba_start_, f.LBAInfo.lba_offset_);
   new_ss_.push_back(std::make_pair(level, f));
 }

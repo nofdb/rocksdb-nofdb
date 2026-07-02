@@ -5,7 +5,9 @@
 #include "db/nofdb/table/nofdb_index_compressed.h"
 // boost lockfree header
 #include <boost/lockfree/queue.hpp>
+#include <atomic>
 #include <memory>
+#include <mutex>
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -16,7 +18,8 @@ struct SSMetaData
         allowed_seeks(1 << 30), 
         version_no(0), 
         level(0),
-        kv_count(0)
+        kv_count(0),
+        runtime_index_mutex(std::make_shared<std::mutex>())
   {
     L0.parallel_no = 0;
     L0.version_no = 0;
@@ -48,7 +51,9 @@ struct SSMetaData
     mnew.kv_count = m.kv_count;
     mnew.smallest = m.smallest;
     mnew.largest = m.largest;
-    mnew.runtime_index = m.runtime_index;
+    mnew.runtime_index = std::atomic_load_explicit(
+        &m.runtime_index, std::memory_order_acquire);
+    mnew.runtime_index_mutex = m.runtime_index_mutex;
     
     return mnew;
   }
@@ -73,7 +78,9 @@ struct SSMetaData
     mnew.kv_count = m.kv_count;
     mnew.smallest = m.smallest;
     mnew.largest = m.largest;
-    mnew.runtime_index = m.runtime_index;
+    mnew.runtime_index = std::atomic_load_explicit(
+        &m.runtime_index, std::memory_order_acquire);
+    mnew.runtime_index_mutex = m.runtime_index_mutex;
     
     return mnew;
   }
@@ -119,6 +126,7 @@ struct SSMetaData
   InternalKey smallest;         // smallest internal key served by table
   InternalKey largest;          // largest internal key served by table
   std::shared_ptr<SSTableIndexCompressed> runtime_index;
+  std::shared_ptr<std::mutex> runtime_index_mutex;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

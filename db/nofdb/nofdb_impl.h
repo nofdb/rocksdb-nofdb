@@ -104,6 +104,13 @@ struct NoFDBRecoveryOpenStats {
   uint64_t wal_buffer_init_us = 0;
   uint64_t fresh_reset_us = 0;
   uint64_t version_manifest_recover_us = 0;
+  uint64_t manifest_recover_us = 0;
+  uint64_t runtime_index_rebuild_foreground_us = 0;
+  uint64_t runtime_index_rebuild_submit_us = 0;
+  uint64_t runtime_index_rebuild_background_us = 0;
+  uint64_t runtime_index_rebuild_count = 0;
+  bool runtime_index_rebuild_requested = false;
+  bool runtime_index_rebuild_done = false;
   uint64_t wal_replay_us = 0;
   uint64_t background_flow_us = 0;
   uint64_t recover_total_us = 0;
@@ -734,6 +741,9 @@ public:
   void PrintSSTableStats();
   void PrintWALStats();
   void PrintIODistrStats();
+  void RequestRuntimeIndexBackgroundRebuild();
+  bool TryAdvanceRuntimeIndexBackgroundRebuild(
+      uint32_t worker_id, const std::function<bool()>& should_yield);
 
   // Should remain constant after construction
   const DBOptions options_;
@@ -758,6 +768,11 @@ public:
   SpinLock* _lock_imm_and_version_ref;
   SpinLock* _get_and_put_ref;
   NoFDBRecoveryOpenStats recovery_open_stats_;
+  std::atomic<bool> runtime_index_rebuild_requested_{false};
+  std::atomic<bool> runtime_index_rebuild_running_{false};
+  std::atomic<bool> runtime_index_rebuild_done_{false};
+  std::atomic<uint64_t> runtime_index_rebuild_background_us_{0};
+  std::atomic<uint64_t> runtime_index_rebuild_count_{0};
 
   // Owner-local foreground write lifecycle state.
   uint32_t foreground_owner_count_{0};

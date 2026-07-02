@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "db/dbformat.h"
@@ -88,7 +89,16 @@ class NoFDBVersionSet {
       const NoFDBWALRecoveredState* owner_wal_state = nullptr);
   Status RecoverReadOnly(
       const nofdb_metadata::NoFDBMetadataRecoveredState& state);
-  Status RebuildRuntimeIndexes(::NoFClient* nof_client);
+  Status EnsureRuntimeIndexForMeta(
+      SSMetaData* meta, NoFDBRecoveryIO* reader,
+      const std::function<bool()>& should_yield = std::function<bool()>());
+  Status RebuildOneRuntimeIndex(
+      ::NoFClient* nof_client, uint64_t* rebuilt_count = nullptr,
+      const std::function<bool()>& should_yield = std::function<bool()>());
+  Status RebuildRuntimeIndexes(::NoFClient* nof_client,
+                               uint64_t* rebuilt_count = nullptr,
+                               const std::function<bool()>& should_yield =
+                                   std::function<bool()>());
   const NoFDBWALRecoveredState& recovered_wal_state() const {
     return recovered_wal_state_;
   }
@@ -215,7 +225,9 @@ class NoFDBVersionSet {
                                   uint64_t* next_l0_ss_number,
                                   uint64_t owner_state_epoch,
                                   NoFDBWALRecoveredState* owner_wal_state);
-  Status BuildRuntimeIndexForMeta(SSMetaData* meta, NoFDBRecoveryIO* reader);
+  Status BuildRuntimeIndexForMeta(
+      SSMetaData* meta, NoFDBRecoveryIO* reader,
+      const std::function<bool()>& should_yield = std::function<bool()>());
   NoFDBVersion dummy_versions_;
   NoFDBVersion* current_;
   const InternalKeyComparator icmp_;

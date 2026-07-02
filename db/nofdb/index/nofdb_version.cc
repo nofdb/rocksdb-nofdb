@@ -94,7 +94,8 @@ bool NoFDBVersion::IsSSTableLive(uint8_t level, uint64_t ss_number) const {
 
 Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
                                         const LookupKey& lkey,
-                                        NoFDBReadPlan* plan) {
+                                        NoFDBReadPlan* plan,
+                                        NoFDBRecoveryIO* runtime_index_reader) {
   (void)options;
   if (plan == nullptr) {
     return Status::InvalidArgument("NoFDB read plan is null");
@@ -119,13 +120,29 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
     candidate.meta = meta;
     candidate.kind = NoFDBReadCandidateKind::kSSTRuntimeIndex;
 
-    if (meta == nullptr || meta->runtime_index == nullptr) {
-      return Status::Corruption("NoFDB live SST missing runtime index");
+    if (meta == nullptr) {
+      return Status::Corruption("NoFDB live SST metadata is null");
+    }
+    std::shared_ptr<SSTableIndexCompressed> runtime_index =
+        std::atomic_load_explicit(&meta->runtime_index,
+                                  std::memory_order_acquire);
+    if (runtime_index == nullptr) {
+      if (runtime_index_reader == nullptr) {
+        return Status::TryAgain("NoFDB live SST runtime index is not ready");
+      }
+      Status s = vset_->EnsureRuntimeIndexForMeta(meta, runtime_index_reader);
+      if (!s.ok()) {
+        return s;
+      }
+      runtime_index = std::atomic_load_explicit(&meta->runtime_index,
+                                                std::memory_order_acquire);
+    }
+    if (runtime_index == nullptr) {
+      return Status::Corruption("NoFDB live SST runtime index rebuild missing");
     }
 
     IndexValueMap location;
-    int judge = meta->runtime_index->LookupValueLocation(internal_key,
-                                                         &location);
+    int judge = runtime_index->LookupValueLocation(internal_key, &location);
     if (judge == NOT_FOUND) {
       return Status::OK();
     }
@@ -247,12 +264,16 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
         }
         ++cover_count;
         int judge = NOT_FOUND;
-        if (meta == nullptr || meta->runtime_index == nullptr) {
+        std::shared_ptr<SSTableIndexCompressed> runtime_index =
+            meta == nullptr
+                ? nullptr
+                : std::atomic_load_explicit(&meta->runtime_index,
+                                            std::memory_order_acquire);
+        if (runtime_index == nullptr) {
           ++null_index_count;
         } else {
           IndexValueMap location;
-          judge = meta->runtime_index->LookupValueLocation(internal_key,
-                                                           &location);
+          judge = runtime_index->LookupValueLocation(internal_key, &location);
           if (judge == NOT_FOUND) {
             ++index_miss_count;
           } else {
@@ -265,9 +286,8 @@ Status NoFDBVersion::BuildPointReadPlan(const ReadOptions& options,
                     << "={ss=" << meta->version_no
                     << ",kv=" << meta->kv_count
                     << ",idx="
-                    << (meta->runtime_index != nullptr
-                            ? meta->runtime_index->EntryCount()
-                            : 0)
+                    << (runtime_index != nullptr ? runtime_index->EntryCount()
+                                                 : 0)
                     << ",judge=" << judge
                     << ",smallest=" << meta->smallest.user_key().ToString()
                     << ",largest=" << meta->largest.user_key().ToString()

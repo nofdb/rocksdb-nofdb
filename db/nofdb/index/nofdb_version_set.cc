@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -1177,13 +1178,18 @@ Status NoFDBVersionSet::RemoveObsoleteZonesBySSNumber(const uint64_t ss_number){
   return Status::OK();
 }
 
-Status NoFDBVersionSet::BuildRuntimeIndexForMeta(SSMetaData* meta,
-                                                 NoFDBRecoveryIO* reader) {
+Status NoFDBVersionSet::BuildRuntimeIndexForMeta(
+    SSMetaData* meta, NoFDBRecoveryIO* reader,
+    const std::function<bool()>& should_yield) {
   if (meta == nullptr || reader == nullptr) {
     return Status::InvalidArgument("NoFDB runtime index rebuild input null");
   }
-  if (meta->runtime_index != nullptr) {
+  if (std::atomic_load_explicit(&meta->runtime_index,
+                                std::memory_order_acquire) != nullptr) {
     return Status::OK();
+  }
+  if (should_yield && should_yield()) {
+    return Status::Busy("NoFDB runtime index rebuild yielded before start");
   }
   if (lba_size_ == 0 || meta->LBAInfo.lba_offset_ == 0) {
     return Status::Corruption("NoFDB runtime index rebuild invalid SST size");
@@ -1225,6 +1231,10 @@ Status NoFDBVersionSet::BuildRuntimeIndexForMeta(SSMetaData* meta,
   uint64_t copied = 0;
   Status status = Status::OK();
   while (copied < table_bytes) {
+    if (should_yield && should_yield()) {
+      spdk_dma_free(buffer);
+      return Status::Busy("NoFDB runtime index rebuild yielded during read");
+    }
     const uint64_t remaining = table_bytes - copied;
     const uint32_t chunk =
         static_cast<uint32_t>(std::min<uint64_t>(remaining, max_read));
@@ -1236,6 +1246,10 @@ Status NoFDBVersionSet::BuildRuntimeIndexForMeta(SSMetaData* meta,
     }
     copied += chunk;
   }
+  if (should_yield && should_yield()) {
+    spdk_dma_free(buffer);
+    return Status::Busy("NoFDB runtime index rebuild yielded before decode");
+  }
 
   NoFDBSSTableView view;
   status = NoFDBSSTableFormat::Decode(
@@ -1246,32 +1260,119 @@ Status NoFDBVersionSet::BuildRuntimeIndexForMeta(SSMetaData* meta,
     return status;
   }
   std::shared_ptr<SSTableIndexCompressed> index(new SSTableIndexCompressed(
-      icmp_.user_comparator(), view, table_offset, lba_size_));
+      icmp_.user_comparator(), view, table_offset, lba_size_, should_yield));
   if (!index->ok()) {
+    Status index_status = index->status();
+    if (index_status.IsBusy()) {
+      return index_status;
+    }
     return Status::Corruption("NoFDB runtime index rebuild failed");
   }
-  meta->runtime_index = index;
+  std::atomic_store_explicit(&meta->runtime_index, index,
+                             std::memory_order_release);
   return Status::OK();
 }
 
-Status NoFDBVersionSet::RebuildRuntimeIndexes(::NoFClient* nof_client) {
+Status NoFDBVersionSet::EnsureRuntimeIndexForMeta(
+    SSMetaData* meta, NoFDBRecoveryIO* reader,
+    const std::function<bool()>& should_yield) {
+  if (meta == nullptr || reader == nullptr) {
+    return Status::InvalidArgument("NoFDB runtime index ensure input null");
+  }
+  if (std::atomic_load_explicit(&meta->runtime_index,
+                                std::memory_order_acquire) != nullptr) {
+    return Status::OK();
+  }
+  if (meta->runtime_index_mutex == nullptr) {
+    return Status::Corruption("NoFDB runtime index mutex missing");
+  }
+
+  std::lock_guard<std::mutex> guard(*meta->runtime_index_mutex);
+  if (std::atomic_load_explicit(&meta->runtime_index,
+                                std::memory_order_acquire) != nullptr) {
+    return Status::OK();
+  }
+  return BuildRuntimeIndexForMeta(meta, reader, should_yield);
+}
+
+Status NoFDBVersionSet::RebuildOneRuntimeIndex(
+    ::NoFClient* nof_client, uint64_t* rebuilt_count,
+    const std::function<bool()>& should_yield) {
   if (nof_client == nullptr) {
     return Status::InvalidArgument("NoFDB runtime index rebuild client null");
   }
+  if (rebuilt_count != nullptr) {
+    *rebuilt_count = 0;
+  }
+
+  SSMetaData* target = nullptr;
+  for (uint8_t level = 0; level < NoFDBConfig::level_count && target == nullptr;
+       ++level) {
+    for (SSMetaData* meta : current_->ss_[level]) {
+      if (meta != nullptr &&
+          std::atomic_load_explicit(&meta->runtime_index,
+                                    std::memory_order_acquire) == nullptr) {
+        target = meta;
+        break;
+      }
+    }
+  }
+  if (target == nullptr) {
+    return Status::OK();
+  }
+  if (should_yield && should_yield()) {
+    return Status::Busy("NoFDB runtime index rebuild yielded before prepare");
+  }
+
   NoFDBRecoveryIO reader(nof_client);
   Status status = reader.Prepare(1);
   if (!status.ok()) {
     return status;
   }
-  for (uint8_t level = 0; level < NoFDBConfig::level_count; ++level) {
-    for (SSMetaData* meta : current_->ss_[level]) {
-      status = BuildRuntimeIndexForMeta(meta, &reader);
-      if (!status.ok()) {
-        return status;
-      }
+  const bool missing_before =
+      std::atomic_load_explicit(&target->runtime_index,
+                                std::memory_order_acquire) == nullptr;
+  status = EnsureRuntimeIndexForMeta(target, &reader, should_yield);
+  Status finish_status = reader.Finish();
+  if (!status.ok()) {
+    return status;
+  }
+  if (!finish_status.ok()) {
+    return finish_status;
+  }
+  if (missing_before &&
+      std::atomic_load_explicit(&target->runtime_index,
+                                std::memory_order_acquire) != nullptr &&
+      rebuilt_count != nullptr) {
+    *rebuilt_count = 1;
+  }
+  return Status::OK();
+}
+
+Status NoFDBVersionSet::RebuildRuntimeIndexes(
+    ::NoFClient* nof_client, uint64_t* rebuilt_count,
+    const std::function<bool()>& should_yield) {
+  if (nof_client == nullptr) {
+    return Status::InvalidArgument("NoFDB runtime index rebuild client null");
+  }
+  if (rebuilt_count != nullptr) {
+    *rebuilt_count = 0;
+  }
+  for (;;) {
+    uint64_t one_rebuilt = 0;
+    Status status =
+        RebuildOneRuntimeIndex(nof_client, &one_rebuilt, should_yield);
+    if (!status.ok()) {
+      return status;
+    }
+    if (one_rebuilt == 0) {
+      break;
+    }
+    if (rebuilt_count != nullptr) {
+      *rebuilt_count += one_rebuilt;
     }
   }
-  return reader.Finish();
+  return Status::OK();
 }
 
 Status NoFDBVersionSet::Recover() {

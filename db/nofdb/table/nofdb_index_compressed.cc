@@ -35,7 +35,8 @@ bool NextEntryOffsetIsValid(const char* data, uint64_t data_size,
 
 SSTableIndexCompressed::SSTableIndexCompressed(
         const Comparator* comparator, NoFDBSSTableView view,
-        uint64_t addr_start, uint64_t lba_size) : _comparator(comparator),
+        uint64_t addr_start, uint64_t lba_size,
+        const std::function<bool()>& should_yield) : _comparator(comparator),
         _data(view.body_data()),
         _owned_data(view.data),
         _num_restarts(view.restart_count),
@@ -50,9 +51,18 @@ SSTableIndexCompressed::SSTableIndexCompressed(
     if (_num_restarts == 0 || _data == nullptr ||
         _restart_array_data == nullptr || _data_size == 0) {
       CorruptionError();
+    } else if (should_yield && should_yield()) {
+      _status = Status::Busy("NoFDB runtime index build yielded before parse");
     } else {
       this->SeekToFirst();
+      uint64_t parsed_entries = 0;
       while(this->Valid()){
+        if ((++parsed_entries & 0x3ff) == 0 && should_yield &&
+            should_yield()) {
+          _status =
+              Status::Busy("NoFDB runtime index build yielded during parse");
+          break;
+        }
         this->Next();
       }
     }

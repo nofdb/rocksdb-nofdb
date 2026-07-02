@@ -300,7 +300,75 @@ NoFIOEngineBreakdownStats NoFDBImpl::GetIOEngineBreakdownStatsForExport(
 }
 
 NoFDBRecoveryOpenStats NoFDBImpl::GetRecoveryOpenStats() const {
-  return recovery_open_stats_;
+  NoFDBRecoveryOpenStats stats = recovery_open_stats_;
+  stats.runtime_index_rebuild_background_us =
+      runtime_index_rebuild_background_us_.load(std::memory_order_acquire);
+  stats.runtime_index_rebuild_count =
+      runtime_index_rebuild_count_.load(std::memory_order_acquire);
+  stats.runtime_index_rebuild_requested =
+      stats.runtime_index_rebuild_requested ||
+      runtime_index_rebuild_requested_.load(std::memory_order_acquire) ||
+      runtime_index_rebuild_running_.load(std::memory_order_acquire) ||
+      stats.runtime_index_rebuild_background_us > 0;
+  stats.runtime_index_rebuild_done =
+      runtime_index_rebuild_done_.load(std::memory_order_acquire);
+  return stats;
+}
+
+void NoFDBImpl::RequestRuntimeIndexBackgroundRebuild() {
+  runtime_index_rebuild_done_.store(false, std::memory_order_release);
+  runtime_index_rebuild_count_.store(0, std::memory_order_release);
+  runtime_index_rebuild_background_us_.store(0, std::memory_order_release);
+  runtime_index_rebuild_requested_.store(true, std::memory_order_release);
+  recovery_open_stats_.runtime_index_rebuild_requested = true;
+}
+
+bool NoFDBImpl::TryAdvanceRuntimeIndexBackgroundRebuild(
+    uint32_t worker_id, const std::function<bool()>& should_yield) {
+  if (worker_id != 0 || versions_ == nullptr) {
+    return false;
+  }
+  if (!runtime_index_rebuild_requested_.load(std::memory_order_acquire) ||
+      runtime_index_rebuild_done_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  bool running = false;
+  if (!runtime_index_rebuild_running_.compare_exchange_strong(
+          running, true, std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
+    return false;
+  }
+
+  const uint64_t begin_us = clock_->NowMicros();
+  NoFClient runtime_index_client(whoami_, true);
+  uint64_t rebuilt_count = 0;
+  Status status = versions_->RebuildOneRuntimeIndex(
+      &runtime_index_client, &rebuilt_count, should_yield);
+  const uint64_t elapsed_us = clock_->NowMicros() - begin_us;
+  if (elapsed_us > 0) {
+    runtime_index_rebuild_background_us_.fetch_add(
+        elapsed_us, std::memory_order_acq_rel);
+  }
+  if (status.ok() && rebuilt_count > 0) {
+    runtime_index_rebuild_count_.fetch_add(rebuilt_count,
+                                           std::memory_order_acq_rel);
+  }
+  if (status.ok() && rebuilt_count == 0) {
+    runtime_index_rebuild_requested_.store(false, std::memory_order_release);
+    runtime_index_rebuild_done_.store(true, std::memory_order_release);
+  }
+  runtime_index_rebuild_running_.store(false, std::memory_order_release);
+  if (status.IsBusy()) {
+    return true;
+  }
+  if (!status.ok()) {
+    runtime_index_rebuild_requested_.store(false, std::memory_order_release);
+    runtime_index_rebuild_done_.store(false, std::memory_order_release);
+  }
+  if (!status.ok() && background_service_ != nullptr) {
+    background_service_->SetFatalError(status);
+  }
+  return true;
 }
 
 Status NoFDBImpl::ValidateOptions(const DBOptions& db_options) 
@@ -624,17 +692,10 @@ Status NoFDBImpl::Recover()
     NOFDB_LOG_ERROR("version recover fail\n");
     return status;
   }
-  {
-    NoFClient runtime_index_client(whoami_);
-    status = versions_->RebuildRuntimeIndexes(&runtime_index_client);
-    if (!status.ok()) {
-      NOFDB_LOG_ERROR("runtime index rebuild fail\n");
-      return status;
-    }
-  }
   NOFDB_LOG_INFO("INFO: recover version end\n");
-  recovery_open_stats_.version_manifest_recover_us +=
-      clock_->NowMicros() - before;
+  const uint64_t manifest_recover_us = clock_->NowMicros() - before;
+  recovery_open_stats_.manifest_recover_us += manifest_recover_us;
+  recovery_open_stats_.version_manifest_recover_us += manifest_recover_us;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   if(NoFDBConfig::print_breakdown_recover_time){
     std::cerr << "version and manifest recover_time(us): " << recovery_open_stats_.version_manifest_recover_us << std::endl;
@@ -704,6 +765,10 @@ Status NoFDBImpl::Recover()
 
   // Recover flow
   RecoverBackgroundFlow();
+  before = clock_->NowMicros();
+  RequestRuntimeIndexBackgroundRebuild();
+  recovery_open_stats_.runtime_index_rebuild_submit_us +=
+      clock_->NowMicros() - before;
   recovery_open_stats_.recover_total_us += clock_->NowMicros() - recover_begin_us;
   return status;
 }

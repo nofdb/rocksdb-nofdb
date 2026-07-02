@@ -7,6 +7,7 @@
 #include "rocksdb/iterator.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include <functional>
 #include <limits>
 #include <string>
 
@@ -30,7 +31,9 @@ class SSTableIndexCompressed : public Iterator {
  public:
   SSTableIndexCompressed(const Comparator* comparator,
                          NoFDBSSTableView view, uint64_t addr_start,
-                         uint64_t lba_size);
+                         uint64_t lba_size,
+                         const std::function<bool()>& should_yield =
+                             std::function<bool()>());
   ~SSTableIndexCompressed();
   void Next() override;
   void SeekToFirst() override;

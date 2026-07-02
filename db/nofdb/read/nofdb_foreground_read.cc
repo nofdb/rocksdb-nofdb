@@ -10,6 +10,8 @@
 #include <spdk/env.h>
 
 #include "db/nofdb/background/nofdb_background_service.h"
+#include "db/nofdb/io/nof_client.h"
+#include "db/nofdb/io/nof_recovery_io.h"
 #include "db/nofdb/nofdb_impl.h"
 #include "db/nofdb/read/nofdb_read_value_io.h"
 #include "db/nofdb/utils/nofdb_logger.h"
@@ -645,6 +647,18 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
   const uint64_t read_plan_start = MaybeReadLatencyNowNs(ticket);
   status = ticket->version_->BuildPointReadPlan(options, *ticket->lookup_key(),
                                                 &ticket->plan_);
+  if (status.IsTryAgain()) {
+    NoFClient runtime_index_client(whoami_, true);
+    NoFDBRecoveryIO runtime_index_reader(&runtime_index_client);
+    status = ticket->version_->BuildPointReadPlan(options,
+                                                  *ticket->lookup_key(),
+                                                  &ticket->plan_,
+                                                  &runtime_index_reader);
+    Status runtime_index_reader_finish = runtime_index_reader.Finish();
+    if (status.ok() && !runtime_index_reader_finish.ok()) {
+      status = runtime_index_reader_finish;
+    }
+  }
   const uint64_t read_plan_end = MaybeReadLatencyNowNs(ticket);
   RecordReadTraceUs(ticket, read_plan_start, read_plan_end,
                     &ticket->trace_.read_plan_build_us);
