@@ -299,6 +299,10 @@ NoFIOEngineBreakdownStats NoFDBImpl::GetIOEngineBreakdownStatsForExport(
                : NoFIOEngineSnapshotStats();
 }
 
+NoFDBRecoveryOpenStats NoFDBImpl::GetRecoveryOpenStats() const {
+  return recovery_open_stats_;
+}
+
 Status NoFDBImpl::ValidateOptions(const DBOptions& db_options) 
 {
   if (db_options.db_paths.size() > 1) {
@@ -408,15 +412,17 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
     uint64_t blocks_step = NoFDBConfig::wal_count * NoFDBConfig::blocks_foreach_wal;
     for (uint32_t i = 0; i < foreground_owner_count_; i++) {
       NoFClient *nof_client = new NoFClient(whoami_);
-      uint64_t before = NOFDB_DIAG_TIME_START(clock_);
+      uint64_t before = clock_->NowMicros();
       NoFDBDefaultWALManager* manager =
           new NoFDBWALManager<NoFDBConfig::wal_count>(
               device_info, block_start, block_start + blocks_step, nof_client,
               this->_nofdb_thread_num, whoami_, 0, options.wal_buffer_size,
               options.is_degraded_service, options.whoami_of_current_process);
+      const uint64_t wal_buffer_init_us = clock_->NowMicros() - before;
+      recovery_open_stats_.wal_buffer_init_us += wal_buffer_init_us;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
       if(NoFDBConfig::print_breakdown_recover_time){
-        std::cerr << "wal_buffer recover_time(us): " << clock_->NowMicros() - before << std::endl;
+        std::cerr << "wal_buffer recover_time(us): " << wal_buffer_init_us << std::endl;
       }
 #endif
       manager->Ref();
@@ -543,6 +549,7 @@ ReadKVCacheStats NoFDBImpl::GetReadKVCacheStatsForOwner(
 
 void NoFDBImpl::RecoverBackgroundFlow() 
 {
+  const uint64_t begin_us = clock_->NowMicros();
   NOFDB_LOG_INFO("INFO: RecoverBackgroundFlow begin\n");
   // Make WALs lively again
   for (auto& owner : foreground_owners_) {
@@ -561,14 +568,18 @@ void NoFDBImpl::RecoverBackgroundFlow()
   // The background polling service discovers sealed MemTable epochs directly
   // from each owner ring. No Env flush or LN compaction job is scheduled here.
   NOFDB_LOG_INFO("INFO: RecoverBackgroundFlow success\n");
+  recovery_open_stats_.background_flow_us += clock_->NowMicros() - begin_us;
 }
 
 Status NoFDBImpl::Recover() 
 {
   NOFDB_LOG_INFO("INFO: recovering NoFDB\n");
+  recovery_open_stats_.force_fresh = options_.nofdb_force_fresh;
+  const uint64_t recover_begin_us = clock_->NowMicros();
   Status status;
 
   if (options_.nofdb_force_fresh) {
+    const uint64_t fresh_begin_us = clock_->NowMicros();
     NOFDB_LOG_INFO("INFO: force fresh NoFDB raw-device metadata\n");
     status = manifest_->Reset();
     if (!status.ok()) {
@@ -599,11 +610,13 @@ Status NoFDBImpl::Recover()
       return status;
     }
     versions_->SetLastSequence(0);
+    recovery_open_stats_.fresh_reset_us += clock_->NowMicros() - fresh_begin_us;
     RecoverBackgroundFlow();
+    recovery_open_stats_.recover_total_us += clock_->NowMicros() - recover_begin_us;
     return Status::OK();
   }
 
-  uint64_t before = NOFDB_DIAG_TIME_START(clock_);
+  uint64_t before = clock_->NowMicros();
   NOFDB_LOG_INFO("INFO: recover version begin\n");
   // Recover index structure
   status = versions_->Recover();
@@ -620,9 +633,11 @@ Status NoFDBImpl::Recover()
     }
   }
   NOFDB_LOG_INFO("INFO: recover version end\n");
+  recovery_open_stats_.version_manifest_recover_us +=
+      clock_->NowMicros() - before;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
   if(NoFDBConfig::print_breakdown_recover_time){
-    std::cerr << "version and manifest recover_time(us): " << clock_->NowMicros() - before << std::endl;
+    std::cerr << "version and manifest recover_time(us): " << recovery_open_stats_.version_manifest_recover_us << std::endl;
   }
 #endif
 
@@ -634,7 +649,7 @@ Status NoFDBImpl::Recover()
 
   // Recover WAL and MVCC
   {
-    before = NOFDB_DIAG_TIME_START(clock_);
+    before = clock_->NowMicros();
     NOFDB_LOG_INFO("INFO: recover wal begin\n");
     SequenceNumber max_seq = 0;
     const NoFDBWALRecoveredState& wal_state =
@@ -679,15 +694,17 @@ Status NoFDBImpl::Recover()
     }
     versions_->SetLastSequence(max_seq);
     NOFDB_LOG_INFO("INFO: recover wal end\n");
+    recovery_open_stats_.wal_replay_us += clock_->NowMicros() - before;
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
     if(NoFDBConfig::print_breakdown_recover_time){
-      std::cerr << "wal recover_time(us): " << clock_->NowMicros() - before << std::endl;
+      std::cerr << "wal recover_time(us): " << recovery_open_stats_.wal_replay_us << std::endl;
     }
 #endif
   }
 
   // Recover flow
   RecoverBackgroundFlow();
+  recovery_open_stats_.recover_total_us += clock_->NowMicros() - recover_begin_us;
   return status;
 }
 
@@ -698,6 +715,7 @@ Status NoFDBImpl::Open(
     const bool seq_per_batch, const bool batch_per_txn) 
 {
   Status status;
+  const uint64_t open_begin_us = SystemClock::Default()->NowMicros();
   // check options
   status = ValidateOptions(db_options);
   if (!status.ok()) {
@@ -717,12 +735,17 @@ Status NoFDBImpl::Open(
   }
 
   NoFDBImpl* impl = new NoFDBImpl(db_options, name);
+  impl->recovery_open_stats_.Reset();
+  impl->recovery_open_stats_.force_fresh = db_options.nofdb_force_fresh;
 
   impl->SetWhoami(db_options.whoami);
   // initiated nof connection
   std::cerr << "NoFDBImpl::Open InitNoFInitiator begin: whoami="
             << static_cast<unsigned int>(db_options.whoami) << std::endl;
+  uint64_t phase_begin_us = impl->clock_->NowMicros();
   status = impl->InitNoFInitiator("NoFDB");
+  impl->recovery_open_stats_.init_nof_us =
+      impl->clock_->NowMicros() - phase_begin_us;
   if (!status.ok()) {
     std::cerr << "NoFDBImpl::Open InitNoFInitiator failed: "
               << status.ToString() << std::endl;
@@ -733,7 +756,10 @@ Status NoFDBImpl::Open(
 
   // Divide device and recover/create components
   std::cerr << "NoFDBImpl::Open InitDB begin" << std::endl;
+  phase_begin_us = impl->clock_->NowMicros();
   status = impl->InitDB(db_options, memtable_target_size_bytes);
+  impl->recovery_open_stats_.init_db_us =
+      impl->clock_->NowMicros() - phase_begin_us;
   if (!status.ok()) {
     std::cerr << "NoFDBImpl::Open InitDB failed: " << status.ToString()
               << std::endl;
@@ -747,6 +773,8 @@ Status NoFDBImpl::Open(
   impl->mutex_.Lock();
   status = impl->Recover();
   impl->mutex_.Unlock();
+  impl->recovery_open_stats_.open_total_us =
+      SystemClock::Default()->NowMicros() - open_begin_us;
   std::cerr << "NoFDBImpl::Open Recover done: " << status.ToString()
             << std::endl;
 

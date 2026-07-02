@@ -96,6 +96,21 @@ struct NoFDBForegroundWriteTrace {
   void Reset() { *this = NoFDBForegroundWriteTrace(); }
 };
 
+struct NoFDBRecoveryOpenStats {
+  bool force_fresh = false;
+  uint64_t open_total_us = 0;
+  uint64_t init_nof_us = 0;
+  uint64_t init_db_us = 0;
+  uint64_t wal_buffer_init_us = 0;
+  uint64_t fresh_reset_us = 0;
+  uint64_t version_manifest_recover_us = 0;
+  uint64_t wal_replay_us = 0;
+  uint64_t background_flow_us = 0;
+  uint64_t recover_total_us = 0;
+
+  void Reset() { *this = NoFDBRecoveryOpenStats(); }
+};
+
 class NoFDBQueuedForegroundTicket {
 public:
   bool Valid() const {
@@ -319,6 +334,7 @@ public:
   uint32_t PollQueuedWrite(uint64_t owner_thread_id, uint32_t budget = 0);
   NoFDBWriteByteStats GetWriteByteStatsForExport();
   NoFIOEngineBreakdownStats GetIOEngineBreakdownStatsForExport(bool reset);
+  NoFDBRecoveryOpenStats GetRecoveryOpenStats() const;
 
   using DB::Get;
   Status Get(const ReadOptions& options, const Slice& key,
@@ -741,6 +757,7 @@ public:
   SpinLock* _lock;
   SpinLock* _lock_imm_and_version_ref;
   SpinLock* _get_and_put_ref;
+  NoFDBRecoveryOpenStats recovery_open_stats_;
 
   // Owner-local foreground write lifecycle state.
   uint32_t foreground_owner_count_{0};
