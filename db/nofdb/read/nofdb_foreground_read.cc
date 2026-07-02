@@ -562,7 +562,8 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
 
   NoFDBForegroundOwnerState* owner =
       GetForegroundOwner(static_cast<uint32_t>(thread_id));
-  if (NoFDBConfig::enable_read_kv_cache && options.snapshot == nullptr &&
+  if (NoFDBConfig::enable_read_kv_cache && ReadKVCacheRuntimeEnabled() &&
+      options.snapshot == nullptr &&
       owner != nullptr && owner->read_kv_cache != nullptr) {
     const uint64_t read_kv_cache_start = MaybeReadLatencyNowNs(ticket);
     ticket->read_kv_cache_checked_ = true;

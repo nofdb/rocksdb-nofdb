@@ -203,6 +203,28 @@ void ReadKVCache::Clear() {
   recent_write_partition_entries_.store(0, std::memory_order_relaxed);
 }
 
+void ReadKVCache::ResetStats() {
+  lookup_.store(0, std::memory_order_relaxed);
+  hit_.store(0, std::memory_order_relaxed);
+  miss_.store(0, std::memory_order_relaxed);
+  read_insert_.store(0, std::memory_order_relaxed);
+  put_update_hit_.store(0, std::memory_order_relaxed);
+  put_update_miss_noop_.store(0, std::memory_order_relaxed);
+  recent_write_insert_.store(0, std::memory_order_relaxed);
+  recent_write_hit_.store(0, std::memory_order_relaxed);
+  recent_write_promote_.store(0, std::memory_order_relaxed);
+  put_stale_ignored_.store(0, std::memory_order_relaxed);
+  invalidate_.store(0, std::memory_order_relaxed);
+  evict_.store(0, std::memory_order_relaxed);
+  read_partition_evict_.store(0, std::memory_order_relaxed);
+  recent_write_partition_evict_.store(0, std::memory_order_relaxed);
+}
+
+void ReadKVCache::ClearAndResetStats() {
+  Clear();
+  ResetStats();
+}
+
 ReadKVCacheStats ReadKVCache::SnapshotStats() const {
   ReadKVCacheStats stats;
   stats.lookup = lookup_.load(std::memory_order_relaxed);

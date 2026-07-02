@@ -693,6 +693,7 @@ void NoFDBImpl::MaintainReadKVCacheForCompletedWrite(
     NoFDBQueuedForegroundTicket* ticket, const Status& status) {
   if (ticket == nullptr || !status.ok() ||
       !NoFDBConfig::enable_read_kv_cache ||
+      !ReadKVCacheRuntimeEnabled() ||
       (ticket->op_ != NoFDBQueuedForegroundTicket::kPut &&
        ticket->op_ != NoFDBQueuedForegroundTicket::kDelete)) {
     return;

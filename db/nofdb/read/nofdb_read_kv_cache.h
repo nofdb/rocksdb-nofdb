@@ -60,6 +60,8 @@ class ReadKVCache {
   bool Erase(const Slice& key);
   bool Erase(const std::string& key);
   void Clear();
+  void ResetStats();
+  void ClearAndResetStats();
 
   size_t Size() const { return entries_.load(std::memory_order_relaxed); }
   size_t Capacity() const { return capacity_entries_; }

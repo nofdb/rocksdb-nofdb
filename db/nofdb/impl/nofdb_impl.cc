@@ -2,9 +2,10 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdlib>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -46,6 +47,31 @@
 #include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+bool ParseNoFDBEnvBool(const char* name, bool default_value) {
+  const char* raw = std::getenv(name);
+  if (raw == nullptr || raw[0] == '\0') {
+    return default_value;
+  }
+  std::string value(raw);
+  for (char& ch : value) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return value == "1" || value == "true" || value == "yes" ||
+         value == "on";
+}
+
+uint64_t ParseNoFDBEnvUint64(const char* name, uint64_t default_value) {
+  const char* raw = std::getenv(name);
+  if (raw == nullptr || raw[0] == '\0') {
+    return default_value;
+  }
+  return static_cast<uint64_t>(std::strtoull(raw, nullptr, 10));
+}
+
+}  // namespace
 
 namespace {
 
@@ -306,6 +332,18 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
 {
   assert(this->nof_initiator_ != nullptr);
   memtable_target_size_bytes_ = memtable_target_size_bytes;
+  read_kv_cache_runtime_enabled_.store(
+      ParseNoFDBEnvBool("NOFDB_READ_KV_CACHE_ENABLED",
+                        NoFDBConfig::enable_read_kv_cache),
+      std::memory_order_release);
+  const uint64_t read_kv_cache_read_capacity =
+      ParseNoFDBEnvUint64(
+          "NOFDB_READ_KV_CACHE_READ_ENTRIES",
+          NoFDBConfig::read_kv_cache_read_capacity_entries_per_owner);
+  const uint64_t read_kv_cache_recent_write_capacity =
+      ParseNoFDBEnvUint64(
+          "NOFDB_READ_KV_CACHE_RECENT_WRITE_ENTRIES",
+          NoFDBConfig::read_kv_cache_recent_write_capacity_entries_per_owner);
   this->_nofdb_thread_num = options.nofdb_thread_num;
   if (this->_nofdb_thread_num == 0 ||
       this->_nofdb_thread_num > NoFDBConfig::nofdb_thread_num) {
@@ -425,10 +463,12 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
                                    owner->active.mem_epoch_id));
       owner->active.published_epoch.store(owner->active.epoch_owner.get(),
                                           std::memory_order_release);
-      if (NoFDBConfig::enable_read_kv_cache) {
+      if (NoFDBConfig::enable_read_kv_cache &&
+          read_kv_cache_read_capacity + read_kv_cache_recent_write_capacity >
+              0) {
         owner->read_kv_cache.reset(new ReadKVCache(
-            NoFDBConfig::read_kv_cache_read_capacity_entries_per_owner,
-            NoFDBConfig::read_kv_cache_recent_write_capacity_entries_per_owner));
+            read_kv_cache_read_capacity,
+            read_kv_cache_recent_write_capacity));
       }
       foreground_owners_.push_back(std::move(owner));
     }
@@ -466,6 +506,39 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
       background_stats.affinity_success ? "true" : "false");
 
   return Status::OK();
+}
+
+void NoFDBImpl::SetReadKVCacheRuntimeEnabled(bool enabled) {
+  read_kv_cache_runtime_enabled_.store(enabled, std::memory_order_release);
+}
+
+void NoFDBImpl::ClearReadKVCacheForOwner(uint64_t owner_id,
+                                         bool reset_stats) {
+  if (owner_id >= foreground_owners_.size()) {
+    return;
+  }
+  NoFDBForegroundOwnerState* owner = foreground_owners_[owner_id].get();
+  if (owner == nullptr || owner->read_kv_cache == nullptr) {
+    return;
+  }
+  if (reset_stats) {
+    owner->read_kv_cache->ClearAndResetStats();
+  } else {
+    owner->read_kv_cache->Clear();
+  }
+}
+
+ReadKVCacheStats NoFDBImpl::GetReadKVCacheStatsForOwner(
+    uint64_t owner_id) const {
+  ReadKVCacheStats stats;
+  if (owner_id >= foreground_owners_.size()) {
+    return stats;
+  }
+  const NoFDBForegroundOwnerState* owner = foreground_owners_[owner_id].get();
+  if (owner == nullptr || owner->read_kv_cache == nullptr) {
+    return stats;
+  }
+  return owner->read_kv_cache->SnapshotStats();
 }
 
 void NoFDBImpl::RecoverBackgroundFlow() 

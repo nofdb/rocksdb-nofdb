@@ -42,6 +42,7 @@
 #include "db/nofdb/io/nof_io_engine_stats.h"
 #include "db/nofdb/io/nof_initiator.h"
 #include "db/nofdb/read/nofdb_foreground_read.h"
+#include "db/nofdb/read/nofdb_read_kv_cache.h"
 
 #include "options/cf_options.h"
 #include "port/port.h"
@@ -753,6 +754,15 @@ public:
   port::Mutex mutex_;
   port::Mutex meta_mutex_;
   std::atomic<bool> shutdown_;
+  std::atomic<bool> read_kv_cache_runtime_enabled_{true};
+  bool ReadKVCacheRuntimeEnabled() const {
+    return read_kv_cache_runtime_enabled_.load(std::memory_order_acquire);
+  }
+ public:
+  void SetReadKVCacheRuntimeEnabled(bool enabled);
+  void ClearReadKVCacheForOwner(uint64_t owner_id, bool reset_stats);
+  ReadKVCacheStats GetReadKVCacheStatsForOwner(uint64_t owner_id) const;
+ private:
   Status bg_error_;
   std::mutex foreground_read_mu_;
   std::vector<std::unique_ptr<ForegroundReadThreadState>> foreground_read_threads_;
