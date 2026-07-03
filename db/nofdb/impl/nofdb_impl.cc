@@ -342,7 +342,7 @@ bool NoFDBImpl::TryAdvanceRuntimeIndexBackgroundRebuild(
   }
 
   const uint64_t begin_us = clock_->NowMicros();
-  NoFClient runtime_index_client(whoami_, true);
+  NoFClient runtime_index_client(whoami_of_current_process_, true);
   uint64_t rebuilt_count = 0;
   Status status = versions_->RebuildOneRuntimeIndex(
       &runtime_index_client, &rebuilt_count, should_yield);
@@ -450,6 +450,7 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
       options.is_degraded_service
           ? static_cast<node_id_t>(options.whoami_of_current_process)
           : whoami_;
+  const node_id_t logical_io_node = whoami_;
   for (uint64_t i = 0; i < this->_nofdb_thread_num; ++i) {
     foreground_read_threads_[i].reset(
         new ForegroundReadThreadState(local_io_node));
@@ -485,7 +486,7 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   // Init metadata store
   {
     block_step = NoFDBConfig::metadata_reserved_blocks;
-    NoFClient* nof_client = new NoFClient(local_io_node);
+    NoFClient* nof_client = new NoFClient(logical_io_node);
     manifest_ = new NoFDBManifest(device_info, block_start, block_start + block_step, nof_client);
     manifest_->Ref();
     NOFDB_LOG_INFO("INFO: NoFDB metadata store initialised, block_start: %lu, block_end: %lu\n", block_start, block_start + block_step);
@@ -496,7 +497,7 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   {
     uint64_t blocks_step = NoFDBConfig::wal_count * NoFDBConfig::blocks_foreach_wal;
     for (uint32_t i = 0; i < foreground_owner_count_; i++) {
-      NoFClient *nof_client = new NoFClient(local_io_node);
+      NoFClient *nof_client = new NoFClient(logical_io_node);
       uint64_t before = clock_->NowMicros();
       NoFDBDefaultWALManager* manager =
           new NoFDBWALManager<NoFDBConfig::wal_count>(
