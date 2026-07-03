@@ -648,7 +648,7 @@ Status NoFDBImpl::SubmitForegroundRead(const ReadOptions& options, const Slice& 
   status = ticket->version_->BuildPointReadPlan(options, *ticket->lookup_key(),
                                                 &ticket->plan_);
   if (status.IsTryAgain()) {
-    NoFClient runtime_index_client(whoami_, true);
+    NoFClient runtime_index_client(whoami_of_current_process_, true);
     NoFDBRecoveryIO runtime_index_reader(&runtime_index_client);
     status = ticket->version_->BuildPointReadPlan(options,
                                                   *ticket->lookup_key(),

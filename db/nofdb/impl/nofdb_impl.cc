@@ -104,6 +104,8 @@ NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
       internal_comparator_(BytewiseComparator()),
       env_(options.env),
       nof_initiator_(NoFInitiator::get_instance()),
+      whoami_(0),
+      whoami_of_current_process_(0),
       ss_manager_(nullptr),
       manifest_(nullptr),
       versions_(nullptr),
@@ -390,13 +392,23 @@ Status NoFDBImpl::ValidateOptions(const DBOptions& db_options)
 
 Status NoFDBImpl::InitNoFInitiator(const std::string dbname)
 {
-  this->nof_initiator_->init(whoami_, true);
+  (void)dbname;
+  const int rc = this->nof_initiator_->init(whoami_of_current_process_, true);
+  if (rc != 0) {
+    return Status::IOError("NoFDB NoF initiator init failed");
+  }
   return Status::OK();
 }
 
 void NoFDBImpl::SetWhoami(const node_id_t whoami)
 {
   this->whoami_ = whoami;
+}
+
+void NoFDBImpl::SetWhoamiOfCurrentProcess(
+    const node_id_t whoami_of_current_process)
+{
+  this->whoami_of_current_process_ = whoami_of_current_process;
 }
 
 Status NoFDBImpl::InitDB(const DBOptions& options,
@@ -434,8 +446,13 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   foreground_owners_.reserve(foreground_owner_count_);
   foreground_wal_managers_.clear();
   foreground_wal_managers_.reserve(foreground_owner_count_);
+  const node_id_t local_io_node =
+      options.is_degraded_service
+          ? static_cast<node_id_t>(options.whoami_of_current_process)
+          : whoami_;
   for (uint64_t i = 0; i < this->_nofdb_thread_num; ++i) {
-    foreground_read_threads_[i].reset(new ForegroundReadThreadState(whoami_));
+    foreground_read_threads_[i].reset(
+        new ForegroundReadThreadState(local_io_node));
     queued_foreground_workers_[i].reset(new QueuedForegroundWorkerState(i));
     owner_runtime_states_[i].reset(new QueuedForegroundWorkerState(i));
     owner_runtime_states_[i]->outstanding.reserve(
@@ -468,7 +485,7 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   // Init metadata store
   {
     block_step = NoFDBConfig::metadata_reserved_blocks;
-    NoFClient* nof_client = new NoFClient(whoami_);
+    NoFClient* nof_client = new NoFClient(local_io_node);
     manifest_ = new NoFDBManifest(device_info, block_start, block_start + block_step, nof_client);
     manifest_->Ref();
     NOFDB_LOG_INFO("INFO: NoFDB metadata store initialised, block_start: %lu, block_end: %lu\n", block_start, block_start + block_step);
@@ -479,7 +496,7 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
   {
     uint64_t blocks_step = NoFDBConfig::wal_count * NoFDBConfig::blocks_foreach_wal;
     for (uint32_t i = 0; i < foreground_owner_count_; i++) {
-      NoFClient *nof_client = new NoFClient(whoami_);
+      NoFClient *nof_client = new NoFClient(local_io_node);
       uint64_t before = clock_->NowMicros();
       NoFDBDefaultWALManager* manager =
           new NoFDBWALManager<NoFDBConfig::wal_count>(
@@ -803,10 +820,19 @@ Status NoFDBImpl::Open(
   impl->recovery_open_stats_.Reset();
   impl->recovery_open_stats_.force_fresh = db_options.nofdb_force_fresh;
 
-  impl->SetWhoami(db_options.whoami);
+  const node_id_t logical_whoami = static_cast<node_id_t>(db_options.whoami);
+  const node_id_t current_process_whoami =
+      db_options.is_degraded_service
+          ? static_cast<node_id_t>(db_options.whoami_of_current_process)
+          : logical_whoami;
+  impl->SetWhoami(logical_whoami);
+  impl->SetWhoamiOfCurrentProcess(current_process_whoami);
   // initiated nof connection
   std::cerr << "NoFDBImpl::Open InitNoFInitiator begin: whoami="
-            << static_cast<unsigned int>(db_options.whoami) << std::endl;
+            << static_cast<unsigned int>(logical_whoami)
+            << " current_process_whoami="
+            << static_cast<unsigned int>(current_process_whoami)
+            << " degraded=" << db_options.is_degraded_service << std::endl;
   uint64_t phase_begin_us = impl->clock_->NowMicros();
   status = impl->InitNoFInitiator("NoFDB");
   impl->recovery_open_stats_.init_nof_us =

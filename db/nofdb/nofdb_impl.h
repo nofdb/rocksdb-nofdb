@@ -289,6 +289,7 @@ public:
 
   Status InitNoFInitiator(const std::string dbname);
   void SetWhoami(const node_id_t whoami);
+  void SetWhoamiOfCurrentProcess(const node_id_t whoami_of_current_process);
 
   Status InitDB(const DBOptions& options,
                 const size_t memtable_target_size_bytes);
@@ -563,8 +564,8 @@ public:
   friend class NoFDBBackgroundModuleTestHarness;
 
   struct ForegroundReadThreadState {
-    explicit ForegroundReadThreadState(node_id_t whoami)
-        : local_read_client(whoami) {}
+    explicit ForegroundReadThreadState(node_id_t local_io_node)
+        : local_read_client(local_io_node) {}
 
     bool owner_thread_set = false;
     std::thread::id owner_thread;
@@ -758,6 +759,7 @@ public:
   std::unique_ptr<NoFDBBackgroundService> background_service_;
   // add whoami
   node_id_t whoami_;
+  node_id_t whoami_of_current_process_;
   NoFDBSSTableManager* ss_manager_;
   NoFDBManifest* manifest_;
 
