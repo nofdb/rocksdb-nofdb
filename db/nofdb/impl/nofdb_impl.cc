@@ -94,6 +94,14 @@ bool NoFDBSkipFinalReapOnExit() {
           std::strcmp(value, "YES") == 0);
 }
 
+bool NoFDBEval11BackgroundTraceEnabled() {
+  const char* value = std::getenv("NOFDB_EVAL11_TRACE_FOREGROUND");
+  return value != nullptr &&
+         (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 ||
+          std::strcmp(value, "TRUE") == 0 || std::strcmp(value, "yes") == 0 ||
+          std::strcmp(value, "YES") == 0);
+}
+
 }  // namespace
 
 NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
@@ -603,6 +611,19 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
       static_cast<unsigned int>(logical_io_node),
       static_cast<unsigned int>(local_io_node),
       options.is_degraded_service ? "true" : "false");
+  if (NoFDBEval11BackgroundTraceEnabled()) {
+    std::cerr << "[nofdb-eval11-background] started workers="
+              << background_stats.worker_count
+              << " started=" << background_stats.started_workers
+              << " cores=" << background_core_ids
+              << " affinity_success="
+              << (background_stats.affinity_success ? "true" : "false")
+              << " logical_io_node="
+              << static_cast<unsigned int>(logical_io_node)
+              << " local_io_node=" << static_cast<unsigned int>(local_io_node)
+              << " degraded="
+              << (options.is_degraded_service ? "true" : "false") << '\n';
+  }
 
   return Status::OK();
 }

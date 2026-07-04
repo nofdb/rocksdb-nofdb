@@ -1,6 +1,7 @@
 #include "db/nofdb/nofdb_impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,15 @@ void NoFDBEval11ForegroundTrace(const char* format, ...) {
   std::vfprintf(stderr, format, ap);
   va_end(ap);
   std::fflush(stderr);
+}
+
+bool NoFDBEval11TraceRepeated(std::atomic<uint64_t>* counter) {
+  if (counter == nullptr || !NoFDBEval11ForegroundTraceEnabled()) {
+    return false;
+  }
+  const uint64_t value = counter->fetch_add(1, std::memory_order_relaxed) + 1;
+  return value <= 16 || (value & (value - 1)) == 0 ||
+         value % 65536 == 0;
 }
 
 }  // namespace
@@ -269,19 +279,22 @@ Status NoFDBImpl::SlowPrepareForegroundWriteTarget(
       active_wal != nullptr &&
       active_wal->SpaceLeftForegroundAligned(aligned_wal_size);
   if (!mem_has_room || !wal_has_room) {
-    NoFDBEval11ForegroundTrace(
-        "slow_prepare owner=%u aligned_wal_size=%lu mem_has_room=%d "
-        "wal_has_room=%d mem_bytes=%lu entries=%lu wal_epochs=%lu "
-        "sealed_depth=%u active_wal_id=%lu active_wal_generation=%lu "
-        "active_wal_offset=%lu\n",
-        owner_id, aligned_wal_size, mem_has_room ? 1 : 0,
-        wal_has_room ? 1 : 0,
-        active_mem == nullptr ? 0 : active_mem->GetInternalSize(),
-        active_mem == nullptr ? 0 : active_mem->GetEntryCount(),
-        owner->active.wal_epoch_count, owner->sealed_epochs.size(),
-        active_wal == nullptr ? 0 : active_wal->wal_id(),
-        active_wal == nullptr ? 0 : active_wal->generation(),
-        active_wal == nullptr ? 0 : active_wal->append_lba_offset());
+    static std::atomic<uint64_t> slow_prepare_trace_count{0};
+    if (NoFDBEval11TraceRepeated(&slow_prepare_trace_count)) {
+      NoFDBEval11ForegroundTrace(
+          "slow_prepare sample=%lu owner=%u aligned_wal_size=%lu "
+          "mem_has_room=%d wal_has_room=%d mem_bytes=%lu entries=%lu "
+          "wal_epochs=%lu sealed_depth=%u active_wal_id=%lu "
+          "active_wal_generation=%lu active_wal_offset=%lu\n",
+          slow_prepare_trace_count.load(std::memory_order_relaxed), owner_id,
+          aligned_wal_size, mem_has_room ? 1 : 0, wal_has_room ? 1 : 0,
+          active_mem == nullptr ? 0 : active_mem->GetInternalSize(),
+          active_mem == nullptr ? 0 : active_mem->GetEntryCount(),
+          owner->active.wal_epoch_count, owner->sealed_epochs.size(),
+          active_wal == nullptr ? 0 : active_wal->wal_id(),
+          active_wal == nullptr ? 0 : active_wal->generation(),
+          active_wal == nullptr ? 0 : active_wal->append_lba_offset());
+    }
   }
 
   if (!mem_has_room ||
@@ -344,16 +357,22 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
     NoFDBDiagnosticsRecordCounter("sealed_queue_max_depth",
                                   owner->sealed_epochs.size());
 #endif
-    NoFDBEval11ForegroundTrace(
-        "NoFDB foreground seal blocked: owner=%u reason=sealed_queue_full "
-        "sealed_depth=%u mem_bytes=%lu entries=%lu wal_epochs=%lu\n",
-        owner->owner_id, owner->sealed_epochs.size(),
-        owner->active.memtable == nullptr
-            ? 0
-            : owner->active.memtable->GetInternalSize(),
-        owner->active.memtable == nullptr ? 0
-                                          : owner->active.memtable->GetEntryCount(),
-        owner->active.wal_epoch_count);
+    static std::atomic<uint64_t> sealed_full_trace_count{0};
+    if (NoFDBEval11TraceRepeated(&sealed_full_trace_count)) {
+      NoFDBEval11ForegroundTrace(
+          "NoFDB foreground seal blocked: sample=%lu owner=%u "
+          "reason=sealed_queue_full sealed_depth=%u mem_bytes=%lu "
+          "entries=%lu wal_epochs=%lu\n",
+          sealed_full_trace_count.load(std::memory_order_relaxed),
+          owner->owner_id, owner->sealed_epochs.size(),
+          owner->active.memtable == nullptr
+              ? 0
+              : owner->active.memtable->GetInternalSize(),
+          owner->active.memtable == nullptr
+              ? 0
+              : owner->active.memtable->GetEntryCount(),
+          owner->active.wal_epoch_count);
+    }
     return Status::Busy("NoFDB owner sealed MemTable queue is full");
   }
   if (!owner->wal_manager->WALAvailable()) {
@@ -361,16 +380,22 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
     NoFDBDiagnosticsRecordCounter("foreground_wal_unavailable_for_seal_count",
                                   1);
 #endif
-    NoFDBEval11ForegroundTrace(
-        "NoFDB foreground seal blocked: owner=%u reason=wal_unavailable "
-        "sealed_depth=%u mem_bytes=%lu entries=%lu wal_epochs=%lu\n",
-        owner->owner_id, owner->sealed_epochs.size(),
-        owner->active.memtable == nullptr
-            ? 0
-            : owner->active.memtable->GetInternalSize(),
-        owner->active.memtable == nullptr ? 0
-                                          : owner->active.memtable->GetEntryCount(),
-        owner->active.wal_epoch_count);
+    static std::atomic<uint64_t> wal_unavailable_trace_count{0};
+    if (NoFDBEval11TraceRepeated(&wal_unavailable_trace_count)) {
+      NoFDBEval11ForegroundTrace(
+          "NoFDB foreground seal blocked: sample=%lu owner=%u "
+          "reason=wal_unavailable sealed_depth=%u mem_bytes=%lu "
+          "entries=%lu wal_epochs=%lu\n",
+          wal_unavailable_trace_count.load(std::memory_order_relaxed),
+          owner->owner_id, owner->sealed_epochs.size(),
+          owner->active.memtable == nullptr
+              ? 0
+              : owner->active.memtable->GetInternalSize(),
+          owner->active.memtable == nullptr
+              ? 0
+              : owner->active.memtable->GetEntryCount(),
+          owner->active.wal_epoch_count);
+    }
     return Status::Busy("NoFDB owner WAL epoch is unavailable for seal");
   }
   if (owner->active.memtable == nullptr ||
