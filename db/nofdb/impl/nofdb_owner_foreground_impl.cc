@@ -299,6 +299,16 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
     NoFDBDiagnosticsRecordCounter("sealed_queue_max_depth",
                                   owner->sealed_epochs.size());
 #endif
+    NOFDB_LOG_INFO(
+        "NoFDB foreground seal blocked: owner=%u reason=sealed_queue_full "
+        "sealed_depth=%u mem_bytes=%lu entries=%lu wal_epochs=%lu\n",
+        owner->owner_id, owner->sealed_epochs.size(),
+        owner->active.memtable == nullptr
+            ? 0
+            : owner->active.memtable->GetInternalSize(),
+        owner->active.memtable == nullptr ? 0
+                                          : owner->active.memtable->GetEntryCount(),
+        owner->active.wal_epoch_count);
     return Status::Busy("NoFDB owner sealed MemTable queue is full");
   }
   if (!owner->wal_manager->WALAvailable()) {
@@ -306,6 +316,16 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
     NoFDBDiagnosticsRecordCounter("foreground_wal_unavailable_for_seal_count",
                                   1);
 #endif
+    NOFDB_LOG_INFO(
+        "NoFDB foreground seal blocked: owner=%u reason=wal_unavailable "
+        "sealed_depth=%u mem_bytes=%lu entries=%lu wal_epochs=%lu\n",
+        owner->owner_id, owner->sealed_epochs.size(),
+        owner->active.memtable == nullptr
+            ? 0
+            : owner->active.memtable->GetInternalSize(),
+        owner->active.memtable == nullptr ? 0
+                                          : owner->active.memtable->GetEntryCount(),
+        owner->active.wal_epoch_count);
     return Status::Busy("NoFDB owner WAL epoch is unavailable for seal");
   }
   if (owner->active.memtable == nullptr ||
@@ -367,6 +387,12 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
   sealed.epoch_state = std::move(owner->active.epoch_owner);
   sealed.protected_wals = std::move(owner->active.protected_wals);
 
+  const uint64_t sealed_mem_epoch_id = sealed.mem_epoch_id;
+  const uint64_t sealed_mem_bytes =
+      sealed.memtable == nullptr ? 0 : sealed.memtable->GetInternalSize();
+  const uint64_t sealed_entries =
+      sealed.memtable == nullptr ? 0 : sealed.memtable->GetEntryCount();
+  const uint64_t sealed_wal_epochs = owner->active.wal_epoch_count;
   status = owner->sealed_epochs.ProducerPush(std::move(sealed));
   if (!status.ok()) {
     owner->active.epoch_owner = std::move(sealed.epoch_state);
@@ -381,6 +407,13 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
     replacement_mem->Unref();
     return status;
   }
+  NOFDB_LOG_INFO(
+      "NoFDB foreground seal committed: owner=%u sealed_mem_epoch=%lu "
+      "sealed_depth=%u sealed_mem_bytes=%lu sealed_entries=%lu "
+      "old_wal_epochs=%lu next_mem_epoch=%lu\n",
+      owner->owner_id, sealed_mem_epoch_id, owner->sealed_epochs.size(),
+      sealed_mem_bytes, sealed_entries, sealed_wal_epochs,
+      owner->next_mem_epoch_id);
 
   owner->active.owner_id = owner->owner_id;
   owner->active.storage_stripe = owner->storage_stripe;
