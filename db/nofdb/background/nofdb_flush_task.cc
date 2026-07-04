@@ -138,8 +138,9 @@ Status NoFDBFlushEpochTask::StartForOwner(
   if (epochs_.empty()) {
     return Status::Busy("NoFDB owner has no sealed MemTable epoch");
   }
-  NoFDBEval11FlushTrace("NoFDB flush task start: worker=%u owner=%u admitted=%lu\n",
-                 worker_id_, owner_->owner_id, epochs_.size());
+  NoFDBEval11FlushTrace(
+      "NoFDB flush task start: db=%p worker=%u owner=%u admitted=%lu\n",
+      static_cast<void*>(db_), worker_id_, owner_->owner_id, epochs_.size());
   return Status::OK();
 }
 
@@ -262,9 +263,10 @@ Status NoFDBFlushEpochTask::AdmitOneEpoch(uint32_t offset) {
   epoch.edit.reset(new NoFDBVersionEdit());
   epoch.committed_metas.reserve(8);
   NoFDBEval11FlushTrace(
-      "NoFDB flush epoch admitted: worker=%u owner=%u mem_epoch=%lu "
+      "NoFDB flush epoch admitted: db=%p worker=%u owner=%u mem_epoch=%lu "
       "mem_bytes=%lu entries=%lu admitted=%lu\n",
-      worker_id_, owner_->owner_id, epoch.mem_epoch_id,
+      static_cast<void*>(db_), worker_id_, owner_->owner_id,
+      epoch.mem_epoch_id,
       sealed->memtable == nullptr ? 0 : sealed->memtable->GetInternalSize(),
       sealed->memtable == nullptr ? 0 : sealed->memtable->GetEntryCount(),
       epochs_.size());
@@ -483,9 +485,10 @@ Status NoFDBFlushEpochTask::FinalizeBuildSlot() {
 
   ready_slots_.push_back(std::move(build_slot_));
   NoFDBEval11FlushTrace(
-      "NoFDB flush SST built: worker=%u owner=%u mem_epoch=%lu "
+      "NoFDB flush SST built: db=%p worker=%u owner=%u mem_epoch=%lu "
       "sst_bytes=%lu kv_count=%lu ready=%lu\n",
-      worker_id_, owner_ == nullptr ? 0 : owner_->owner_id,
+      static_cast<void*>(db_), worker_id_,
+      owner_ == nullptr ? 0 : owner_->owner_id,
       ready_slots_.back().epoch == nullptr ? 0
                                            : ready_slots_.back().epoch->mem_epoch_id,
       ready_slots_.back().desc.bytes,
@@ -519,9 +522,10 @@ Status NoFDBFlushEpochTask::SubmitReadySSTable(NoFDBBackgroundIO* io) {
     return s;
   }
   NoFDBEval11FlushTrace(
-      "NoFDB flush SST submit: worker=%u owner=%u mem_epoch=%lu "
+      "NoFDB flush SST submit: db=%p worker=%u owner=%u mem_epoch=%lu "
       "offset=%lu bytes=%lu\n",
-      worker_id_, owner_ == nullptr ? 0 : owner_->owner_id,
+      static_cast<void*>(db_), worker_id_,
+      owner_ == nullptr ? 0 : owner_->owner_id,
       slot.epoch == nullptr ? 0 : slot.epoch->mem_epoch_id, offset,
       ClampSSTableWriteBytes(slot.desc.bytes));
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
@@ -585,9 +589,10 @@ Status NoFDBFlushEpochTask::CompleteInflightSSTableIO(
   NoFDBFlushEpochContext* epoch = inflight_slot_.epoch;
   epoch->committed_metas.push_back(inflight_slot_.meta);
   NoFDBEval11FlushTrace(
-      "NoFDB flush SST complete: worker=%u owner=%u mem_epoch=%lu "
+      "NoFDB flush SST complete: db=%p worker=%u owner=%u mem_epoch=%lu "
       "sst_bytes=%lu committed_metas=%lu\n",
-      worker_id_, owner_ == nullptr ? 0 : owner_->owner_id,
+      static_cast<void*>(db_), worker_id_,
+      owner_ == nullptr ? 0 : owner_->owner_id,
       epoch == nullptr ? 0 : epoch->mem_epoch_id, inflight_slot_.desc.bytes,
       epoch == nullptr ? 0 : epoch->committed_metas.size());
   inflight_slot_.lba_allocated = false;
@@ -897,11 +902,12 @@ void NoFDBFlushEpochTask::ReleaseEpochResources(
 }
 
 void NoFDBFlushEpochTask::Fail(const Status& status) {
-  NoFDBEval11FlushTrace("NoFDB flush task failed: worker=%u owner=%u status=%s\n",
-                 worker_id_,
-                 owner_ == nullptr ? std::numeric_limits<uint32_t>::max()
-                                   : owner_->owner_id,
-                 status.ToString().c_str());
+  NoFDBEval11FlushTrace(
+      "NoFDB flush task failed: db=%p worker=%u owner=%u status=%s\n",
+      static_cast<void*>(db_), worker_id_,
+      owner_ == nullptr ? std::numeric_limits<uint32_t>::max()
+                        : owner_->owner_id,
+      status.ToString().c_str());
   status_ = status.ok() ? Status::IOError("NoFDB flush task failed") : status;
   if (service_ != nullptr) {
     service_->SetFatalError(status_);

@@ -1,6 +1,9 @@
 #include "db/nofdb/background/nofdb_background_service.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
 #include <utility>
 
 #include "db/nofdb/background/nofdb_background_worker.h"
@@ -14,6 +17,14 @@ uint64_t NoFDBBackgroundNowMicros() {
   const auto now = std::chrono::steady_clock::now().time_since_epoch();
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+}
+
+bool NoFDBEval11BackgroundServiceTraceEnabled() {
+  const char* value = std::getenv("NOFDB_EVAL11_TRACE_FOREGROUND");
+  return value != nullptr &&
+         (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 ||
+          std::strcmp(value, "TRUE") == 0 || std::strcmp(value, "yes") == 0 ||
+          std::strcmp(value, "YES") == 0);
 }
 
 }  // namespace
@@ -194,6 +205,12 @@ void NoFDBBackgroundService::SetFatalError(const Status& status) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (fatal_error_.ok()) {
     fatal_error_ = status;
+    if (NoFDBEval11BackgroundServiceTraceEnabled()) {
+      std::cerr << "[nofdb-eval11-background] fatal_error service="
+                << static_cast<const void*>(this)
+                << " db=" << static_cast<const void*>(db_)
+                << " status=" << status.ToString() << '\n';
+    }
   }
 }
 

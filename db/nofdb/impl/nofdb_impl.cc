@@ -102,6 +102,20 @@ bool NoFDBEval11BackgroundTraceEnabled() {
           std::strcmp(value, "YES") == 0);
 }
 
+void NoFDBEval11BackgroundTrace(const char* message,
+                                const NoFDBImpl* db,
+                                const Status& status = Status::OK()) {
+  if (!NoFDBEval11BackgroundTraceEnabled()) {
+    return;
+  }
+  std::cerr << "[nofdb-eval11-background] " << message
+            << " db=" << static_cast<const void*>(db);
+  if (!status.ok()) {
+    std::cerr << " status=" << status.ToString();
+  }
+  std::cerr << '\n';
+}
+
 }  // namespace
 
 NoFDBImpl::NoFDBImpl(const DBOptions& options, const std::string& dbname,
@@ -331,6 +345,7 @@ void NoFDBImpl::RequestRuntimeIndexBackgroundRebuild() {
   runtime_index_rebuild_background_us_.store(0, std::memory_order_release);
   runtime_index_rebuild_requested_.store(true, std::memory_order_release);
   recovery_open_stats_.runtime_index_rebuild_requested = true;
+  NoFDBEval11BackgroundTrace("runtime_index_rebuild_requested", this);
 }
 
 bool NoFDBImpl::TryAdvanceRuntimeIndexBackgroundRebuild(
@@ -374,9 +389,12 @@ bool NoFDBImpl::TryAdvanceRuntimeIndexBackgroundRebuild(
   if (!status.ok()) {
     runtime_index_rebuild_requested_.store(false, std::memory_order_release);
     runtime_index_rebuild_done_.store(false, std::memory_order_release);
-  }
-  if (!status.ok() && background_service_ != nullptr) {
-    background_service_->SetFatalError(status);
+    // Runtime-index rebuild is a recovery/open-time read-path warmup. It is
+    // not required for foreground writes or for draining sealed MemTables.
+    // Treat a failed warmup as best-effort; otherwise a replacement owner can
+    // mark the whole background service fatal and stop flush forever.
+    NoFDBEval11BackgroundTrace("runtime_index_rebuild_disabled", this,
+                               status);
   }
   return true;
 }
