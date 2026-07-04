@@ -577,8 +577,11 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
                     background_status.ToString().c_str());
     return background_status;
   }
+  // Degraded service keeps the logical metadata/WAL namespace of the failed
+  // owner, but background local I/O must run from the physical replacement
+  // node. Otherwise flush/compaction can target the failed node's local path.
   background_service_.reset(
-      new NoFDBBackgroundService(background_config, whoami_));
+      new NoFDBBackgroundService(background_config, local_io_node));
   background_service_->AttachDB(this);
   background_status = background_service_->Start();
   if (!background_status.ok()) {
@@ -592,10 +595,14 @@ Status NoFDBImpl::InitDB(const DBOptions& options,
       FormatNoFDBBackgroundCoreIds(background_stats.worker_core_ids);
   NOFDB_LOG_INFO(
       "INFO: NoFDB background polling service started, workers: %u, "
-      "started: %u, cores: %s, affinity_success: %s\n",
+      "started: %u, cores: %s, affinity_success: %s, logical_io_node: %u, "
+      "local_io_node: %u, degraded: %s\n",
       background_stats.worker_count, background_stats.started_workers,
       background_core_ids.c_str(),
-      background_stats.affinity_success ? "true" : "false");
+      background_stats.affinity_success ? "true" : "false",
+      static_cast<unsigned int>(logical_io_node),
+      static_cast<unsigned int>(local_io_node),
+      options.is_degraded_service ? "true" : "false");
 
   return Status::OK();
 }
