@@ -1,6 +1,10 @@
 #include "db/nofdb/nofdb_impl.h"
 
 #include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -10,6 +14,32 @@
 #include "db/nofdb/utils/nofdb_logger.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+bool NoFDBEval11ForegroundTraceEnabled() {
+  static const bool enabled = []() {
+    const char* raw = std::getenv("NOFDB_EVAL11_TRACE_FOREGROUND");
+    return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
+           std::strcmp(raw, "false") != 0 &&
+           std::strcmp(raw, "FALSE") != 0;
+  }();
+  return enabled;
+}
+
+void NoFDBEval11ForegroundTrace(const char* format, ...) {
+  if (!NoFDBEval11ForegroundTraceEnabled()) {
+    return;
+  }
+  std::fprintf(stderr, "[nofdb-eval11-foreground] ");
+  va_list ap;
+  va_start(ap, format);
+  std::vfprintf(stderr, format, ap);
+  va_end(ap);
+  std::fflush(stderr);
+}
+
+}  // namespace
 
 NoFDBForegroundOwnerState* NoFDBImpl::GetForegroundOwner(uint32_t owner_id) {
   if (owner_id >= foreground_owners_.size()) {
@@ -238,6 +268,21 @@ Status NoFDBImpl::SlowPrepareForegroundWriteTarget(
   const bool wal_has_room =
       active_wal != nullptr &&
       active_wal->SpaceLeftForegroundAligned(aligned_wal_size);
+  if (!mem_has_room || !wal_has_room) {
+    NoFDBEval11ForegroundTrace(
+        "slow_prepare owner=%u aligned_wal_size=%lu mem_has_room=%d "
+        "wal_has_room=%d mem_bytes=%lu entries=%lu wal_epochs=%lu "
+        "sealed_depth=%u active_wal_id=%lu active_wal_generation=%lu "
+        "active_wal_offset=%lu\n",
+        owner_id, aligned_wal_size, mem_has_room ? 1 : 0,
+        wal_has_room ? 1 : 0,
+        active_mem == nullptr ? 0 : active_mem->GetInternalSize(),
+        active_mem == nullptr ? 0 : active_mem->GetEntryCount(),
+        owner->active.wal_epoch_count, owner->sealed_epochs.size(),
+        active_wal == nullptr ? 0 : active_wal->wal_id(),
+        active_wal == nullptr ? 0 : active_wal->generation(),
+        active_wal == nullptr ? 0 : active_wal->append_lba_offset());
+  }
 
   if (!mem_has_room ||
       (!wal_has_room &&
@@ -299,7 +344,7 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
     NoFDBDiagnosticsRecordCounter("sealed_queue_max_depth",
                                   owner->sealed_epochs.size());
 #endif
-    NOFDB_LOG_INFO(
+    NoFDBEval11ForegroundTrace(
         "NoFDB foreground seal blocked: owner=%u reason=sealed_queue_full "
         "sealed_depth=%u mem_bytes=%lu entries=%lu wal_epochs=%lu\n",
         owner->owner_id, owner->sealed_epochs.size(),
@@ -316,7 +361,7 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
     NoFDBDiagnosticsRecordCounter("foreground_wal_unavailable_for_seal_count",
                                   1);
 #endif
-    NOFDB_LOG_INFO(
+    NoFDBEval11ForegroundTrace(
         "NoFDB foreground seal blocked: owner=%u reason=wal_unavailable "
         "sealed_depth=%u mem_bytes=%lu entries=%lu wal_epochs=%lu\n",
         owner->owner_id, owner->sealed_epochs.size(),
@@ -407,7 +452,7 @@ Status NoFDBImpl::SealOwnerMemtable(NoFDBForegroundOwnerState* owner,
     replacement_mem->Unref();
     return status;
   }
-  NOFDB_LOG_INFO(
+  NoFDBEval11ForegroundTrace(
       "NoFDB foreground seal committed: owner=%u sealed_mem_epoch=%lu "
       "sealed_depth=%u sealed_mem_bytes=%lu sealed_entries=%lu "
       "old_wal_epochs=%lu next_mem_epoch=%lu\n",

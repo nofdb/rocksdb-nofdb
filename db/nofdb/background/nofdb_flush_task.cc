@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 #include "db/nofdb/background/nofdb_background_io.h"
@@ -11,7 +15,6 @@
 #include "db/nofdb/foreground/nofdb_foreground_owner.h"
 #include "db/nofdb/index/nofdb_version_set.h"
 #include "db/nofdb/memtable/nofdb_memtable.h"
-#include "db/nofdb/utils/nofdb_logger.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/nofdb/nofdb_impl.h"
 #include "db/nofdb/space/nofdb_sstable_allocator.h"
@@ -29,6 +32,28 @@ namespace {
 constexpr uint32_t kFlushReadyQueueLimit = 2;
 constexpr uint32_t kFlushMaxAdmittedEpochs =
     NoFDBConfig::foreground_max_immutable_memtable_epochs;
+
+bool NoFDBEval11FlushTraceEnabled() {
+  static const bool enabled = []() {
+    const char* raw = std::getenv("NOFDB_EVAL11_TRACE_FOREGROUND");
+    return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
+           std::strcmp(raw, "false") != 0 &&
+           std::strcmp(raw, "FALSE") != 0;
+  }();
+  return enabled;
+}
+
+void NoFDBEval11FlushTrace(const char* format, ...) {
+  if (!NoFDBEval11FlushTraceEnabled()) {
+    return;
+  }
+  std::fprintf(stderr, "[nofdb-eval11-flush] ");
+  va_list ap;
+  va_start(ap, format);
+  std::vfprintf(stderr, format, ap);
+  va_end(ap);
+  std::fflush(stderr);
+}
 
 uint32_t ClampSSTableWriteBytes(uint64_t bytes) {
   return bytes > std::numeric_limits<uint32_t>::max()
@@ -113,7 +138,7 @@ Status NoFDBFlushEpochTask::StartForOwner(
   if (epochs_.empty()) {
     return Status::Busy("NoFDB owner has no sealed MemTable epoch");
   }
-  NOFDB_LOG_INFO("NoFDB flush task start: worker=%u owner=%u admitted=%lu\n",
+  NoFDBEval11FlushTrace("NoFDB flush task start: worker=%u owner=%u admitted=%lu\n",
                  worker_id_, owner_->owner_id, epochs_.size());
   return Status::OK();
 }
@@ -236,7 +261,7 @@ Status NoFDBFlushEpochTask::AdmitOneEpoch(uint32_t offset) {
   epoch.mem_epoch_id = sealed->mem_epoch_id;
   epoch.edit.reset(new NoFDBVersionEdit());
   epoch.committed_metas.reserve(8);
-  NOFDB_LOG_INFO(
+  NoFDBEval11FlushTrace(
       "NoFDB flush epoch admitted: worker=%u owner=%u mem_epoch=%lu "
       "mem_bytes=%lu entries=%lu admitted=%lu\n",
       worker_id_, owner_->owner_id, epoch.mem_epoch_id,
@@ -457,7 +482,7 @@ Status NoFDBFlushEpochTask::FinalizeBuildSlot() {
   }
 
   ready_slots_.push_back(std::move(build_slot_));
-  NOFDB_LOG_INFO(
+  NoFDBEval11FlushTrace(
       "NoFDB flush SST built: worker=%u owner=%u mem_epoch=%lu "
       "sst_bytes=%lu kv_count=%lu ready=%lu\n",
       worker_id_, owner_ == nullptr ? 0 : owner_->owner_id,
@@ -493,7 +518,7 @@ Status NoFDBFlushEpochTask::SubmitReadySSTable(NoFDBBackgroundIO* io) {
   if (!s.ok()) {
     return s;
   }
-  NOFDB_LOG_INFO(
+  NoFDBEval11FlushTrace(
       "NoFDB flush SST submit: worker=%u owner=%u mem_epoch=%lu "
       "offset=%lu bytes=%lu\n",
       worker_id_, owner_ == nullptr ? 0 : owner_->owner_id,
@@ -559,7 +584,7 @@ Status NoFDBFlushEpochTask::CompleteInflightSSTableIO(
 #endif
   NoFDBFlushEpochContext* epoch = inflight_slot_.epoch;
   epoch->committed_metas.push_back(inflight_slot_.meta);
-  NOFDB_LOG_INFO(
+  NoFDBEval11FlushTrace(
       "NoFDB flush SST complete: worker=%u owner=%u mem_epoch=%lu "
       "sst_bytes=%lu committed_metas=%lu\n",
       worker_id_, owner_ == nullptr ? 0 : owner_->owner_id,
@@ -872,7 +897,7 @@ void NoFDBFlushEpochTask::ReleaseEpochResources(
 }
 
 void NoFDBFlushEpochTask::Fail(const Status& status) {
-  NOFDB_LOG_INFO("NoFDB flush task failed: worker=%u owner=%u status=%s\n",
+  NoFDBEval11FlushTrace("NoFDB flush task failed: worker=%u owner=%u status=%s\n",
                  worker_id_,
                  owner_ == nullptr ? std::numeric_limits<uint32_t>::max()
                                    : owner_->owner_id,
