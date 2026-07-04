@@ -1,6 +1,8 @@
 #ifndef NOFDB_MEMTABLE_H
 #define NOFDB_MEMTABLE_H
 
+#include <atomic>
+
 #include "db/column_family.h"
 #include "db/memtable.h"
 #include "db/nofdb/foreground/nofdb_foreground_record.h"
@@ -35,7 +37,7 @@ class NoFDBMemtable : public RefCounter {
 
   // not thread safe
   inline uint64_t GetInternalSize() {
-    return this->_mem->GetMemTable()->get_data_size();
+    return _logical_data_size_bytes.load(std::memory_order_relaxed);
   }
   inline uint64_t GetEntryCount() {
     return this->_mem->GetMemTable()->num_entries();
@@ -53,6 +55,7 @@ class NoFDBMemtable : public RefCounter {
   // Actual in memory table
   Arena _arena;
   ColumnFamilyMemTables* _mem;
+  std::atomic<uint64_t> _logical_data_size_bytes{0};
 };
 
 }  // namespace ROCKSDB_NAMESPACE

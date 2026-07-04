@@ -69,13 +69,12 @@ NoFDBWALManager<N>::~NoFDBWALManager() {
 template <std::size_t N>
 bool NoFDBWALManager<N>::WALAvailable() {
   NOFDB_LOG_INFO("WALAvailable: wal_head: %lu, wal_tail: %lu\n", wal_head_, wal_tail_);
-  if (wal_head_ == wal_tail_) {
-    return false;
-  } else if (wal_head_ > wal_tail_) {
-    return (wal_head_ - wal_tail_) < (N - 1);
-  } else {
-    return (wal_tail_ - wal_head_) > 1;
-  }
+  // wal_head_ is the next candidate segment to publish. wal_tail_ is the
+  // guarded segment advanced by the reclaim pipeline. A new WAL can be
+  // published whenever the next candidate is not the guard. The old distance
+  // check incorrectly rejected states such as head=1, tail=2 for a 3-segment
+  // ring, leaving a foreground owner unable to seal/rotate after recovery.
+  return wal_head_ != wal_tail_;
 }
 
 template <std::size_t N>

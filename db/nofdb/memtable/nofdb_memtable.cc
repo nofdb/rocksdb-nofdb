@@ -11,6 +11,19 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+namespace {
+
+uint64_t NoFDBLogicalMemtableBytes(const Slice& key, const Slice& value,
+                                   bool deletion) {
+  // Foreground flush scheduling should follow logical payload growth, not the
+  // allocator-specific RocksDB memtable estimate. The small fixed term covers
+  // sequence/type/internal-key overhead well enough for a scheduling threshold.
+  constexpr uint64_t kRecordOverheadBytes = 32;
+  return key.size() + (deletion ? 0 : value.size()) + kRecordOverheadBytes;
+}
+
+}  // namespace
+
 NoFDBMemtable::NoFDBMemtable(const DBOptions& db_options,
                              const InternalKeyComparator& ikc,
                              const size_t target_size_bytes)
@@ -36,15 +49,25 @@ NoFDBMemtable::~NoFDBMemtable() {
 Status NoFDBMemtable::Put(const WriteOptions& options, const Slice& key,
                           const Slice& value, SequenceNumber sequence) {
   (void)options;
-  return _mem->GetMemTable()->Add(sequence, kTypeValue, key, value, nullptr,
-                                  false, nullptr);
+  Status status = _mem->GetMemTable()->Add(sequence, kTypeValue, key, value,
+                                           nullptr, false, nullptr);
+  if (status.ok()) {
+    _logical_data_size_bytes.fetch_add(
+        NoFDBLogicalMemtableBytes(key, value, false), std::memory_order_relaxed);
+  }
+  return status;
 }
 
 Status NoFDBMemtable::Delete(const WriteOptions& options, const Slice& key,
                              SequenceNumber sequence) {
   (void)options;
-  return _mem->GetMemTable()->Add(sequence, kTypeDeletion, key, Slice(),
-                                  nullptr, false, nullptr);
+  Status status = _mem->GetMemTable()->Add(sequence, kTypeDeletion, key,
+                                           Slice(), nullptr, false, nullptr);
+  if (status.ok()) {
+    _logical_data_size_bytes.fetch_add(
+        NoFDBLogicalMemtableBytes(key, Slice(), true), std::memory_order_relaxed);
+  }
+  return status;
 }
 
 Status NoFDBMemtable::ApplyBatch(const WriteOptions& options,
@@ -70,6 +93,11 @@ Status NoFDBMemtable::ApplyBatch(const WriteOptions& options,
     if (!status.ok()) {
       return status;
     }
+    _logical_data_size_bytes.fetch_add(
+        NoFDBLogicalMemtableBytes(records[i].key, value,
+                                  records[i].type ==
+                                      NoFDBForegroundOpType::kDelete),
+        std::memory_order_relaxed);
   }
   return Status::OK();
 }
@@ -86,10 +114,12 @@ bool NoFDBMemtable::Get(const ReadOptions& options, const LookupKey& lkey,
 }
 
 bool NoFDBMemtable::ShouldScheduleFlush() {
-  // Use logical payload bytes for the foreground flush threshold. RocksDB's
-  // ApproximateMemoryUsage() includes arena/rep allocation and can be larger
-  // than an empty NoFDB memtable's write budget.
-  size_t current_size = _mem->GetMemTable()->get_data_size() * 1.2;
+  // Use NoFDB's own logical payload accounting for the foreground flush
+  // threshold. RocksDB's get_data_size() can remain too small for this custom
+  // MemTable construction path, which prevents flush/seal and eventually
+  // stalls WAL rotation under sustained writes.
+  const uint64_t current_size =
+      _logical_data_size_bytes.load(std::memory_order_relaxed);
   size_t allowed_size = _target_size_bytes;
   return current_size > allowed_size;
 }
