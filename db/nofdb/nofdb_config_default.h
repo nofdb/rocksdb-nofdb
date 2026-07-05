@@ -184,7 +184,11 @@ constexpr static bool calculate_write_amplification = false;
 /** modify: LBA Space for SSTables */
 constexpr static uint64_t lba_space_end = 1470000000U;
 // constexpr static uint64_t lba_space_end = 2516582400U;
+#ifdef NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL
+constexpr static uint64_t lba_capacity = lba_space_end;
+#else
 constexpr static uint64_t lba_capacity = 490000000U;
+#endif
 // constexpr static uint64_t lba_capacity = 838860800U;
 // Foreground Memtable striping is intentionally not tied to
 // NOFDB_LOCAL_PROCESS_PROFILE. By default all foreground writers use one stripe.
