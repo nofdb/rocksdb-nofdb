@@ -49,6 +49,7 @@ struct NoFDBForegroundReadTrace {
   uint64_t value_io_poll_count = 0;
   uint64_t value_io_submit_to_first_poll_us = 0;
   uint64_t value_io_last_poll_to_complete_us = 0;
+  uint64_t value_io_bytes = 0;
   uint32_t value_io_subop_count = 0;
   uint32_t value_io_subop_completed_count = 0;
   uint64_t value_io_subop_io_us = 0;

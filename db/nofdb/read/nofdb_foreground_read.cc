@@ -460,6 +460,9 @@ Status NoFDBImpl::SubmitForegroundReadForCandidate(
     read.offset = range.aligned_offset;
     read.size = range.aligned_size;
     read.buffer_offset = 0;
+    if (ticket->TraceEnabled()) {
+      ticket->trace_.value_io_bytes += range.aligned_size;
+    }
     int rc = state->local_read_client.submit_prepared_local_read(
         &read.op, read.offset, read.size, ticket->dma_buffer_, &read.handle,
         NoFIOEngineSource::User);
