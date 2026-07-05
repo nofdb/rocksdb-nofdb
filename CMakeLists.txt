@@ -107,6 +107,8 @@ option(NOFDB_WAL_BUFFERED_NVMEOF_MODE
   "Build NoFDB with the WAL buffered NVMe-oF replication path enabled" OFF)
 option(NOFDB_BACKGROUND_CHUNKED_WRITE
   "Enable NoFDB chunked background write path" ON)
+option(NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL
+  "Use the larger NoFDB SST slot pool required only by Eval11 recovery-image construction" OFF)
 set(NOFDB_DEPS_PREFIX "" CACHE PATH "Optional install prefix for NoFDB dependencies")
 set(NOFDB_SPDK_ROOT "" CACHE PATH "SPDK source root for NoFDB plugin")
 set(NOFDB_BRPC_ROOT "" CACHE PATH "brpc-nofdb source root for NoFDB plugin")
@@ -138,6 +140,9 @@ if(NOFDB_PLUGIN)
     add_definitions(-DNOFDB_BACKGROUND_CHUNKED_WRITE=1)
   else()
     add_definitions(-DNOFDB_BACKGROUND_CHUNKED_WRITE=0)
+  endif()
+  if(NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL)
+    add_definitions(-DNOFDB_EVAL11_RECOVERY_LARGE_SST_POOL)
   endif()
   include("${CMAKE_CURRENT_LIST_DIR}/db/nofdb/table/cmake/FindSPDK.cmake")
   include_directories(${SPDK_INCLUDE_DIRS})

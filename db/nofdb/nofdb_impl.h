@@ -703,6 +703,7 @@ public:
                                        NoFDBForegroundRoute* route) const;
   Status ResolveSingleOwnerCompatibilityRoute(const char* operation,
                                               uint64_t* owner_thread_id) const;
+  Status CurrentBackgroundError() const;
   Status EnsureQueuedForegroundWorkers();
   void StopQueuedForegroundWorkers();
   void QueuedForegroundWorkerLoop(QueuedForegroundWorkerState* state);
@@ -733,6 +734,8 @@ public:
   Status SubmitQueuedForegroundBatch(QueuedForegroundWorkerState* state);
   void CompleteQueuedPendingBatch(QueuedForegroundWorkerState* state,
                                   const Status& status);
+  bool FailQueuedForegroundState(QueuedForegroundWorkerState* state,
+                                 const Status& status);
   void CompleteQueuedTicket(NoFDBQueuedForegroundTicket* ticket,
                             const Status& status);
   void MaintainReadKVCacheForCompletedWrite(

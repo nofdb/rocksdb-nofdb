@@ -210,8 +210,9 @@ Status NoFDBImpl::PrepareForegroundWriteTarget(
   if (ctx == nullptr) {
     return Status::InvalidArgument("invalid foreground write context");
   }
-  if (!bg_error_.ok()) {
-    return bg_error_;
+  Status background_status = CurrentBackgroundError();
+  if (!background_status.ok()) {
+    return background_status;
   }
   NoFDBForegroundOwnerState* owner = GetForegroundOwner(owner_id);
   if (owner == nullptr) {
@@ -266,8 +267,9 @@ Status NoFDBImpl::SlowPrepareForegroundWriteTarget(
   }
 
   Status status;
-  if (!bg_error_.ok()) {
-    return bg_error_;
+  Status background_status = CurrentBackgroundError();
+  if (!background_status.ok()) {
+    return background_status;
   }
 
   NoFDBMemtable* active_mem = owner->active.memtable;

@@ -247,11 +247,16 @@ constexpr static uint64_t l0_idle_compaction_min_files = 8;
 constexpr static uint64_t l0_idle_compaction_idle_window_us = 2000000;
 constexpr static uint64_t l0_idle_compaction_cooldown_us = 1000000;
 
+#ifdef NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL
+constexpr static double l3_reserve_space_multiplier = 1.5;
+#else
+constexpr static double l3_reserve_space_multiplier = 0.35;
+#endif
 constexpr static double reserve_space_multiplier[level_count]{
     1,
     2.,
     2.,
-    0.35
+    l3_reserve_space_multiplier
 };
 
 /** modify: Amount of SSTables in each level */

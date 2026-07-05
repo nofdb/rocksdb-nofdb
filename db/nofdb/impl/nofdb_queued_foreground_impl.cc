@@ -4,6 +4,7 @@
 #include <cstring>
 #include <utility>
 
+#include "db/nofdb/background/nofdb_background_service.h"
 #include "db/nofdb/utils/nofdb_diagnostics.h"
 #include "db/nofdb/wal/nofdb_wal_record.h"
 
@@ -137,6 +138,11 @@ Status NoFDBImpl::SubmitQueuedPut(const WriteOptions& options,
   if (!worker->fatal_status.ok()) {
     return worker->fatal_status;
   }
+  status = CurrentBackgroundError();
+  if (!status.ok()) {
+    worker->fatal_status = status;
+    return status;
+  }
 
   ticket->ResetForPut(route.owner_id, key, value);
   if (!worker->queue.Enqueue(ticket)) {
@@ -161,6 +167,11 @@ Status NoFDBImpl::AppendOwnerRuntimeWriteTicket(
   }
   if (!state->fatal_status.ok()) {
     return state->fatal_status;
+  }
+  Status background_status = CurrentBackgroundError();
+  if (!background_status.ok()) {
+    state->fatal_status = background_status;
+    return background_status;
   }
   if (state->outstanding.size() >=
           NoFDBConfig::foreground_queue_max_outstanding_batches &&
@@ -322,6 +333,11 @@ Status NoFDBImpl::SubmitOwnerRuntimeGet(const ReadOptions& options,
   if (!state->fatal_status.ok()) {
     return state->fatal_status;
   }
+  status = CurrentBackgroundError();
+  if (!status.ok()) {
+    state->fatal_status = status;
+    return status;
+  }
 
   ticket->ResetForGet(route.owner_id, options, key, value);
   uint8_t expected = NoFDBQueuedForegroundTicket::kQueued;
@@ -360,6 +376,13 @@ uint32_t NoFDBImpl::PollOwnerRuntime(uint64_t owner_thread_id,
     return 0;
   }
   uint32_t progress_count = 0;
+  Status background_status = CurrentBackgroundError();
+  if (!background_status.ok()) {
+    if (FailQueuedForegroundState(state, background_status)) {
+      ++progress_count;
+    }
+    return progress_count;
+  }
   if (NoFDBConfig::wal_buffered_nvmeof_enabled) {
     if (CompleteQueuedBufferedWALPages(state)) {
       ++progress_count;
@@ -444,6 +467,11 @@ Status NoFDBImpl::SubmitQueuedDelete(const WriteOptions& options,
   if (!worker->fatal_status.ok()) {
     return worker->fatal_status;
   }
+  status = CurrentBackgroundError();
+  if (!status.ok()) {
+    worker->fatal_status = status;
+    return status;
+  }
 
   ticket->ResetForDelete(route.owner_id, key);
   if (!worker->queue.Enqueue(ticket)) {
@@ -482,6 +510,11 @@ Status NoFDBImpl::SubmitQueuedGet(const ReadOptions& options, const Slice& key,
   }
   if (!worker->fatal_status.ok()) {
     return worker->fatal_status;
+  }
+  status = CurrentBackgroundError();
+  if (!status.ok()) {
+    worker->fatal_status = status;
+    return status;
   }
 
   ticket->ResetForGet(route.owner_id, options, key, value);
@@ -1424,6 +1457,77 @@ void NoFDBImpl::CompleteQueuedPendingBatch(
   state->pending_write.Reset();
 }
 
+Status NoFDBImpl::CurrentBackgroundError() const {
+  if (!bg_error_.ok()) {
+    return bg_error_;
+  }
+  if (background_service_ != nullptr) {
+    Status service_status = background_service_->fatal_error();
+    if (!service_status.ok()) {
+      return service_status;
+    }
+  }
+  return Status::OK();
+}
+
+bool NoFDBImpl::FailQueuedForegroundState(
+    QueuedForegroundWorkerState* state, const Status& status) {
+  if (state == nullptr || status.ok()) {
+    return false;
+  }
+
+  bool progress = false;
+  if (state->fatal_status.ok()) {
+    state->fatal_status = status;
+    progress = true;
+  }
+
+  if (!state->pending_write.empty()) {
+    CompleteQueuedPendingBatch(state, status);
+    progress = true;
+  }
+
+  for (QueuedForegroundOutstandingBatch& batch : state->outstanding) {
+    for (uint32_t i = 0; i < batch.ticket_count; ++i) {
+      if (!batch.ticket_completed[i] && batch.tickets[i] != nullptr) {
+        CompleteQueuedTicket(batch.tickets[i], status);
+        batch.ticket_completed[i] = true;
+        progress = true;
+      }
+    }
+  }
+  if (!state->outstanding.empty()) {
+    state->outstanding.clear();
+    progress = true;
+  }
+
+  for (NoFDBQueuedForegroundTicket* ticket : state->read_outstanding) {
+    if (ticket != nullptr) {
+      CompleteQueuedTicket(ticket, status);
+      progress = true;
+    }
+  }
+  if (!state->read_outstanding.empty()) {
+    state->read_outstanding.clear();
+    progress = true;
+  }
+
+  if (state->deferred_ticket != nullptr) {
+    CompleteQueuedTicket(state->deferred_ticket, status);
+    state->deferred_ticket = nullptr;
+    progress = true;
+  }
+
+  NoFDBQueuedForegroundTicket* ticket = nullptr;
+  while (state->queue.Dequeue(&ticket)) {
+    if (ticket != nullptr) {
+      CompleteQueuedTicket(ticket, status);
+      progress = true;
+    }
+  }
+  return progress;
+}
+
 void NoFDBImpl::QueuedForegroundWorkerLoop(
     QueuedForegroundWorkerState* state) {
   if (state == nullptr) {
@@ -1431,6 +1535,14 @@ void NoFDBImpl::QueuedForegroundWorkerLoop(
   }
 
   while (!state->stop.load(std::memory_order_acquire)) {
+    Status background_status = CurrentBackgroundError();
+    if (!background_status.ok()) {
+      bool progress = FailQueuedForegroundState(state, background_status);
+      if (!progress) {
+        NoFDBForegroundCpuRelax();
+      }
+      continue;
+    }
     bool progress = NoFDBConfig::wal_buffered_nvmeof_enabled
                         ? CompleteQueuedBufferedWALPages(state)
                         : CompleteQueuedForegroundBatches(state);
