@@ -784,6 +784,7 @@ Status NoFDBImpl::SealActiveBufferedWALPage(
   if (!status.ok()) {
     return status;
   }
+  state->wal_buffer_pages_sealed.fetch_add(1, std::memory_order_relaxed);
   state->wal_buffer_sealed.push_back(page);
   return Status::OK();
 }
@@ -832,6 +833,7 @@ Status NoFDBImpl::SubmitSealedBufferedWALPage(
   page->wal()->RecordForegroundBufferedWriteBytes(
       state->owner_thread_id, page->client_payload_bytes(), page->page_size());
   page->MarkSubmitted(byte_offset);
+  state->wal_buffer_pages_submitted.fetch_add(1, std::memory_order_relaxed);
   state->wal_buffer_submitted.push_back(page);
   return Status::OK();
 }
@@ -866,10 +868,14 @@ bool NoFDBImpl::CompleteQueuedBufferedWALPages(
     if (completion == NoFIOCompletionStatus::Succeeded) {
       page->wal()->ReapForegroundBufferedRecord(page->mutable_nof_handle());
       page->MarkCompleted();
+      state->wal_buffer_pages_completed.fetch_add(1,
+                                                  std::memory_order_relaxed);
       state->wal_buffer_pool->Release(page);
     } else {
       page->wal()->ReapForegroundBufferedRecord(page->mutable_nof_handle());
       page->MarkFailed();
+      state->wal_buffer_pages_failed.fetch_add(1,
+                                               std::memory_order_relaxed);
       state->fatal_status = Status::IOError("NoFDB buffered WAL page failed");
       state->wal_buffer_pool->Release(page);
     }
@@ -1041,6 +1047,14 @@ Status NoFDBImpl::ProcessQueuedForegroundBufferedWrites(
   RecordQueuedWALBatchDiagnostics(
       static_cast<uint32_t>(pending.records.size()),
       NoFDBConfig::wal_buffer_page_size);
+  uint64_t client_payload_bytes = 0;
+  for (const NoFDBPutRecord& record : pending.records) {
+    client_payload_bytes += record.key.size() + record.value.size();
+  }
+  state->wal_buffer_records_buffered.fetch_add(
+      pending.records.size(), std::memory_order_relaxed);
+  state->wal_buffer_client_payload_bytes.fetch_add(
+      client_payload_bytes, std::memory_order_relaxed);
   Status mem_status = fg_ctx.memtable->ApplyBatch(
       WriteOptions(), pending.records.data(), pending.records.size());
   if (mem_status.ok() && !pending.records.empty()) {

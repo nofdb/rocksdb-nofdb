@@ -679,6 +679,33 @@ ReadKVCacheStats NoFDBImpl::GetReadKVCacheStatsForOwner(
   return owner->read_kv_cache->SnapshotStats();
 }
 
+NoFDBWALBufferStats NoFDBImpl::GetWALBufferStatsForOwner(
+    uint64_t owner_id) const {
+  NoFDBWALBufferStats stats;
+  stats.enabled = NoFDBConfig::wal_buffered_nvmeof_enabled;
+  if (owner_id >= owner_runtime_states_.size()) {
+    return stats;
+  }
+  const QueuedForegroundWorkerState* state =
+      owner_runtime_states_[owner_id].get();
+  if (state == nullptr) {
+    return stats;
+  }
+  stats.records_buffered =
+      state->wal_buffer_records_buffered.load(std::memory_order_relaxed);
+  stats.client_payload_bytes =
+      state->wal_buffer_client_payload_bytes.load(std::memory_order_relaxed);
+  stats.pages_sealed =
+      state->wal_buffer_pages_sealed.load(std::memory_order_relaxed);
+  stats.pages_submitted =
+      state->wal_buffer_pages_submitted.load(std::memory_order_relaxed);
+  stats.pages_completed =
+      state->wal_buffer_pages_completed.load(std::memory_order_relaxed);
+  stats.pages_failed =
+      state->wal_buffer_pages_failed.load(std::memory_order_relaxed);
+  return stats;
+}
+
 void NoFDBImpl::RecoverBackgroundFlow() 
 {
   const uint64_t begin_us = clock_->NowMicros();

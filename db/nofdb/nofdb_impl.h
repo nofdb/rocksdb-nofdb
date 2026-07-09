@@ -78,6 +78,16 @@ struct NoFDBWriteByteStats {
   }
 };
 
+struct NoFDBWALBufferStats {
+  bool enabled = false;
+  uint64_t records_buffered = 0;
+  uint64_t client_payload_bytes = 0;
+  uint64_t pages_sealed = 0;
+  uint64_t pages_submitted = 0;
+  uint64_t pages_completed = 0;
+  uint64_t pages_failed = 0;
+};
+
 struct NoFDBForegroundWriteTrace {
   bool enabled = false;
   uint32_t batch_records = 0;
@@ -639,6 +649,12 @@ public:
     std::deque<NoFDBWALBufferPage*> wal_buffer_submitted;
     uint64_t wal_buffer_next_page_id = 1;
     uint32_t wal_buffer_idle_poll_count = 0;
+    std::atomic<uint64_t> wal_buffer_records_buffered{0};
+    std::atomic<uint64_t> wal_buffer_client_payload_bytes{0};
+    std::atomic<uint64_t> wal_buffer_pages_sealed{0};
+    std::atomic<uint64_t> wal_buffer_pages_submitted{0};
+    std::atomic<uint64_t> wal_buffer_pages_completed{0};
+    std::atomic<uint64_t> wal_buffer_pages_failed{0};
     Status fatal_status;
   };
 
@@ -799,6 +815,7 @@ public:
   void SetReadKVCacheRuntimeEnabled(bool enabled);
   void ClearReadKVCacheForOwner(uint64_t owner_id, bool reset_stats);
   ReadKVCacheStats GetReadKVCacheStatsForOwner(uint64_t owner_id) const;
+  NoFDBWALBufferStats GetWALBufferStatsForOwner(uint64_t owner_id) const;
  private:
   Status bg_error_;
   std::mutex foreground_read_mu_;
